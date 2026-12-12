@@ -172,7 +172,7 @@ Show pending text replies and interrupted requests for this WeChat conversation.
 | `/delivery resend <number>` | You checked the chat and the chunk is missing. Ask the bridge to send it again. |
 | `/delivery dismiss <reference>` | You checked what an interrupted request already did. Acknowledge the interruption, then send a fresh request if further work is needed. |
 
-An interruption during a streaming preview can leave the entire reply awaiting confirmation. Check the visible text before requesting a resend. Commands that may have already run require a user decision before they are run again.
+While a reply is generated, WeChat shows the typing indicator. Check the visible reply before requesting a resend. If a request was interrupted during execution, check its effects before sending it again.
 
 ### `/login` and `/lg`
 

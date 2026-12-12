@@ -100,6 +100,8 @@ function readExistingMode(filePath: string): number {
 }
 
 function syncDirectory(directoryPath: string): void {
+  // Windows cannot flush a directory handle through Node's fsync. The file is already flushed.
+  if (process.platform === 'win32') return;
   let descriptor: number | null = null;
   try {
     descriptor = fs.openSync(directoryPath, 'r');
