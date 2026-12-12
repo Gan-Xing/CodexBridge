@@ -1,6 +1,6 @@
 import { inboundJournalKey, type WeixinDeliveryJournal } from './delivery_journal.js';
 import type { InboundTextEvent } from '../../types/platform.js';
-import { parseSlashCommand } from '../../core/command_parser.js';
+import { parseBridgeCommand } from '../../core/command_parser.js';
 
 interface CompletionLike {
   then?: (onfulfilled?: (value: unknown) => unknown, onrejected?: (reason: unknown) => unknown) => unknown;
@@ -164,8 +164,8 @@ function collapseRestartEvents(events: unknown[]) {
   for (let index = 0; index < events.length; index += 1) {
     const event = events[index] as any;
     const scopeId = typeof event?.externalScopeId === 'string' ? event.externalScopeId : '';
-    const command = parseSlashCommand(String(event?.text ?? ''));
-    if (!scopeId || command?.name !== 'restart') {
+    const command = parseBridgeCommand(String(event?.text ?? ''));
+    if (!scopeId || command?.name !== 'restart' || command.helpRequested) {
       continue;
     }
     const previousIndex = latestRestartIndexByScope.get(scopeId);
@@ -188,8 +188,8 @@ function collapseRestartEvents(events: unknown[]) {
   return events.filter((event, index) => {
     const anyEvent = event as any;
     const scopeId = typeof anyEvent?.externalScopeId === 'string' ? anyEvent.externalScopeId : '';
-    const command = parseSlashCommand(String(anyEvent?.text ?? ''));
-    if (!scopeId || command?.name !== 'restart') {
+    const command = parseBridgeCommand(String(anyEvent?.text ?? ''));
+    if (!scopeId || command?.name !== 'restart' || command.helpRequested) {
       return true;
     }
     return latestRestartIndexByScope.get(scopeId) === index;

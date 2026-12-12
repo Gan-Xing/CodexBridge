@@ -185,13 +185,16 @@ Examples:
 
 ### Official Codex Cloud sessions
 
-In an authorized WeChat DM, send `/cloud new <prompt>` to start a conversation on Codex Cloud. Subsequent plain-text messages in that DM go to the selected Cloud thread. Send `/cloud local` to return to your original local conversation.
+In an authorized WeChat DM, send `/nc` (full form `/new --cloud`), then send your first task. You can also send the task on the same line. Follow up with ordinary text. Send `/o -l` to return to the original local conversation.
 
 ```text
-/cloud new Summarize the setup steps in this repository's README.
+/nc
+Summarize the setup steps in this repository's README.
 Which step needs a GitHub connection?
-/cloud local
+/o -l
 ```
+
+Use `/st` to see where your next message goes, `/th -c` to list Cloud conversations and `/o -c 2` to reopen Cloud #2. The original `/cloud new` and `/cloud local` forms remain available. Use `/h` for the shortcut catalog and `/h <command>` for action shortcuts.
 
 The bridge host needs a Codex CLI with `codex exec --cloud`, a ChatGPT login with Cloud access, and an authorized WeChat sender ID. [Cloud setup, environment selection, and recovery](docs/usage/weixin-slash-commands.md#cloud)
 

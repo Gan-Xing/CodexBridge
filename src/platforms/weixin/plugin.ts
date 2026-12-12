@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { parseBridgeCommand } from '../../core/command_parser.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { WeixinDeliveryJournal } from './delivery_journal.js';
@@ -178,8 +179,9 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
   }
 
   deliveryCommand(scope: string, text: string): string | null {
-    if (!this.journal || !/^\/delivery(?:\s|$)/i.test(text.trim())) return null;
-    const [, action, rawId, ...extra] = text.trim().split(/\s+/);
+    const command = parseBridgeCommand(text);
+    if (!this.journal || command?.name !== 'delivery' || command.helpRequested) return null;
+    const [action, rawId, ...extra] = command.args;
     if (!action) return this.journal.status(scope, this.i18n);
     if (!extra.length && action === 'dismiss' && this.journal.dismiss(scope, rawId ?? '')) return this.i18n.t('weixin.delivery.dismissed');
     if (!extra.length && ['resend','confirm'].includes(action) && /^\d+$/.test(rawId ?? '')) {

@@ -180,10 +180,16 @@ test('WeixinPoller keeps only the latest /restart command per scope within one p
               metadata: { weixin: { messageId: '100' } },
             },
             {
-              text: '/restart',
+              text: '/rs',
               platform: 'weixin',
               externalScopeId: 'wxid_1',
               metadata: { weixin: { messageId: '101' } },
+            },
+            {
+              text: '/restart -h',
+              platform: 'weixin',
+              externalScopeId: 'wxid_1',
+              metadata: { weixin: { messageId: '104' } },
             },
             {
               text: '/status',
@@ -204,5 +210,5 @@ test('WeixinPoller keeps only the latest /restart command per scope within one p
 
   await poller.start();
 
-  assert.deepEqual(seen, ['/restart:101', '/status:102']);
+  assert.deepEqual(seen, ['/rs:101', '/restart -h:104', '/status:102']);
 });
