@@ -256,9 +256,9 @@ export class WeixinCloudSessions {
     }
     const account = this.account(event);
     if (!account && !this.authorized.has(event.externalScopeId)) {
-      return say('此私聊尚无云端授权。请用 /cloud login 登录个人账号，或 /cloud local 回到本地。', 'This direct message has no Cloud access. Use /cloud login to sign in to your account, or /cloud local to return to local chat.');
+      return say('发 /lg -c 登录自己的 Codex 账号，再用 /th -c 查看云端会话。', 'Use /lg -c to sign in to your Codex account, then /th -c to list your Cloud threads.');
     }
-    if (!account) return say('无法识别已登录的 Codex Cloud 账号。恢复登录后再试，或用 /cloud local 回到本地。', 'Cloud account identity is unavailable. Restore the login, or use /cloud local.');
+    if (!account) return say('无法识别已登录的 Codex Cloud 账号。请用 /lg -c 登录，然后发 /th -c。', 'Cloud account identity is unavailable. Use /lg -c to sign in, then /th -c to list threads.');
     const owner = key(scope, account.identity);
     const route = this.route(scope);
     const waiting = route?.owner === owner && route.n === waitingForTask;
@@ -472,8 +472,12 @@ export class WeixinCloudSessions {
       if (page.nextCursor) lines.push('/th -c next');
       if (numbers.length) lines.push(say('续聊用 /o -c 编号', 'Resume with /o -c <number>'));
       return lines.join('\n');
-    } catch {
+    } catch (error) {
       if (interrupted()) return paused;
+      if ((error as {code?: unknown} | null)?.code === 'auth') {
+        return say('云端登录已失效。发 /lg -c -out 后用 /lg -c 重新登录，再发 /th -c。此私聊已有的登记如下。',
+          'Cloud sign-in needs attention. Send /lg -c -out, sign in with /lg -c, then retry /th -c. Saved sessions follow.') + '\n' + saved();
+      }
       return say('无法读取账号云端目录。以下是此私聊已有的登记。', 'Unable to load the account Cloud directory. Showing saved sessions for this chat.') + '\n' + saved();
     } finally {
       this.controllers.delete(controller);

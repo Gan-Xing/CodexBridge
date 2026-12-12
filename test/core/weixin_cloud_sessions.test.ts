@@ -65,7 +65,7 @@ test('scope, WeChat account and Codex login namespace history; explicit exit unl
   assert.match(await service.handle(dm('/cloud new private prompt')), /private result/);
   assert.match(await service.handle(dm('/cloud list', 'bob')), /No Cloud sessions/);
   assert.match(await service.handle(dm('/cloud open 1', 'bob')), /not found/);
-  assert.match(await service.handle(dm('/cloud result 1','outsider')), /no Cloud access/);
+  assert.match(await service.handle(dm('/cloud result 1','outsider')), /to sign in to your Codex account/);
   const group = dm('/cloud list'); group.metadata.weixin = {chatType:'group',senderId:'someone'};
   assert.match(await service.handle(group), /direct message/);
   const fake = dm('automated'); fake.metadata.codexbridge = {automationJobId: 'job'};
@@ -296,7 +296,7 @@ test('revoked waiting access and internal events cannot start a Cloud thread or 
   service.close();
   const revoked = new WeixinCloudSessions({...options, allowedScopes: ['bob']});
   try {
-    assert.match(await revoked.handle(dm('private')), /no Cloud access/);
+    assert.match(await revoked.handle(dm('private')), /to sign in to your Codex account/);
     assert.match(revoked.localStatusHint(dm('/st')), /Check the login and access/);
     const internal = dm('scheduler input');
     internal.metadata.codexbridge = {automationJobId: 'job'};

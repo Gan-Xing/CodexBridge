@@ -7,7 +7,9 @@ import type { InboundTextEvent } from '../types/platform.js';
 import { parseBridgeCommand } from './command_parser.js';
 import type { WeixinCloudAccount } from './weixin_cloud_sessions.js';
 
-type LoginClient = Pick<CodexAppClient, 'start' | 'stop' | 'request' | 'on'>;
+interface LoginClient extends Pick<CodexAppClient, 'start' | 'stop' | 'request'> {
+  on(event: 'notification', listener: (message: {method: string; params?: {loginId?: string; success?: boolean}}) => void): void;
+}
 interface Options {
   stateDir: string;
   botId: string | null;
@@ -173,7 +175,7 @@ export class WeixinCloudAccounts {
         void this.enqueue(scope, async () => {
           const pending = this.pending.get(scope);
           if (pending?.client !== client || pending.id !== message.params?.loginId) return;
-          if (!this.closed && message.params.success === true && readCloudIdentity(path.join(home, 'auth.json'))) {
+          if (!this.closed && message.params?.success === true && readCloudIdentity(path.join(home, 'auth.json'))) {
             this.select(scope, path.basename(home));
           }
           await this.finish(scope, false);
