@@ -237,6 +237,8 @@ While a reply is generated, WeChat shows the typing indicator. Check the visible
 
 From a WeChat DM accepted by the bot, send `/lg -c` and complete device sign-in with the Codex account you want to use. The bridge can reuse its host Codex login in the original QR scanner’s DM when the operator has explicitly granted that WeChat ID shared access. Each other user, including a scanner without this grant, signs in independently. Send `/lg -c -s` to check the active account for your DM.
 
+The bridge stores personal Codex credentials under its service user, in a separate directory for each bot and DM. If users can run local shell commands as that service user, they share its filesystem permissions. Use separate operating-system users or instances when giving local execution to mutually untrusted users.
+
 Send `/th -c` to browse that account’s Codex Cloud threads, including ones started elsewhere. To continue a thread labelled **Cloud #2**, send `/o -c 2` and then your question. The bridge opens the same Cloud thread by its UUID. Numbers are scoped to the DM and Codex identity. Browsing pages leaves your current conversation selected. Regular ChatGPT chat history stays in ChatGPT.
 
 | Full command | Shortcut | Effect |
