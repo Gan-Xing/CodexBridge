@@ -284,7 +284,7 @@ async function requestJsonWithFetch<T>(params: RawRequestOptions & {
         response: raw.slice(0, 200),
       }));
     }
-    return raw ? JSON.parse(raw) as T : {} as T;
+    return parseWeixinResponse<T>(raw);
   } catch (error) {
     debugWeixinHttp('request_error', {
       method: params.method,
@@ -345,10 +345,10 @@ async function requestJsonWithAddressRotation<T>(params: RawRequestOptions & {
           response: response.raw.slice(0, 200),
         }));
       }
-      return response.raw ? JSON.parse(response.raw) as T : {} as T;
+      return parseWeixinResponse<T>(response.raw);
     } catch (error) {
       lastError = error;
-      if (!isRetryableNetworkError(error)) {
+      if (params.endpoint === 'ilink/bot/sendmessage' || !isRetryableNetworkError(error)) {
         break;
       }
       debugWeixinHttp('request_retry', {
@@ -522,4 +522,12 @@ function debugWeixinHttp(event: string, payload: Record<string, unknown>) {
     return;
   }
   process.stderr.write(`[weixin-http] ${event} ${JSON.stringify(payload)}\n`);
+}
+
+// Node 24 supplies the original JSON token to the reviver, before conversion to a double.
+export function parseWeixinResponse<T>(raw: string): T {
+  if (!raw) return {} as T;
+  return JSON.parse(raw, (key: string, value: unknown, context?: { source?: string }) =>
+    key === 'message_id' && typeof value === 'number' && context?.source
+      ? context.source : value) as T;
 }

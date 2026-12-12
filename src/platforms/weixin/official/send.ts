@@ -61,11 +61,16 @@ function assertSuccessfulSendResponse(result: unknown, label: string): void {
   throw new WeixinSendResponseError(label, code);
 }
 
+interface AcknowledgedSend {
+  messageId: string;
+  serverMessageId: string | null;
+}
+
 export async function sendMessageWeixin(params: {
   to: string;
   text: string;
   opts: WeixinOfficialApiOptions & { contextToken?: string | null };
-}): Promise<{ messageId: string }> {
+}): Promise<AcknowledgedSend> {
   const { to, text, opts } = params;
   const clientId = generateClientId();
   const result = await sendMessageApi({
@@ -82,7 +87,7 @@ export async function sendMessageWeixin(params: {
     }),
   });
   assertSuccessfulSendResponse(result, 'sendMessageWeixin');
-  return { messageId: clientId };
+  return { messageId: clientId, serverMessageId: result.message_id ?? null };
 }
 
 async function sendMediaItems(params: {
@@ -90,7 +95,7 @@ async function sendMediaItems(params: {
   text: string;
   mediaItem: MessageItem;
   opts: WeixinOfficialApiOptions & { contextToken?: string | null };
-}): Promise<{ messageId: string }> {
+}): Promise<AcknowledgedSend> {
   const items: MessageItem[] = [];
   if (params.text) {
     items.push({ type: MessageItemType.TEXT, text_item: { text: params.text } });
@@ -98,6 +103,7 @@ async function sendMediaItems(params: {
   items.push(params.mediaItem);
 
   let lastClientId = '';
+  let serverMessageId: string | null = null;
   for (const item of items) {
     lastClientId = generateClientId();
     const result = await sendMessageApi({
@@ -117,9 +123,10 @@ async function sendMediaItems(params: {
       },
     });
     assertSuccessfulSendResponse(result, 'sendMediaItems');
+    serverMessageId = result.message_id ?? null;
   }
 
-  return { messageId: lastClientId };
+  return { messageId: lastClientId, serverMessageId };
 }
 
 export async function sendImageMessageWeixin(params: {
@@ -127,7 +134,7 @@ export async function sendImageMessageWeixin(params: {
   text: string;
   uploaded: UploadedFileInfo;
   opts: WeixinOfficialApiOptions & { contextToken?: string | null };
-}): Promise<{ messageId: string }> {
+}): Promise<AcknowledgedSend> {
   return sendMediaItems({
     to: params.to,
     text: params.text,
@@ -151,7 +158,7 @@ export async function sendVideoMessageWeixin(params: {
   text: string;
   uploaded: UploadedFileInfo;
   opts: WeixinOfficialApiOptions & { contextToken?: string | null };
-}): Promise<{ messageId: string }> {
+}): Promise<AcknowledgedSend> {
   return sendMediaItems({
     to: params.to,
     text: params.text,
@@ -188,7 +195,7 @@ export async function sendFileMessageWeixin(params: {
   fileName: string;
   uploaded: UploadedFileInfo;
   opts: WeixinOfficialApiOptions & { contextToken?: string | null };
-}): Promise<{ messageId: string }> {
+}): Promise<AcknowledgedSend> {
   return sendMediaItems({
     to: params.to,
     text: params.text,

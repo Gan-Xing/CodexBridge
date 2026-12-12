@@ -15,7 +15,14 @@ const allowLiveAgent = isolatedEnv[LIVE_AGENT_TEST_ENV_FLAG] === '1';
 const allowLiveOpenAICompatible = isolatedEnv[LIVE_OPENAI_COMPATIBLE_TEST_ENV_FLAG] === '1';
 
 if (!allowLiveAgent && !allowLiveOpenAICompatible) {
+  // Configure side tasks to use the test's provider instead of a running local bridge.
+  isolatedEnv.TZ = 'UTC';
+  isolatedEnv.CODEX_NATIVE_API_ENABLE = '0';
+  isolatedEnv.CODEXBRIDGE_INTERNAL_NATIVE_API_ENABLED = '0';
   for (const key of [
+    'CODEXBRIDGE_INTERNAL_NATIVE_API_BASE_URL',
+    'CODEXBRIDGE_INTERNAL_NATIVE_API_AUTH_TOKEN',
+    'CODEX_NATIVE_API_AUTH_TOKEN',
     'OPENAI_API_KEY',
     'OPENAI_BASE_URL',
     'OPENAI_API_BASE_URL',

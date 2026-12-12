@@ -130,6 +130,21 @@ function completeResponse(text: string) {
   };
 }
 
+function providerErrorResponse(errorMessage: string) {
+  return {
+    type: 'message',
+    messages: [{ text: `Codex 错误：${errorMessage}` }],
+    meta: {
+      codexTurn: {
+        outputState: 'provider_error',
+        previewText: '',
+        finalSource: 'provider_error',
+        errorMessage,
+      },
+    },
+  };
+}
+
 test('WeixinBridgeRuntime forwards poll events into the bridge coordinator and sends the response', async () => {
   const seen: string[] = [];
   const sent: Array<{ externalScopeId: string; content: string }> = [];
@@ -733,8 +748,10 @@ test('WeixinBridgeRuntime runs due automation jobs against the same WeChat scope
 });
 
 test('WeixinBridgeRuntime defers automation jobs when final delivery is rate-limited', async () => {
+  const sent: Array<{ externalScopeId: string; content: string }> = [];
   const deferredCalls: Array<{ id: string; nextRunAt: number }> = [];
   const completedCalls: Array<{ id: string; resultPreview?: string | null; error?: string | null; deliveredAt?: number | null }> = [];
+  let deliveryBlocked = true;
   const job = {
     id: 'auto-rate-limit-1',
     platform: 'weixin',
@@ -759,21 +776,34 @@ test('WeixinBridgeRuntime defers automation jobs when final delivery is rate-lim
       },
       resetRunningJobs() {},
     },
-    sendText: async ({ content }) => ({
-      success: false,
-      deliveredCount: 0,
-      deliveredText: '',
-      failedIndex: 0,
-      failedText: content,
-      error: '微信消息发送失败（scope=wxid_1, clientId=test）：: -2',
-      errorCode: -2,
-    }),
+    sendText: async ({ externalScopeId, content }) => {
+      if (deliveryBlocked) {
+        return {
+          success: false,
+          deliveredCount: 0,
+          deliveredText: '',
+          failedIndex: 0,
+          failedText: content,
+          error: '微信消息发送失败（scope=wxid_1, clientId=test）：: -2',
+          errorCode: -2,
+        };
+      }
+      sent.push({ externalScopeId, content });
+      return {
+        success: true,
+        deliveredCount: 1,
+        deliveredText: content,
+        failedIndex: null,
+        failedText: '',
+        error: '',
+      };
+    },
     coordinator: {
       async reconcileActiveTurn() {
         return null;
       },
-      async handleInboundEvent() {
-        return completeResponse('自动化执行完成。');
+      async handleInboundEvent(event: any) {
+        return completeResponse(event.text === 'refresh' ? '普通回复。' : '自动化执行完成。');
       },
     },
   });
@@ -786,6 +816,18 @@ test('WeixinBridgeRuntime defers automation jobs when final delivery is rate-lim
   assert.equal(deferredCalls.length, 1);
   assert.equal(deferredCalls[0]?.id, 'auto-rate-limit-1');
   assert.equal((deferredCalls[0]?.nextRunAt ?? 0) >= before + (10 * 60 * 1000), true);
+
+  deliveryBlocked = false;
+  await runtime.handleInboundEvent({
+    platform: 'weixin',
+    externalScopeId: 'wxid_1',
+    text: 'refresh',
+  });
+
+  assert.deepEqual(sent, [
+    { externalScopeId: 'wxid_1', content: '自动化执行完成。' },
+    { externalScopeId: 'wxid_1', content: '普通回复。' },
+  ]);
 });
 
 test('WeixinBridgeRuntime defers automation jobs when final delivery session expires', async () => {
@@ -842,6 +884,67 @@ test('WeixinBridgeRuntime defers automation jobs when final delivery session exp
   assert.equal(deferredCalls.length, 1);
   assert.equal(deferredCalls[0]?.id, 'auto-session-expired-1');
   assert.equal((deferredCalls[0]?.nextRunAt ?? 0) >= before + 60_000, true);
+});
+
+test('WeixinBridgeRuntime pauses automation jobs when the bound Codex session is archived', async () => {
+  const sent: Array<{ externalScopeId: string; content: string }> = [];
+  const updatedCalls: Array<{ id: string; payload: any }> = [];
+  const deferredCalls: Array<{ id: string; nextRunAt: number }> = [];
+  const completedCalls: Array<{ id: string; resultPreview?: string | null; error?: string | null; deliveredAt?: number | null }> = [];
+  const archivedThreadId = '019dd174-af60-7182-8ddb-990b06a7e8c0';
+  const archivedError = `session ${archivedThreadId} is archived. Run \`codex unarchive ${archivedThreadId}\` to unarchive it first.`;
+  const job = {
+    id: 'auto-archived-1',
+    platform: 'weixin',
+    externalScopeId: 'wxid_1',
+    title: '助理检查提醒',
+    mode: 'standalone',
+    bridgeSessionId: 'session-auto-archived-1',
+    cwd: '/tmp/codexbridge-auto',
+    locale: 'zh-CN',
+    prompt: '发送助理检查',
+  };
+  const runtime = makeRuntime({
+    automationJobs: {
+      claimDueJobs() {
+        return [job];
+      },
+      updateJob(id: string, payload: any) {
+        updatedCalls.push({ id, payload });
+      },
+      deferJob(id: string, nextRunAt: number) {
+        deferredCalls.push({ id, nextRunAt });
+      },
+      completeJob(id: string, payload: any) {
+        completedCalls.push({ id, ...payload });
+      },
+      resetRunningJobs() {},
+    },
+    sendText: async ({ externalScopeId, content }) => {
+      sent.push({ externalScopeId, content });
+    },
+    coordinator: {
+      async reconcileActiveTurn() {
+        return null;
+      },
+      async handleInboundEvent() {
+        return providerErrorResponse(archivedError);
+      },
+    },
+  });
+
+  await runtime.runAutomationSweep();
+  await runtime.waitForIdle();
+
+  assert.equal(deferredCalls.length, 0);
+  assert.equal(completedCalls.length, 0);
+  assert.equal(updatedCalls.length, 1);
+  assert.equal(updatedCalls[0]?.id, 'auto-archived-1');
+  assert.equal(updatedCalls[0]?.payload.status, 'paused');
+  assert.equal(updatedCalls[0]?.payload.running, false);
+  assert.match(updatedCalls[0]?.payload.lastError ?? '', /is archived/);
+  assert.equal(typeof updatedCalls[0]?.payload.lastRunAt, 'number');
+  assert.ok(sent.some((message) => /自动化任务已暂停/.test(message.content)));
 });
 
 test('WeixinBridgeRuntime defers due automation jobs when the scope is busy', async () => {

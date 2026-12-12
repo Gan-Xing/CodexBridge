@@ -115,6 +115,10 @@ export class CodexNativeApiService {
     });
   }
 
+  get activeRequests(): number {
+    return this.server.activeRequests;
+  }
+
   get baseUrl(): string {
     return this.server.baseUrl;
   }

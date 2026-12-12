@@ -146,7 +146,7 @@ test('web_search executor rejects offline mode when only live providers are conf
   });
 
   await assert.rejects(
-    executor(baseRequest({
+    async () => executor(baseRequest({
       query: 'offline query',
       external_web_access: false,
     })),

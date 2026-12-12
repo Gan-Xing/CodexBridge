@@ -1,3 +1,4 @@
+import { resolvePreferredModelFromCatalog } from '../shared/model_selection.js';
 import { CodexAppClient, createStderrLogger } from '../codex/app_client.js';
 import { CodexProviderPlugin } from '../codex/plugin.js';
 import {
@@ -584,38 +585,6 @@ function normalizeLiveModelCatalog({
     }
   }
   return models;
-}
-
-function resolvePreferredModelFromCatalog({
-  models,
-  requestedModel,
-  defaultModel,
-}: {
-  models: ProviderModelInfo[];
-  requestedModel: string | null;
-  defaultModel: string;
-}): ProviderModelInfo | null {
-  const requestedMatch = findModelInCatalog(models, requestedModel);
-  if (requestedMatch) {
-    return requestedMatch;
-  }
-  const configuredDefault = findModelInCatalog(models, defaultModel);
-  if (configuredDefault) {
-    return configuredDefault;
-  }
-  return models.find((model) => model.isDefault) ?? models[0] ?? null;
-}
-
-function findModelInCatalog(models: ProviderModelInfo[], token: string | null): ProviderModelInfo | null {
-  const normalizedToken = normalizeString(token).toLowerCase();
-  if (!normalizedToken) {
-    return null;
-  }
-  return models.find((model) => (
-    normalizeString(model.id).toLowerCase() === normalizedToken
-    || normalizeString(model.model).toLowerCase() === normalizedToken
-    || normalizeString(model.displayName).toLowerCase() === normalizedToken
-  )) ?? null;
 }
 
 function normalizeBoolean(value: unknown): boolean | null {

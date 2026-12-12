@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 let globalLogSequence = 0;
 
 type SequencedStderrOptions = {
@@ -35,6 +37,33 @@ export function writeSequencedStderrLine(
   }
 }
 
+function operationalFields(payload: unknown): Record<string, unknown> {
+  const fields: Record<string, unknown> = {};
+  if (!payload || typeof payload !== 'object') return fields;
+  const safeNames = ['type', 'method', 'status', 'model', 'platform', 'outputState', 'completionMode', 'finalSource'];
+  for (const [key, value] of Object.entries(payload)) {
+    if (key === 'scopeId' && typeof value === 'string') {
+      fields.scope = createHash('sha256').update(value).digest('hex').slice(0, 12);
+    } else if (typeof value === 'number' && Number.isFinite(value)
+      && (/Count$|Ms$|Bytes$/.test(key) || ['attempt','maxAttempts','errorCode','status'].includes(key))) {
+      fields[key] = value;
+    } else if (['delivered','success','ok','rateLimited'].includes(key) && typeof value === 'boolean') {
+      fields[key] = value;
+    } else if (safeNames.includes(key) && typeof value === 'string' && /^[a-zA-Z0-9._/:+-]{1,80}$/.test(value)) {
+      fields[key] = value;
+    } else if ((key === 'messageId' || key === 'receiptId') && typeof value === 'string' && /^\d{1,22}$/.test(value)) {
+      fields[key] = value;
+    } else if ((key === 'error' || key === 'errorMessage') && value) {
+      const message = String(value);
+      if (/timeout|timed out/i.test(message)) fields.errorKind = 'timeout';
+      else if (/session expired|unauthori[sz]ed|token_revoked/i.test(message)) fields.errorKind = 'authentication';
+      else if (/rate.?limit|too many requests/i.test(message)) fields.errorKind = 'rate_limit';
+      else fields.errorKind = 'error';
+    }
+  }
+  return fields;
+}
+
 export function writeSequencedDebugLog(
   tag: string,
   event: string,
@@ -47,7 +76,8 @@ export function writeSequencedDebugLog(
     return;
   }
   try {
-    writeSequencedStderrLine(`[${tag}] ${event} ${JSON.stringify(payload)}`);
+    const operational = envVar === null && process.env.CODEXBRIDGE_DEBUG_WEIXIN !== '1';
+    writeSequencedStderrLine(`[${tag}] ${event} ${JSON.stringify(operational ? operationalFields(payload) : payload)}`);
   } catch {
     writeSequencedStderrLine(`[${tag}] ${event}`);
   }

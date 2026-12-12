@@ -1,3 +1,4 @@
+import { resolvePreferredModelFromCatalog } from '../shared/model_selection.js';
 import { CodexAppClient, createStderrLogger, readCodexAccountIdentity } from './app_client.js';
 import {
   extractCodexTokenIdentity,
@@ -64,16 +65,6 @@ interface CodexProviderPluginOptions {
   now?: () => number;
 }
 
-const CHATGPT_UNSUPPORTED_CODEX_MODELS = new Set([
-  'gpt-5.4',
-  'gpt-5.3-codex',
-  'gpt-5.3-codex-spark',
-  'gpt-5.2',
-]);
-
-const CHATGPT_PREFERRED_CODEX_MODEL = 'gpt-5.5';
-const CHATGPT_AUTOMATION_PREFERRED_CODEX_MODEL = 'gpt-5.4-mini';
-
 export class CodexProviderPlugin {
   kind: string;
 
@@ -134,10 +125,10 @@ export class CodexProviderPlugin {
     metadata?: Record<string, unknown>;
   }): Promise<ProviderThreadStartResult> {
     const client = await this.ensureClient(providerProfile);
-    const modelInfo = await this.resolveModelInfo(providerProfile, client, null);
     const sessionSettings = isSessionSettingsLike(metadata?.sessionSettings)
       ? metadata.sessionSettings
       : null;
+    const modelInfo = await this.resolveModelInfo(providerProfile, client, sessionSettings?.model ?? null);
     const permissionOverrides = buildCodexPermissionRuntimeOverrides(sessionSettings);
     return client.startThread({
       cwd,
@@ -349,7 +340,6 @@ export class CodexProviderPlugin {
       providerProfile,
       client,
       sessionSettings?.model ?? null,
-      this.resolveImplicitPreferredModelForEvent(event),
     );
     const effort = this.resolveReasoningEffort(
       providerProfile,
@@ -415,9 +405,9 @@ export class CodexProviderPlugin {
     const requestedModel = sessionSettings?.model ?? null;
     const config = providerProfile.config as CodexProviderProfileConfig;
     const effort = sessionSettings?.reasoningEffort ?? null;
-    const model = this.sanitizeRequestedModelForCurrentAuth(requestedModel)
-      || this.sanitizeRequestedModelForCurrentAuth(config.defaultModel ?? null)
-      || null;
+    const model = this.usesAccountModelCatalog()
+      ? (await this.resolveModelInfo(providerProfile, await this.ensureClient(providerProfile), requestedModel))?.model ?? null
+      : requestedModel?.trim() || config.defaultModel?.trim() || null;
     return this.reviewRunner.start({
       codexCliBin: config.cliBin,
       cwd,
@@ -705,42 +695,26 @@ export class CodexProviderPlugin {
     providerProfile: ProviderProfile,
     client: any,
     requestedModel: string | null,
-    preferredModel: string | null = null,
   ): Promise<ProviderModelInfo | null> {
-    const effectiveRequestedModel = this.sanitizeRequestedModelForCurrentAuth(requestedModel);
-    if (effectiveRequestedModel) {
+    const defaultModel = (providerProfile.config as CodexProviderProfileConfig).defaultModel?.trim() || null;
+    const explicitModel = requestedModel?.trim() || defaultModel;
+    if (explicitModel && !this.usesAccountModelCatalog()) {
+      // API-key profiles may address private models outside the public catalog.
       return {
-        id: effectiveRequestedModel,
-        model: effectiveRequestedModel,
-        displayName: effectiveRequestedModel,
+        id: explicitModel,
+        model: explicitModel,
+        displayName: explicitModel,
         description: '',
         isDefault: false,
         supportedReasoningEfforts: [],
         defaultReasoningEffort: null,
       };
     }
-    const config = providerProfile.config as CodexProviderProfileConfig;
-    const effectiveDefaultModel = this.sanitizeRequestedModelForCurrentAuth(config.defaultModel ?? null);
-    if (effectiveDefaultModel) {
-      return {
-        id: effectiveDefaultModel,
-        model: effectiveDefaultModel,
-        displayName: effectiveDefaultModel,
-        description: '',
-        isDefault: false,
-        supportedReasoningEfforts: [],
-        defaultReasoningEffort: null,
-      };
-    }
-    const models = await client.listModels();
-    const compatibleModels = this.preferModelsForCurrentAuth(
-      this.filterModelsForCurrentAuth(models),
-      preferredModel,
-    );
-    return compatibleModels[0]
-      ?? models.find((model) => model.isDefault)
-      ?? models[0]
-      ?? null;
+    return resolvePreferredModelFromCatalog({
+      models: await client.listModels(),
+      requestedModel,
+      defaultModel,
+    });
   }
 
   resolveReasoningEffort(
@@ -755,96 +729,13 @@ export class CodexProviderPlugin {
     });
   }
 
-  sanitizeRequestedModelForCurrentAuth(requestedModel: string | null): string | null {
-    const normalizedModel = typeof requestedModel === 'string' ? requestedModel.trim() : '';
-    if (!normalizedModel) {
-      return null;
-    }
+  usesAccountModelCatalog(): boolean {
+    if (this.kind !== 'openai-native' && this.kind !== 'codex') return false;
     try {
-      const authState = this.readAuthState();
-      if (authState?.identity?.authMode === 'chatgpt' && CHATGPT_UNSUPPORTED_CODEX_MODELS.has(normalizedModel)) {
-        return null;
-      }
+      return this.readAuthState()?.identity?.authMode === 'chatgpt';
     } catch {
-      return normalizedModel;
+      return false;
     }
-    return normalizedModel;
-  }
-
-  filterModelsForCurrentAuth(models: ProviderModelInfo[]): ProviderModelInfo[] {
-    if (!Array.isArray(models) || models.length === 0) {
-      return [];
-    }
-    try {
-      const authState = this.readAuthState();
-      if (authState?.identity?.authMode !== 'chatgpt') {
-        return models;
-      }
-    } catch {
-      return models;
-    }
-    const filtered = models.filter((model) => {
-      const normalizedModel = typeof model?.model === 'string' ? model.model.trim() : '';
-      const normalizedId = typeof model?.id === 'string' ? model.id.trim() : '';
-      return !CHATGPT_UNSUPPORTED_CODEX_MODELS.has(normalizedModel)
-        && !CHATGPT_UNSUPPORTED_CODEX_MODELS.has(normalizedId);
-    });
-    return filtered.length > 0 ? filtered : models;
-  }
-
-  preferModelsForCurrentAuth(models: ProviderModelInfo[], preferredModel: string | null = null): ProviderModelInfo[] {
-    if (!Array.isArray(models) || models.length <= 1) {
-      return Array.isArray(models) ? models : [];
-    }
-    const normalizedPreferredModel = typeof preferredModel === 'string' ? preferredModel.trim() : '';
-    if (normalizedPreferredModel) {
-      const preferredIndex = models.findIndex((model) => {
-        const normalizedModel = typeof model?.model === 'string' ? model.model.trim() : '';
-        const normalizedId = typeof model?.id === 'string' ? model.id.trim() : '';
-        return normalizedModel === normalizedPreferredModel
-          || normalizedId === normalizedPreferredModel;
-      });
-      if (preferredIndex >= 0) {
-        const preferred = models[preferredIndex];
-        return [
-          preferred,
-          ...models.slice(0, preferredIndex),
-          ...models.slice(preferredIndex + 1),
-        ];
-      }
-    }
-    try {
-      const authState = this.readAuthState();
-      if (authState?.identity?.authMode !== 'chatgpt') {
-        return models;
-      }
-    } catch {
-      return models;
-    }
-    const preferredIndex = models.findIndex((model) => {
-      const normalizedModel = typeof model?.model === 'string' ? model.model.trim() : '';
-      const normalizedId = typeof model?.id === 'string' ? model.id.trim() : '';
-      return normalizedModel === CHATGPT_PREFERRED_CODEX_MODEL
-        || normalizedId === CHATGPT_PREFERRED_CODEX_MODEL;
-    });
-    if (preferredIndex <= 0) {
-      return models;
-    }
-    const preferred = models[preferredIndex];
-    return [
-      preferred,
-      ...models.slice(0, preferredIndex),
-      ...models.slice(preferredIndex + 1),
-    ];
-  }
-
-  resolveImplicitPreferredModelForEvent(event: InboundTextEvent | null | undefined): string | null {
-    const metadata = event?.metadata as { codexbridge?: { automationJobId?: unknown } } | undefined;
-    const automationJobId = metadata?.codexbridge?.automationJobId;
-    if (typeof automationJobId === 'string' && automationJobId.trim().length > 0) {
-      return CHATGPT_AUTOMATION_PREFERRED_CODEX_MODEL;
-    }
-    return null;
   }
 }
 

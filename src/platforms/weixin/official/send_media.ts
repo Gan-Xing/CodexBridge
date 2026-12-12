@@ -30,6 +30,7 @@ export async function sendWeixinMediaFile(params: {
   cdnBaseUrl: string;
 }): Promise<{
   messageId: string;
+  lastReceiptId: string | null;
   captionMessageId?: string | null;
   captionError?: string | null;
   captionErrorCode?: number | null;
@@ -123,6 +124,7 @@ async function sendWeixinImageFile(params: {
   cdnBaseUrl: string;
 }): Promise<{
   messageId: string;
+  lastReceiptId: string | null;
   captionMessageId?: string | null;
   captionError?: string | null;
   captionErrorCode?: number | null;
@@ -303,7 +305,7 @@ function truncateDebugText(value: unknown, limit = 240): string {
 }
 
 async function attachCaptionResult(
-  mediaResult: { messageId: string },
+  mediaResult: { messageId: string; serverMessageId: string | null },
   params: {
     to: string;
     text: string;
@@ -311,6 +313,7 @@ async function attachCaptionResult(
   },
 ): Promise<{
   messageId: string;
+  lastReceiptId: string | null;
   captionMessageId?: string | null;
   captionError?: string | null;
   captionErrorCode?: number | null;
@@ -319,6 +322,7 @@ async function attachCaptionResult(
   if (!caption) {
     return {
       messageId: mediaResult.messageId,
+      lastReceiptId: mediaResult.serverMessageId,
       captionMessageId: null,
       captionError: null,
       captionErrorCode: null,
@@ -332,6 +336,7 @@ async function attachCaptionResult(
     });
     return {
       messageId: mediaResult.messageId,
+      lastReceiptId: captionResult.serverMessageId,
       captionMessageId: captionResult.messageId,
       captionError: null,
       captionErrorCode: null,
@@ -339,6 +344,7 @@ async function attachCaptionResult(
   } catch (error) {
     return {
       messageId: mediaResult.messageId,
+      lastReceiptId: mediaResult.serverMessageId,
       captionMessageId: null,
       captionError: error instanceof Error ? error.message : String(error),
       captionErrorCode: isWeixinSendResponseError(error) ? error.code : null,

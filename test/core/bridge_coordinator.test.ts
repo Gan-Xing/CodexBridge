@@ -729,7 +729,7 @@ function makeRuntime({
   codexInstructionsManager = null,
   codexExperimentalFeaturesManager = null,
   codexGoalManager = null,
-  codexNativeSideTaskRouter = null,
+  codexNativeSideTaskRouter = new CodexNativeApiSideTaskRouter(),
   weiboHotSearch = null,
 } = {}) {
   const openai = new FakeProviderPlugin('openai-native', { replyPrefix: 'openai' });
@@ -1530,6 +1530,71 @@ test('bridge coordinator auto-rebinds to a new session when stale thread resume 
     rebound ? runtime.services.bridgeSessions.getSessionSettings(rebound.id)?.collaborationMode : null,
     'plan',
   );
+});
+
+test('bridge coordinator does not auto-rebind when Codex reports an archived session', async () => {
+  const { runtime, openai } = makeRuntime();
+  const original = await runtime.services.bridgeCoordinator.handleInboundEvent({
+    platform: 'weixin',
+    externalScopeId: 'wx-user-archived-thread',
+    text: 'hello codexbridge',
+  });
+
+  const archivedThreadId = original.session.codexThreadId;
+  const archivedError = (threadId: string) => new Error(
+    `session ${threadId} is archived. Run \`codex unarchive ${threadId}\` to unarchive it first.`,
+  );
+  const originalStartTurn = openai.startTurn.bind(openai);
+  openai.startTurn = async (args) => {
+    if (args.bridgeSession.codexThreadId === archivedThreadId) {
+      throw archivedError(args.bridgeSession.codexThreadId);
+    }
+    return originalStartTurn(args);
+  };
+  openai.resumeThread = async ({ threadId }) => {
+    openai.resumeThreadCalls.push({ threadId });
+    throw archivedError(threadId);
+  };
+
+  const result = await runtime.services.bridgeCoordinator.handleInboundEvent({
+    platform: 'weixin',
+    externalScopeId: 'wx-user-archived-thread',
+    text: 'hello after archived thread',
+  });
+
+  assert.equal(result.meta?.codexTurn?.outputState, 'provider_error');
+  assert.match(result.meta?.codexTurn?.errorMessage ?? '', /is archived/);
+  assert.equal(openai.startThreadCalls.length, 1);
+
+  const rebound = runtime.services.bridgeSessions.resolveScopeSession({
+    platform: 'weixin',
+    externalScopeId: 'wx-user-archived-thread',
+  });
+  assert.equal(rebound?.id, original.session?.bridgeSessionId);
+  assert.equal(rebound?.codexThreadId, original.session?.codexThreadId);
+});
+
+test('bridge coordinator retries the same session while Codex app-server is still initializing', async () => {
+  const { runtime, openai } = makeRuntime();
+  const originalStartTurn = openai.startTurn.bind(openai);
+  let attempts = 0;
+  openai.startTurn = async (args) => {
+    attempts += 1;
+    if (attempts === 1) {
+      throw new Error('Not initialized');
+    }
+    return originalStartTurn(args);
+  };
+
+  const result = await runtime.services.bridgeCoordinator.handleInboundEvent({
+    platform: 'weixin',
+    externalScopeId: 'wx-user-startup-not-initialized',
+    text: 'hello during startup',
+  });
+
+  assert.match(result.messages[0]?.text ?? '', /openai: hello during startup/);
+  assert.equal(openai.startThreadCalls.length, 1);
+  assert.equal(attempts, 2);
 });
 
 test('bridge coordinator auto-rebinds when Codex returns a stale-thread provider_error result', async () => {
@@ -6438,6 +6503,24 @@ test('/new creates a fresh session on the current provider profile', async () =>
   );
 });
 
+test('/new reports a provider timeout and preserves the existing binding', async () => {
+  const { runtime, openai } = makeRuntime();
+  const scope = { platform: 'weixin', externalScopeId: 'wx-user-1' };
+  await runtime.services.bridgeCoordinator.handleInboundEvent({ ...scope, text: 'hello' });
+  const original = runtime.services.bridgeSessions.resolveScopeSession(scope);
+  assert.ok(original);
+
+  openai.startThread = async () => {
+    throw new Error('Timed out waiting for Codex JSON-RPC response to model/list');
+  };
+  const reply = await runtime.services.bridgeCoordinator.handleInboundEvent({ ...scope, text: '/new' });
+
+  assert.equal(reply.type, 'message');
+  assert.match(reply.messages[0].text, /Timed out.*model\/list/);
+  assert.ok(reply.messages.some((message) => message.text?.startsWith('/new')));
+  assert.equal(runtime.services.bridgeSessions.resolveScopeSession(scope)?.id, original.id);
+});
+
 test('/provider switches the scope to a new provider-backed session', async () => {
   const { runtime, minimax } = makeRuntime();
   await runtime.services.bridgeCoordinator.handleInboundEvent({
@@ -8005,14 +8088,20 @@ test('/review natural language can reject execution requests and avoids starting
     return originalStartTurn(params);
   };
 
-  const result = await runtime.services.bridgeCoordinator.handleInboundEvent({
-    platform: 'weixin',
-    externalScopeId: 'wx-user-review-reject-1',
-    text: '/review 顺手把发现的问题也修了',
-  });
-
+  for (const [enabled, expectedHint] of [
+    ['1', /应该使用 \/agent/],
+    ['0', /请直接用普通消息/],
+  ] as const) {
+    await withEnvOverride('CODEXBRIDGE_ENABLE_AGENT_COMMAND', enabled, async () => {
+      const result = await runtime.services.bridgeCoordinator.handleInboundEvent({
+        platform: 'weixin',
+        externalScopeId: 'wx-user-review-reject-1',
+        text: '/review 顺手把发现的问题也修了',
+      });
+      assert.match(result.messages[0]?.text ?? '', expectedHint);
+    });
+  }
   assert.equal(openai.startReviewCalls.length, 0);
-  assert.match(result.messages[0]?.text ?? '', /应该使用 \/agent/);
 });
 
 // /agent is frozen and hidden in production. Keep legacy integration tests

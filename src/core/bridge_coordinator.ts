@@ -2082,22 +2082,36 @@ export class BridgeCoordinator {
     const existing = this.bridgeSessions.resolveScopeSession(scopeRef);
     const existingSettings = existing ? this.bridgeSessions.getSessionSettings(existing.id) : null;
     const providerProfileId = existing?.providerProfileId ?? this.resolveDefaultProviderProfileId();
-    const nextSession = await this.bridgeSessions.createSessionForScope(scopeRef, {
-      providerProfileId,
-      cwd: args.join(' ').trim() || existing?.cwd || this.resolveEventCwd(event),
-      initialSettings: this.buildReboundSessionSettings(existingSettings, {
-        locale: this.resolveScopeLocale(scopeRef, event),
-      }),
-      providerStartOptions: {
-        sourcePlatform: event.platform,
-        trigger: 'new-command',
-      },
-    });
-    return messageResponse([
-      this.t('coordinator.new.created'),
-      this.t('coordinator.status.providerProfile', { id: nextSession.providerProfileId }),
-      this.t('coordinator.status.codexThread', { id: nextSession.codexThreadId }),
-    ], buildSessionMeta(nextSession));
+    try {
+      const nextSession = await this.bridgeSessions.createDetachedSession({
+        providerProfileId,
+        cwd: args.join(' ').trim() || existing?.cwd || this.resolveEventCwd(event),
+        initialSettings: this.buildReboundSessionSettings(existingSettings, {
+          locale: this.resolveScopeLocale(scopeRef, event),
+        }),
+        providerStartOptions: {
+          sourcePlatform: event.platform,
+          trigger: 'new-command',
+        },
+      });
+      this.bridgeSessions.bindScopeToExistingSession(scopeRef, nextSession.id);
+      return messageResponse([
+        this.t('coordinator.new.created'),
+        this.t('coordinator.status.providerProfile', { id: nextSession.providerProfileId }),
+        this.t('coordinator.status.codexThread', { id: nextSession.codexThreadId }),
+      ], buildSessionMeta(nextSession));
+    } catch (error) {
+      const detail = formatUserError(error);
+      writeSequencedDebugLog('bridge-coordinator', 'new_session_failed', {
+        providerProfileId,
+        error: detail,
+      }, { envVar: null });
+      return messageResponse([
+        this.t('runtime.error.codex', { error: truncateCoordinatorText(detail) }),
+        `/reconnect — ${this.t('coordinator.action.reconnect')}`,
+        `/new — ${this.t('coordinator.action.new')}`,
+      ], this.buildScopedSessionMeta(event));
+    }
   }
 
   async handleUploadsCommand(event, args) {
@@ -5372,11 +5386,17 @@ export class BridgeCoordinator {
 
     let modelInfo: ProviderModelInfo | null = null;
     let modelSource: 'session' | 'profile_default' | 'provider_default' | 'provider_first' | 'unset' = 'unset';
-    if (explicitModel) {
-      modelInfo = this.findModelByToken(models, explicitModel) ?? this.buildSyntheticModelInfo(explicitModel);
+    const allowUnlisted = !models.length || !providerPlugin?.usesAccountModelCatalog?.();
+    const resolveConfigured = (token: string | null) => token
+      ? this.findModelByToken(models, token) ?? (allowUnlisted ? this.buildSyntheticModelInfo(token) : null)
+      : null;
+    const explicitInfo = resolveConfigured(explicitModel);
+    const profileInfo = resolveConfigured(profileDefaultModel);
+    if (explicitInfo) {
+      modelInfo = explicitInfo;
       modelSource = 'session';
-    } else if (profileDefaultModel) {
-      modelInfo = this.findModelByToken(models, profileDefaultModel) ?? this.buildSyntheticModelInfo(profileDefaultModel);
+    } else if (profileInfo) {
+      modelInfo = profileInfo;
       modelSource = 'profile_default';
     } else if (providerDefaultModel?.isDefault) {
       modelInfo = providerDefaultModel;
@@ -11433,12 +11453,13 @@ export class BridgeCoordinator {
         threadId: session?.codexThreadId ?? null,
         error: error instanceof Error ? error.message : String(error),
         resumeRetryable: isResumeRetryableError(error),
+        startupRetryable: isProviderStartupRetryableError(error),
         staleThread: isStaleThreadError(error),
         stopCheckpointThreadId: stopCheckpoint?.threadId ?? null,
         lazyResumeStoppedThread: shouldLazyResumeStoppedThread,
       });
-      if (isResumeRetryableError(error)) {
-        if (shouldLazyResumeStoppedThread) {
+      if (isTurnRetryableError(error)) {
+        if (isResumeRetryableError(error) && shouldLazyResumeStoppedThread) {
           return this.resumeTurnOnSameSession(session, event, options, error);
         }
         return this.retryTurnOnSameSession(session, event, options, error);
@@ -11709,7 +11730,7 @@ export class BridgeCoordinator {
       try {
         return await this.startTurnOnSession(session, event, options);
       } catch (error) {
-        if (!isResumeRetryableError(error)) {
+        if (!isTurnRetryableError(error)) {
           throw error;
         }
         lastError = error;
@@ -12186,8 +12207,25 @@ function renderPlatformStatusLines(platformId, status, i18n: Translator, { detai
         : i18n.t('platform.weixin.status.sessionActive'),
     }),
   ];
+  const health = status.serviceHealth;
+  if (health?.connection === 'reauthorization_required') {
+    lines.push(i18n.t('platform.weixin.status.reauthorize'));
+  }
+  if (Array.isArray(health?.codex)) {
+    const native = health.codex.find(profile => profile.profile === 'openai-default') ?? health.codex[0];
+    if (native) lines.push(i18n.t('platform.weixin.status.versions', {
+      running: native.runningVersion ?? i18n.t('common.notSet'),
+      disk: native.diskVersion ?? i18n.t('common.notSet'),
+    }));
+  }
   if (!details) {
     return lines;
+  }
+  if (health) {
+    lines.push(i18n.t('platform.weixin.status.traffic', {
+      inbound: health.lastInboundAt ?? i18n.t('common.none'),
+      receipt: health.lastReceiptAt ?? i18n.t('common.none'),
+    }));
   }
   lines.unshift(i18n.t('platform.weixin.status.account', { value: accountId }));
   lines.push(i18n.t('platform.weixin.status.contextToken', {
@@ -20686,6 +20724,15 @@ function isResumeRetryableError(error) {
     || /no rollout found/i.test(message);
 }
 
+function isTurnRetryableError(error) {
+  return isResumeRetryableError(error) || isProviderStartupRetryableError(error);
+}
+
+function isProviderStartupRetryableError(error) {
+  const message = error instanceof Error ? error.message : String(error);
+  return /^not initialized$/i.test(message.trim());
+}
+
 function isUnsupportedChatgptAccountModelError(error) {
   const message = error instanceof Error ? error.message : String(error);
   return /not supported when using codex with a chatgpt account/i.test(message);
@@ -20708,7 +20755,8 @@ function shouldRecoverFromProviderTurnResult(result) {
   if (!errorMessage.trim()) {
     return false;
   }
-  return shouldAutoRebindAfterRecoveryFailure(new Error(errorMessage));
+  return shouldAutoRebindAfterRecoveryFailure(new Error(errorMessage))
+    || isProviderStartupRetryableError(errorMessage);
 }
 
 function isTurnResultLocallyFinished(result) {

@@ -20,6 +20,19 @@ function expectedProviderNativeImageArtifact(imagePath: string, sizeBytes: numbe
   };
 }
 
+test('stdio decodes whole UTF-8 frames across chunks and handles adjacent JSON records', () => {
+  const client = new CodexAppClient({ codexCliBin: 'codex' });
+  const lines: string[] = [];
+  client.handleMessage = (line) => { lines.push(JSON.parse(String(line)).text); };
+  const first = JSON.stringify({ text: '微信🚧'.repeat(100) });
+  const second = JSON.stringify({ text: '完成' });
+  const payload = Buffer.from(first + '\r\n\n' + second + '\n');
+  for (let start = 0; start < payload.length; start += 7) {
+    client.handleStdioData(payload.subarray(start, start + 7));
+  }
+  assert.deepEqual(lines, ['微信🚧'.repeat(100), '完成']);
+});
+
 test('CodexAppClient listThreads returns preview rows and nextCursor', async () => {
   const client = new CodexAppClient({
     codexCliBin: 'codex',
@@ -110,6 +123,19 @@ test('CodexAppClient forwards thread title and ephemeral start requests', async 
   assert.equal(seenParams.title, 'Assistant Record Command Skill');
   assert.equal(seenParams.ephemeral, true);
   assert.equal(started.threadId, 'thread-1');
+});
+
+test('CodexAppClient resumes an existing thread without returning its turn history', async () => {
+  const client = new CodexAppClient({ codexCliBin: 'codex' });
+  client.request = async (method, params) => {
+    assert.equal(method, 'thread/resume');
+    assert.equal(params.threadId, 'thread-1');
+    assert.equal(params.excludeTurns, true);
+    return { thread: { id: 'thread-1', turns: [] } };
+  };
+
+  const result = await client.resumeThread({ threadId: 'thread-1' });
+  assert.deepEqual(result, { thread: { id: 'thread-1', turns: [] } });
 });
 
 test('CodexAppClient normalizes second-based thread timestamps to milliseconds', async () => {

@@ -350,7 +350,7 @@ export class CodexAppClient extends EventEmitter {
 
   transportKind: 'websocket' | 'stdio' | null;
 
-  stdioLineBuffer: string;
+  stdioLineParts: Buffer[];
 
   pending: Map<string, PendingRequest>;
 
@@ -363,6 +363,8 @@ export class CodexAppClient extends EventEmitter {
   port: number | null;
 
   connected: boolean;
+
+  runningVersion: string | null = null;
 
   startPromise: Promise<void> | null;
 
@@ -411,7 +413,7 @@ export class CodexAppClient extends EventEmitter {
     this.child = null;
     this.socket = null;
     this.transportKind = null;
-    this.stdioLineBuffer = '';
+    this.stdioLineParts = [];
     this.pending = new Map();
     this.pendingApprovals = new Map();
     this.approvedExecutions = new Map();
@@ -467,7 +469,7 @@ export class CodexAppClient extends EventEmitter {
     this.socket?.close();
     this.socket = null;
     this.transportKind = null;
-    this.stdioLineBuffer = '';
+    this.stdioLineParts = [];
     this.childStartError = null;
     this.childStderrTail = [];
     const child = this.child;
@@ -571,6 +573,7 @@ export class CodexAppClient extends EventEmitter {
   async resumeThread({ threadId }: { threadId: string }): Promise<unknown> {
     return this.request('thread/resume', {
       threadId,
+      excludeTurns: true,
       cwd: null,
       approvalPolicy: null,
       baseInstructions: null,
@@ -1171,7 +1174,7 @@ export class CodexAppClient extends EventEmitter {
   async startServerWithTransport(transportKind: 'websocket' | 'stdio'): Promise<void> {
     this.childStartError = null;
     this.childStderrTail = [];
-    this.stdioLineBuffer = '';
+    this.stdioLineParts = [];
     this.port = transportKind === 'websocket' ? await reservePort() : null;
     const featureArgs = this.enabledFeatures.flatMap((feature) => ['--enable', feature]);
     const appServerArgs = transportKind === 'websocket'
@@ -1254,18 +1257,22 @@ export class CodexAppClient extends EventEmitter {
   }
 
   handleStdioData(chunk: unknown): void {
-    this.stdioLineBuffer += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk ?? '');
-    for (;;) {
-      const newlineIndex = this.stdioLineBuffer.indexOf('\n');
-      if (newlineIndex < 0) {
-        break;
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk ?? ''));
+    let start = 0;
+    for (let end = bytes.indexOf(0x0a); end !== -1; end = bytes.indexOf(0x0a, start)) {
+      const part = bytes.subarray(start, end);
+      let line: string;
+      if (this.stdioLineParts.length) {
+        this.stdioLineParts.push(part);
+        line = Buffer.concat(this.stdioLineParts).toString('utf8').trim();
+        this.stdioLineParts = [];
+      } else {
+        line = part.toString('utf8').trim();
       }
-      const line = this.stdioLineBuffer.slice(0, newlineIndex).trim();
-      this.stdioLineBuffer = this.stdioLineBuffer.slice(newlineIndex + 1);
-      if (line) {
-        this.handleMessage(line);
-      }
+      if (line) this.handleMessage(line);
+      start = end + 1;
     }
+    if (start < bytes.length) this.stdioLineParts.push(bytes.subarray(start));
   }
 
   async connectWebSocket(): Promise<void> {
@@ -1318,7 +1325,7 @@ export class CodexAppClient extends EventEmitter {
   }
 
   async initialize(): Promise<void> {
-    await this.request('initialize', {
+    const handshake = await this.request('initialize', {
       clientInfo: this.clientInfo,
       capabilities: {
         experimentalApi: true,
@@ -1330,6 +1337,9 @@ export class CodexAppClient extends EventEmitter {
         ],
       },
     }, { timeoutMs: 30_000 });
+    this.runningVersion = typeof handshake?.userAgent === 'string'
+      ? handshake.userAgent.match(/^[^\s/]+\/(\d+\.\d+\.\d+[\w.+-]*)/u)?.[1] ?? null
+      : null;
     this.send({ jsonrpc: '2.0', method: 'initialized' });
   }
 

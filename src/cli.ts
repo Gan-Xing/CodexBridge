@@ -17,6 +17,7 @@ import { CodexGoalManager } from './providers/codex/goal_state.js';
 import { CodexNativeApiService } from './providers/codex/native_api_service.js';
 import { OpenAINativeProviderPlugin } from './providers/openai_native/plugin.js';
 import { OpenAICompatibleProviderPlugin } from './providers/openai_compatible/plugin.js';
+import { readHealthSnapshot, WeixinServiceHealth } from './runtime/weixin_service_health.js';
 import { WeixinBridgeRuntime } from './runtime/weixin_bridge_runtime.js';
 import { createI18n } from './i18n/index.js';
 
@@ -91,6 +92,18 @@ async function main(argv: string[] = process.argv.slice(2)) {
   const [group, command, ...args] = argv;
   if (group === 'weixin' && command === 'login') {
     return runWeixinLogin(args);
+  }
+  if (group === 'weixin' && command === 'status') {
+    const { stateDir } = parseWeixinServeArgs(args);
+    const directory = path.resolve(stateDir ?? defaultCodexBridgeStateDir());
+    const health = readHealthSnapshot(directory);
+    const lock = readServeLock(path.join(directory, 'runtime', 'weixin-serve.lock'));
+    const running = Boolean(lock && isProcessAlive(lock.pid));
+    const current = running && health?.pid === lock?.pid;
+    const heartbeatAgeMs = current ? Date.now() - Date.parse(health.updatedAt) : null;
+    const status = !running ? 'stopped' : !current ? 'starting' : heartbeatAgeMs > 120_000 ? 'stale' : 'running';
+    process.stdout.write(JSON.stringify({ service: status, heartbeatAgeMs, health }, null, 2) + '\n');
+    return;
   }
   if (group === 'weixin' && command === 'serve') {
     return runWeixinServe(args);
@@ -207,14 +220,16 @@ async function runWeixinServe(args: string[]) {
   const repositories = createFileJsonRepositories(path.join(stateDir, 'runtime'));
   const codexProfiles = loadCodexProfilesFromEnv();
   const codexAuthManager = createWeixinServeCodexAuthManager(stateDir);
+  let health: WeixinServiceHealth | undefined;
+  const providers = [new OpenAINativeProviderPlugin(), new OpenAICompatibleProviderPlugin()];
+  const platformPlugin = new WeixinPlatformPlugin({
+    accountStore,
+    beforePoll: () => health?.beforePoll(),
+    onActivity: event => health?.record(event),
+  });
   const runtime = createCodexBridgeRuntime({
-    platformPlugins: [
-      new WeixinPlatformPlugin({ accountStore }),
-    ],
-    providerPlugins: [
-      new OpenAINativeProviderPlugin(),
-      new OpenAICompatibleProviderPlugin(),
-    ],
+    platformPlugins: [platformPlugin],
+    providerPlugins: providers,
     providerProfiles: codexProfiles.profiles,
     defaultProviderProfileId: codexProfiles.defaultProviderProfileId,
     defaultCwd,
@@ -230,7 +245,6 @@ async function runWeixinServe(args: string[]) {
       });
     },
   });
-  const platformPlugin = runtime.registry.getPlatform('weixin') as WeixinPlatformPlugin;
   const bridgeRuntime = new WeixinBridgeRuntime({
     platformPlugin,
     bridgeCoordinator: runtime.services.bridgeCoordinator,
@@ -264,6 +278,25 @@ async function runWeixinServe(args: string[]) {
     })
     : null;
 
+  const profiles = codexProfiles.profiles.map(profile => {
+    const provider = providers.find(p => p.kind === profile.providerKind);
+    return {
+      id: profile.id,
+      bin: String(profile.config.cliBin || 'codex'),
+      clients: provider.clients,
+      create: () => provider.clientFactory(profile),
+    };
+  });
+  health = new WeixinServiceHealth(stateDir, platformPlugin.config.accountId, profiles, () => Boolean(
+    runtime.services.activeTurns.hasAnyActiveTurn() || nativeApi?.activeRequests
+    || bridgeRuntime.backgroundTasks.size || bridgeRuntime.scopeChains.size || bridgeRuntime.pendingInboundMerges.size
+    || bridgeRuntime.scheduledAgentJobIds.size || bridgeRuntime.automationSweepInFlight || bridgeRuntime.internalThreadCleanupInFlight
+  ));
+  platformPlugin.serviceHealth = () => {
+    const { codex, connection, lastInbound, lastReceipt } = health.snapshot;
+    return { codex, connection, lastInboundAt: lastInbound?.at, lastReceiptAt: lastReceipt?.at };
+  };
+
   process.stdout.write(`${i18n.t('cli.serve.starting')}\n`);
   process.stdout.write(`state_dir: ${stateDir}\n`);
   process.stdout.write(`default_provider_profile: ${runtime.config.defaultProviderProfileId}\n`);
@@ -282,6 +315,7 @@ async function runWeixinServe(args: string[]) {
     stopped = true;
     process.stdout.write(`${i18n.t('cli.serve.stopping', { signal })}\n`);
     try {
+      await health.stop();
       await bridgeRuntime.stop();
       await nativeApi?.stop().catch(() => {});
     } finally {
@@ -308,6 +342,7 @@ async function runWeixinServe(args: string[]) {
     }
     await bridgeRuntime.start();
   } finally {
+    await health.stop();
     await nativeApi?.stop().catch(() => {});
     await stopRuntimeProviderPlugins(runtime.registry.listProviders());
     await serveLock.release();
@@ -949,6 +984,7 @@ function printUsage() {
     createI18n().t('cli.usage.login'),
     createI18n().t('cli.usage.clearContext'),
     createI18n().t('cli.usage.serve'),
+    '  node --import tsx src/cli.ts weixin status [--state-dir DIR]',
     createI18n().t('cli.usage.cleanupInternalThreads'),
     createI18n().t('cli.usage.nativeApiServe'),
   ].join('\n'));
