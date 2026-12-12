@@ -130,6 +130,8 @@ export class CodexNativeApiServer {
 
   private server: http.Server | null;
 
+  activeRequests = 0;
+
   private startedUrl: string | null;
 
   constructor({
@@ -188,6 +190,7 @@ export class CodexNativeApiServer {
       return;
     }
     this.server = http.createServer((request, response) => {
+      this.activeRequests += 1;
       this.handleRequest(request, response).catch((error) => {
         writeJson(response, 500, {
           error: {
@@ -195,7 +198,7 @@ export class CodexNativeApiServer {
             type: 'server_error',
           },
         });
-      });
+      }).finally(() => { this.activeRequests -= 1; });
     });
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error) => {

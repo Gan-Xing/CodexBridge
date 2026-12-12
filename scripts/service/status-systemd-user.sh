@@ -10,3 +10,7 @@ require_systemctl
 require_unit_installed
 
 systemctl --user status "${SERVICE_NAME}" --no-pager
+
+require_node_bin
+cd "${ROOT_DIR}"
+"${NODE_BIN}" --import tsx src/cli.ts weixin status --state-dir "${STATE_DIR}"

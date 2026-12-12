@@ -12207,8 +12207,25 @@ function renderPlatformStatusLines(platformId, status, i18n: Translator, { detai
         : i18n.t('platform.weixin.status.sessionActive'),
     }),
   ];
+  const health = status.serviceHealth;
+  if (health?.connection === 'reauthorization_required') {
+    lines.push(i18n.t('platform.weixin.status.reauthorize'));
+  }
+  if (Array.isArray(health?.codex)) {
+    const native = health.codex.find(profile => profile.profile === 'openai-default') ?? health.codex[0];
+    if (native) lines.push(i18n.t('platform.weixin.status.versions', {
+      running: native.runningVersion ?? i18n.t('common.notSet'),
+      disk: native.diskVersion ?? i18n.t('common.notSet'),
+    }));
+  }
   if (!details) {
     return lines;
+  }
+  if (health) {
+    lines.push(i18n.t('platform.weixin.status.traffic', {
+      inbound: health.lastInboundAt ?? i18n.t('common.none'),
+      receipt: health.lastReceiptAt ?? i18n.t('common.none'),
+    }));
   }
   lines.unshift(i18n.t('platform.weixin.status.account', { value: accountId }));
   lines.push(i18n.t('platform.weixin.status.contextToken', {
