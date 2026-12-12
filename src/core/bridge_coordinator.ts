@@ -17560,13 +17560,10 @@ function renderCommandHelp(spec: CommandHelpSpec, i18n: Translator, weixin: bool
   for (const example of spec.examples) {
     lines.push(example);
   }
-  if (spec.notes.length > 0) {
-    lines.push('');
-    lines.push(i18n.t('coordinator.help.notesLabel'));
-    for (const note of spec.notes) {
-      lines.push(note);
-    }
-  }
+  const notes = [...spec.notes];
+  if (weixin && ['threads', 'cloud', 'open'].includes(spec.name)) notes.push(i18n.t('weixin.cloud.directoryNote'));
+  if (weixin && ['login', 'cloud'].includes(spec.name)) notes.push(i18n.t('weixin.cloud.personalLoginNote'));
+  if (notes.length) lines.push('', i18n.t('coordinator.help.notesLabel'), ...notes);
   return lines.join('\n');
 }
 
@@ -17878,7 +17875,7 @@ function getCommandHelpSpecs(i18n: Translator) {
   cloud: freezeCommandHelp({
     name: 'cloud',
     summary: i18n.t('weixin.cloud.helpSummary'),
-    usage: ['/cloud new <prompt>', '/cloud new --env <id> <prompt>', '/cloud list', '/cloud status',
+    usage: ['/login --cloud', '/cloud new <prompt>', '/cloud new --env <id> <prompt>', '/cloud list', '/cloud status',
       '/cloud result', '/cloud open <number>', '/cloud reply <prompt>', '/cloud local'],
     examples: [i18n.t('weixin.cloud.helpExample'), '/cloud open 1', '/cloud local'],
     notes: [i18n.t('weixin.cloud.helpNote')],

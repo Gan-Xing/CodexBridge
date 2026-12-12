@@ -72,6 +72,8 @@ const records = [
 ];
 export const cloudEnvironmentOption: BridgeCommandOption = { name: '--env', shortcut: '-e', parameter: '<id>' };
 const cloudNew = { ...textAction('new', '-n'), options: [cloudEnvironmentOption] };
+const cloudList = { ...list, children: [action('next', '-nx'), action('prev', '-pv')] };
+const cloudLogin = { ...action('login', '-lg'), children: [action('status', '-s'), cancel, action('logout', '-out')] };
 const agentConfirm: BridgeCommandAction = {
   ...textAction('confirm', '-ok', 'c'), childOffsets: [0, 1], childParameter: '[number]',
   children: [textAction('approve', '-y', 'approved', 'accept', '确认'), textAction('reject', '-n', 'rejected', 'decline', 'deny', '拒绝', '驳回', '不同意')],
@@ -94,14 +96,14 @@ export const commandRegistry: readonly BridgeCommandDefinition[] = [
     threadTargets('archive', '-d', 'del', 'delete'), threadTargets('restore', '-r'), confirm, cancel], [], [cloud('list')]),
   fixedCommand('open', 'o', [], [], [cloud('open'), local('cloud', 'local')]),
   fixedCommand('status', 'st', [action('details', '-d', 'detail', 'full', '--details')], ['where'], [cloud('status')]),
-  command('cloud', 'cl', [action('help', '-h'), cloudNew, list, action('open', '-o'), action('status', '-s'),
+  command('cloud', 'cl', [action('help', '-h'), cloudLogin, cloudNew, cloudList, action('open', '-o'), action('status', '-s'),
     action('result', '-r'), textAction('reply', '-q'), action('local', '-b', 'exit')]),
   fixedCommand('stop', 'sp', [], ['interrupt'], [local('stop')]),
   fixedCommand('retry', 'rt', [], [], [local('retry')]),
   fixedCommand('delivery', 'dl', [action('confirm', '-ok'), action('resend', '-r'), action('dismiss', '-d')]),
   command('helps', 'h', [], ['help']),
   fixedCommand('usage', 'us'),
-  fixedCommand('login', 'lg', [list, cancel]),
+  fixedCommand('login', 'lg', [list, cancel], [], [cloud('login')]),
   fixedCommand('uploads', 'up', [action('status', '-s'), cancel], ['ul']),
   command('search', 'se'),
   fixedCommand('next', 'nx'),
@@ -209,6 +211,10 @@ export function renderCommandShortcuts(nameOrAlias: string, options: { weixin?: 
   for (const target of options.weixin === false ? [] : item.targets) {
     const variant = target.variant ? ` · /${target.variant}` : '';
     lines.push(`/${item.name} ${target.name} → /${item.shortcut} ${target.shortcut}${variant}`);
+    const destination = getCommandDefinition(target.command)?.actions.find(sub => sub.name === target.action);
+    for (const child of destination?.children ?? []) {
+      lines.push(`/${item.name} ${target.name} ${child.name} → /${item.shortcut} ${target.shortcut} ${child.shortcut}`);
+    }
   }
   for (const sub of item.actions) {
     lines.push(`/${item.name} ${sub.name} → /${item.shortcut} ${sub.shortcut}`);

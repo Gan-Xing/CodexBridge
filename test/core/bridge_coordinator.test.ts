@@ -5690,6 +5690,29 @@ test('registered command shortcuts share help, capability gates, and long and sh
   assert.doesNotMatch(otherHelp.messages[0].text, /--cloud|\/nc/);
 });
 
+test('WeChat list and open help describe the account directory and scoped fallback', async () => {
+  for (const locale of ['zh-CN', 'en']) {
+    const { runtime } = makeRuntime({ locale });
+    const send = (text: string, platform = 'weixin') => runtime.services.bridgeCoordinator.handleInboundEvent({
+      platform, externalScopeId: 'wx-directory-help', text,
+    });
+    for (const command of ['/th -h', '/o -h', '/cl -h']) {
+      const help = (await send(command)).messages[0].text;
+      assert.match(help, /\/th -c -nx/);
+      assert.match(help, /\/th -c -pv/);
+      assert.match(help, /\/o -c/);
+      assert.match(help, locale === 'en' ? /your own Codex account/ : /登录自己的 Codex 账号/);
+      assert.match(help, locale === 'en' ? /without a personal login/ : /尚未个人登录的已授权私聊/);
+    }
+    const login = (await send('/lg -h')).messages[0].text;
+    assert.match(login, /\/lg -c -s/);
+    assert.match(login, /\/lg -c -x/);
+    assert.match(login, /\/lg -c -out/);
+    assert.doesNotMatch((await send('/th -h', 'telegram')).messages[0].text, /\/th -c/);
+    assert.doesNotMatch((await send('/lg -h', 'telegram')).messages[0].text, /\/lg -c/);
+  }
+});
+
 test('instructions long and short actions preserve multiline text and literal options through confirmation', async (t) => {
   const body = '    --help 保持原文\n  第二行 --cloud  -c\n\n最后一行  \n\n';
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'weixin-shortcut-instructions-'));
