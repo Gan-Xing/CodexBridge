@@ -14,7 +14,7 @@ import { createFileJsonRepositories } from './store/file_json/create_file_json_r
 import { loadCodexProfilesFromEnv } from './providers/codex/config.js';
 import { WeixinCloudSessions } from './core/weixin_cloud_sessions.js';
 import { WeixinCloudAccounts } from './core/weixin_cloud_accounts.js';
-import { listCloudThreads } from './providers/codex/cloud_directory.js';
+import { createCloudDirectoryList } from './providers/codex/cloud_directory_refresh.js';
 import type { InboundTextEvent } from './types/platform.js';
 import { CodexAccountManager } from './providers/codex/account_manager.js';
 import { CodexGoalManager } from './providers/codex/goal_state.js';
@@ -271,7 +271,7 @@ async function runWeixinServe(args: string[]) {
     environmentId: process.env.CODEXBRIDGE_CLOUD_ENV_ID?.trim() || undefined,
     getCodexAccountId: event => cloudAccounts.delegatedIdentity(event),
     resolveAccount: event => cloudAccounts.resolveAccount(event),
-    accountDirectory: { list: listCloudThreads },
+    accountDirectory: { list: createCloudDirectoryList(bin) },
   });
   const bridgeRuntime = new WeixinBridgeRuntime({
     platformPlugin,
