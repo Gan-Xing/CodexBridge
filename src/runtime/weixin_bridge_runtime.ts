@@ -145,7 +145,7 @@ interface PendingScopeNotice {
 interface WeixinBridgeRuntimeOptions {
   platformPlugin: PlatformPluginLike;
   bridgeCoordinator: BridgeCoordinatorLike;
-  cloudSessions?: Pick<WeixinCloudSessions, 'handle' | 'isTurn' | 'prepareLocalSwitch' | 'localStatusHint' | 'destinationHint'>;
+  cloudSessions?: Pick<WeixinCloudSessions, 'handle' | 'isTurn' | 'targets' | 'prepareLocalSwitch' | 'localStatusHint' | 'destinationHint'>;
   automationJobs?: any;
   agentJobs?: any;
   assistantRecords?: any;
@@ -170,7 +170,7 @@ export class WeixinBridgeRuntime {
   platformPlugin: PlatformPluginLike;
 
   bridgeCoordinator: BridgeCoordinatorLike;
-  cloudSessions?: Pick<WeixinCloudSessions, 'handle' | 'isTurn' | 'prepareLocalSwitch' | 'localStatusHint' | 'destinationHint'>;
+  cloudSessions?: Pick<WeixinCloudSessions, 'handle' | 'isTurn' | 'targets' | 'prepareLocalSwitch' | 'localStatusHint' | 'destinationHint'>;
 
   automationJobs: any;
   agentJobs: any;
@@ -391,9 +391,11 @@ export class WeixinBridgeRuntime {
 
   scheduleInboundEvent(event: InboundTextEvent): Promise<RuntimeResponse> {
     const scopeId = String(event?.externalScopeId ?? '');
-    if (!scopeId) {
+    // Cloud serializes its own requests. A turn on one backend must not occupy the other's queue.
+    if (!scopeId || this.cloudSessions?.targets(event)) {
       return this.processInboundEvent(event);
     }
+    const localText = !parseSlashCommand(event.text);
 
     const pending = this.pendingInboundMerges.get(scopeId) ?? null;
     if (pending) {
@@ -414,7 +416,7 @@ export class WeixinBridgeRuntime {
       }
       this.pendingInboundMerges.delete(scopeId);
       this.clearPendingInboundTimer(pending);
-      const operation = this.enqueueScopeWork(scopeId, async () => this.processInboundEvent(mergedEvent));
+      const operation = this.enqueueScopeWork(scopeId, async () => this.processInboundEvent(mergedEvent, true));
       operation.then(pending.resolve, pending.reject);
       return operation;
     }
@@ -428,7 +430,7 @@ export class WeixinBridgeRuntime {
       return this.respondWhileScopeBusy(event);
     }
 
-    if (shouldDelayInboundEvent(event) && !this.cloudSessions?.isTurn(event)) {
+    if (shouldDelayInboundEvent(event)) {
       const deferred = createPendingInboundMerge(event);
       this.pendingInboundMerges.set(scopeId, deferred);
       debugRuntime('pending_inbound_merge_started', {
@@ -439,7 +441,7 @@ export class WeixinBridgeRuntime {
       return deferred.completion;
     }
 
-    return this.enqueueScopeWork(scopeId, async () => this.processInboundEvent(event));
+    return this.enqueueScopeWork(scopeId, async () => this.processInboundEvent(event, localText));
   }
 
   async respondWhileScopeBusy(event: InboundTextEvent): Promise<RuntimeResponse> {
@@ -501,7 +503,7 @@ export class WeixinBridgeRuntime {
       attachmentCount: Array.isArray(pending.event.attachments) ? pending.event.attachments.length : 0,
       hasText: Boolean(String(pending.event.text ?? '').trim()),
     });
-    const operation = this.enqueueScopeWork(scopeId, async () => this.processInboundEvent(pending.event));
+    const operation = this.enqueueScopeWork(scopeId, async () => this.processInboundEvent(pending.event, true));
     operation.then(pending.resolve, pending.reject);
     await operation.catch(() => {});
   }
@@ -516,19 +518,19 @@ export class WeixinBridgeRuntime {
     }));
   }
 
-  async processInboundEvent(event: InboundTextEvent): Promise<RuntimeResponse> {
-    return this.processInboundEventWithOptions(event, { deferPostResponseAction: false });
+  async processInboundEvent(event: InboundTextEvent, localText = false): Promise<RuntimeResponse> {
+    return this.processInboundEventWithOptions(event, { localText });
   }
 
   async processInboundEventWithOptions(
     event: InboundTextEvent,
     options: {
       deferPostResponseAction?: boolean;
+      localText?: boolean;
       suppressProgressDelivery?: boolean;
       suppressTyping?: boolean;
     } = {},
   ): Promise<RuntimeResponse> {
-    await this.flushPendingScopeNotice(event.externalScopeId);
     const streamState = createStreamState();
     debugRuntime('process_inbound_event_start', {
       scopeId: event.externalScopeId,
@@ -545,9 +547,14 @@ export class WeixinBridgeRuntime {
       : this.startTypingKeepalive(event.externalScopeId);
     try {
       const deliveryNotice = this.platformPlugin.deliveryCommand?.(event.externalScopeId, String(event.text ?? ''));
-      const notice = deliveryNotice ?? await this.cloudSessions?.handle(event);
-      const switchToLocal = notice == null && event.text.trimStart().startsWith('/')
-        ? this.cloudSessions?.prepareLocalSwitch(event) : null;
+      const command = parseBridgeCommand(event.text);
+      const localSelection = command && !command.helpRequested && (command.name === 'new' || command.name === 'open');
+      const switchToLocal = localSelection ? this.cloudSessions?.prepareLocalSwitch(event) : null;
+      // Capture the destination before waiting on network I/O or delivering a queued notice.
+      const [notice] = await Promise.all([
+        deliveryNotice ?? (options.localText ? null : this.cloudSessions?.handle(event)),
+        this.flushPendingScopeNotice(event.externalScopeId),
+      ]);
       const response: RuntimeResponse = notice != null ? { type: 'message', messages: [{ text: notice }] }
         : await this.bridgeCoordinator.handleInboundEvent(event, {
         onProgress: async (progress) => {

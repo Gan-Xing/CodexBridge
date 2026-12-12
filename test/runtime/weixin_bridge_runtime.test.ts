@@ -523,6 +523,10 @@ test('WeixinBridgeRuntime delivers Cloud replies and live status to WeChat and p
   let notifyStart!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const started = new Promise<void>(resolve => { notifyStart = resolve; });
+  let localStarted!: () => void;
+  let localRelease!: () => void;
+  const localRunning = new Promise<void>(resolve => { localStarted = resolve; });
+  const localGate = new Promise<void>(resolve => { localRelease = resolve; });
   const submissions: { prompt: string; threadId?: string }[] = [];
   const cloudSessions = new WeixinCloudSessions({
     stateDir, weixinAccountId: 'test-bot', getCodexAccountId: () => 'test-owner',
@@ -542,6 +546,10 @@ test('WeixinBridgeRuntime delivers Cloud replies and live status to WeChat and p
     coordinator: {
       async handleInboundEvent({ text }) {
         localMessages.push(text);
+        if (text === 'long local turn') {
+          localStarted();
+          await localGate;
+        }
         const response = completeResponse('Local answer');
         if (text === '/n') return { ...response, meta: { ...response.meta, localSessionSelected: true } };
         return response;
@@ -551,6 +559,7 @@ test('WeixinBridgeRuntime delivers Cloud replies and live status to WeChat and p
   });
   t.after(async () => {
     release();
+    localRelease();
     await runtime.waitForIdle();
     cloudSessions.close();
     rmSync(stateDir, { recursive: true, force: true });
@@ -564,6 +573,8 @@ test('WeixinBridgeRuntime delivers Cloud replies and live status to WeChat and p
   });
 
   await (await dispatch('before Cloud', '1')).completion;
+  const longLocal = await dispatch('long local turn', 'local-running');
+  await localRunning;
   await dispatch('/nc', 'arm');
   assert.equal(submissions.length, 0);
   await dispatch('/st', 'status-armed');
@@ -574,8 +585,14 @@ test('WeixinBridgeRuntime delivers Cloud replies and live status to WeChat and p
   await started;
   await dispatch('/st -c', '3');
   assert.match(delivery('3'), /awaiting Cloud reply/);
+  localRelease();
+  await longLocal.completion;
+  await dispatch('/o -l', 'leave-while-running');
+  await (await dispatch('local during Cloud turn', 'during')).completion;
+  assert.equal(delivery('during'), 'Local answer');
   release();
   await creating.completion;
+  await dispatch('/o -c 1', 'reopen');
   assert.match(delivery('2'), /Cloud answer for first question/);
 
   await (await dispatch('follow-up question', '4')).completion;
@@ -586,7 +603,7 @@ test('WeixinBridgeRuntime delivers Cloud replies and live status to WeChat and p
     { prompt: 'first question', threadId: undefined },
     { prompt: 'follow-up question', threadId: thread },
   ]);
-  assert.deepEqual(localMessages, ['before Cloud', '/st', 'back on 144']);
+  assert.deepEqual(localMessages, ['before Cloud', 'long local turn', '/st', 'local during Cloud turn', 'back on 144']);
   assert.ok(sent.every(item => item.externalScopeId === scope));
   assert.equal(delivery('6'), 'Local answer');
 
