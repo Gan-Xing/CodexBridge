@@ -20,6 +20,19 @@ function expectedProviderNativeImageArtifact(imagePath: string, sizeBytes: numbe
   };
 }
 
+test('stdio decodes whole UTF-8 frames across chunks and handles adjacent JSON records', () => {
+  const client = new CodexAppClient({ codexCliBin: 'codex' });
+  const lines: string[] = [];
+  client.handleMessage = (line) => { lines.push(JSON.parse(String(line)).text); };
+  const first = JSON.stringify({ text: '微信🚧'.repeat(100) });
+  const second = JSON.stringify({ text: '完成' });
+  const payload = Buffer.from(first + '\r\n\n' + second + '\n');
+  for (let start = 0; start < payload.length; start += 7) {
+    client.handleStdioData(payload.subarray(start, start + 7));
+  }
+  assert.deepEqual(lines, ['微信🚧'.repeat(100), '完成']);
+});
+
 test('CodexAppClient listThreads returns preview rows and nextCursor', async () => {
   const client = new CodexAppClient({
     codexCliBin: 'codex',
