@@ -1,3 +1,4 @@
+import type { WeixinCloudSessions } from '../core/weixin_cloud_sessions.js';
 import { inboundJournalKey } from '../platforms/weixin/delivery_journal.js';
 import { parseSlashCommand } from '../core/command_parser.js';
 import { isAgentCommandEnabled } from '../core/command_availability.js';
@@ -143,6 +144,7 @@ interface PendingScopeNotice {
 interface WeixinBridgeRuntimeOptions {
   platformPlugin: PlatformPluginLike;
   bridgeCoordinator: BridgeCoordinatorLike;
+  cloudSessions?: Pick<WeixinCloudSessions, 'handle' | 'isTurn'>;
   automationJobs?: any;
   agentJobs?: any;
   assistantRecords?: any;
@@ -167,6 +169,7 @@ export class WeixinBridgeRuntime {
   platformPlugin: PlatformPluginLike;
 
   bridgeCoordinator: BridgeCoordinatorLike;
+  cloudSessions?: Pick<WeixinCloudSessions, 'handle' | 'isTurn'>;
 
   automationJobs: any;
   agentJobs: any;
@@ -217,6 +220,7 @@ export class WeixinBridgeRuntime {
   constructor({
     platformPlugin,
     bridgeCoordinator,
+    cloudSessions,
     automationJobs = null,
     agentJobs = null,
     assistantRecords = null,
@@ -229,9 +233,10 @@ export class WeixinBridgeRuntime {
     automationPollMs = 30_000,
     internalThreadCleanupMs = 24 * 60 * 60 * 1000,
     locale = null,
-  }) {
+  }: WeixinBridgeRuntimeOptions) {
     this.platformPlugin = platformPlugin;
     this.bridgeCoordinator = bridgeCoordinator;
+    this.cloudSessions = cloudSessions;
     this.automationJobs = automationJobs;
     this.agentJobs = agentJobs;
     this.assistantRecords = assistantRecords;
@@ -321,7 +326,7 @@ export class WeixinBridgeRuntime {
     const command = parseSlashCommand(String(event?.text ?? ''));
     if (command) {
       await this.flushPendingInboundMerge(event.externalScopeId);
-      if (shouldScheduleSlashCommand(command)) {
+      if (shouldScheduleSlashCommand(command) || (command.name === 'cloud' && this.cloudSessions?.isTurn(event))) {
         const task = this.processInboundEventWithOptions(event, { deferPostResponseAction: true }).catch(async (error) => {
           await this.onError(error);
           throw error;
@@ -439,7 +444,7 @@ export class WeixinBridgeRuntime {
   async respondWhileScopeBusy(event: InboundTextEvent): Promise<RuntimeResponse> {
     const content = [
       this.i18n.t('coordinator.blocked.active'),
-      this.i18n.t('coordinator.blocked.waitOrStop'),
+      this.i18n.t(this.cloudSessions?.isTurn(event) ? 'weixin.cloud.wait' : 'coordinator.blocked.waitOrStop'),
     ].join('\n');
     const typingStart = this.safeSendTyping(event.externalScopeId, 'start');
     try {
@@ -539,7 +544,8 @@ export class WeixinBridgeRuntime {
       : this.startTypingKeepalive(event.externalScopeId);
     try {
       const deliveryNotice = this.platformPlugin.deliveryCommand?.(event.externalScopeId, String(event.text ?? ''));
-      const response: RuntimeResponse = deliveryNotice ? { type: 'message', messages: [{ text: deliveryNotice }] }
+      const notice = deliveryNotice ?? await this.cloudSessions?.handle(event);
+      const response: RuntimeResponse = notice != null ? { type: 'message', messages: [{ text: notice }] }
         : await this.bridgeCoordinator.handleInboundEvent(event, {
         onProgress: async (progress) => {
           if (options.suppressProgressDelivery || inboundJournalKey(event)) {

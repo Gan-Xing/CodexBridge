@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { WeixinCloudSessions } from '../../src/core/weixin_cloud_sessions.js';
 import { WeixinBridgeRuntime } from '../../src/runtime/weixin_bridge_runtime.js';
 import { createI18n } from '../../src/i18n/index.js';
 
@@ -28,6 +32,7 @@ async function withEnvOverride<T>(
 
 interface RuntimeHarnessOptions {
   coordinator: any;
+  cloudSessions?: WeixinCloudSessions;
   automationJobs?: any;
   agentJobs?: any;
   assistantRecords?: any;
@@ -46,6 +51,7 @@ interface RuntimeHarnessOptions {
 
 function makeRuntime({
   coordinator,
+  cloudSessions,
   automationJobs = null,
   agentJobs = null,
   assistantRecords = null,
@@ -104,6 +110,7 @@ function makeRuntime({
       },
     },
     bridgeCoordinator: coordinator,
+    cloudSessions,
     automationJobs,
     agentJobs,
     assistantRecords,
@@ -506,6 +513,80 @@ test('WeixinBridgeRuntime dispatches plain-text turns in the background so slash
     { externalScopeId: 'wxid_1', content: 'stop requested' },
     { externalScopeId: 'wxid_1', content: 'final answer' },
   ]);
+});
+
+test('WeixinBridgeRuntime delivers Cloud replies and live status to WeChat and preserves local routing', { timeout: 5000 }, async t => {
+  const scope = 'test-weixin-dm';
+  const thread = '00000000-0000-4000-8000-000000000001';
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'wx-cloud-runtime-'));
+  let release!: () => void;
+  let notifyStart!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { notifyStart = resolve; });
+  const submissions: { prompt: string; threadId?: string }[] = [];
+  const cloudSessions = new WeixinCloudSessions({
+    stateDir, weixinAccountId: 'test-bot', getCodexAccountId: () => 'test-owner',
+    allowedScopes: [scope], bin: 'codex', cwd: stateDir,
+    run: async ({ prompt, threadId, onThreadStarted }) => {
+      submissions.push({ prompt, threadId });
+      onThreadStarted?.(thread);
+      notifyStart();
+      await gate;
+      return { threadId: thread, text: 'Cloud answer for ' + prompt };
+    },
+  });
+  const localMessages: string[] = [];
+  const sent: { externalScopeId: string; content: string; replyKey?: string }[] = [];
+  const runtime = makeRuntime({
+    cloudSessions,
+    coordinator: {
+      async handleInboundEvent({ text }) {
+        localMessages.push(text);
+        return completeResponse('Local answer');
+      },
+    },
+    sendText: payload => { sent.push(payload); },
+  });
+  t.after(async () => {
+    release();
+    await runtime.waitForIdle();
+    cloudSessions.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+  const dispatch = (text: string, id: string) => runtime.dispatchInboundEvent({
+    platform: 'weixin', externalScopeId: scope, locale: 'en', text,
+    metadata: {
+      weixinDeliveryKey: 'test-delivery-' + id,
+      weixin: { chatType: 'dm', senderId: scope, messageId: id },
+    },
+  });
+
+  await (await dispatch('before Cloud', '1')).completion;
+  const creating = await dispatch('/cloud new first question', '2');
+  assert.equal(creating?.type, 'scheduled');
+  await started;
+  await dispatch('/cloud status', '3');
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].content, /awaiting Cloud reply/);
+  assert.equal(sent[1].replyKey, 'test-delivery-3');
+  release();
+  await creating.completion;
+  assert.match(sent[2].content, /Cloud answer for first question/);
+  assert.equal(sent[2].replyKey, 'test-delivery-2');
+
+  await (await dispatch('follow-up question', '4')).completion;
+  assert.match(sent[3].content, /Cloud answer for follow-up question/);
+  assert.equal(sent[3].replyKey, 'test-delivery-4');
+  await dispatch('/cloud local', '5');
+  await (await dispatch('back on 144', '6')).completion;
+  assert.deepEqual(submissions, [
+    { prompt: 'first question', threadId: undefined },
+    { prompt: 'follow-up question', threadId: thread },
+  ]);
+  assert.deepEqual(localMessages, ['before Cloud', 'back on 144']);
+  assert.equal(sent.length, 6);
+  assert.ok(sent.every(delivery => delivery.externalScopeId === scope));
+  assert.equal(sent.at(-1)?.content, 'Local answer');
 });
 
 test('WeixinBridgeRuntime swallows a single slash keepalive pulse without replying or forwarding to Codex', async () => {
