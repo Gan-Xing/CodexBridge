@@ -50,6 +50,7 @@ export interface WeixinOfficialTransport {
     cdnBaseUrl: string;
   }): Promise<{
     messageId: string;
+    lastReceiptId?: string | null;
     captionMessageId?: string | null;
     captionError?: string | null;
     captionErrorCode?: number | null;

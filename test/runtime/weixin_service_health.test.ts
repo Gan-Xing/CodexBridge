@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { CodexNativeApiServer } from '../../packages/codex-native-api/src/native_api_server.js';
 import { CodexAppClient } from '../../src/providers/codex/app_client.js';
 import { readHealthSnapshot, WeixinServiceHealth, type LiveCodexClient } from '../../src/runtime/weixin_service_health.js';
 
@@ -87,4 +88,34 @@ test('keeps exact receipts and reauthorization state across service restarts for
   const switched = new WeixinServiceHealth(dir, 'different-account', profiles, () => false);
   assert.equal(switched.snapshot.lastInbound, null);
   await switched.stop();
+});
+
+
+test('embedded native API stays busy until model work ends after a caller disconnects', async t => {
+  let signalEntered!: () => void;
+  let unblock!: () => void;
+  const entered = new Promise<void>(resolve => { signalEntered = resolve; });
+  const blocked = new Promise<void>(resolve => { unblock = resolve; });
+  const server = new CodexNativeApiServer({
+    resolveRuntimeContext: async () => {
+      signalEntered();
+      await blocked;
+      throw new Error('finished test request');
+    },
+  });
+  await server.start();
+  t.after(() => server.stop());
+  const controller = new AbortController();
+  const call = fetch(server.baseUrl + '/v1/models', { signal: controller.signal }).catch(() => null);
+  try {
+    await entered;
+    assert.equal(server.activeRequests, 1);
+    controller.abort();
+    await call;
+    assert.equal(server.activeRequests, 1);
+  } finally {
+    unblock();
+  }
+  await tick();
+  assert.equal(server.activeRequests, 0);
 });

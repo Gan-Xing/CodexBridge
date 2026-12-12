@@ -1024,3 +1024,20 @@ test('WeixinOfficialTransport.sendMediaFile uploads video media with thumbnail m
 function hasFfmpeg() {
   return hasFfmpegTools();
 }
+
+test('media confirmation preserves the exact server ID separately from the client ID', async () => {
+  const { sendFileMessageWeixin } = await import('../../../../src/platforms/weixin/official/send.js');
+  const result = await sendFileMessageWeixin({
+    to: 'wx-receipt-test', text: '', fileName: 'receipt.txt',
+    uploaded: {
+      filekey: 'key', downloadEncryptedQueryParam: 'query', aeskey: '00000000000000000000000000000000',
+      fileSize: 1, fileSizeCiphertext: 16, fileMd5: 'md5', durationMs: null, thumb: null,
+    },
+    opts: {
+      baseUrl: 'https://example.invalid',
+      fetchImpl: async () => new Response('{"message_id":7537639062266672392}'),
+    },
+  });
+  assert.equal(result.serverMessageId, '7537639062266672392');
+  assert.notEqual(result.messageId, result.serverMessageId);
+});
