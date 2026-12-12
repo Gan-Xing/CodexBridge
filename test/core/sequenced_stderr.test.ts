@@ -1,0 +1,25 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { writeSequencedDebugLog } from '../../src/core/sequenced_stderr.js';
+
+test('always-on bridge diagnostics retain operational fields and hide message text, identifiers and raw errors', t => {
+  const previous = process.env.CODEXBRIDGE_DEBUG_WEIXIN;
+  delete process.env.CODEXBRIDGE_DEBUG_WEIXIN;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEXBRIDGE_DEBUG_WEIXIN;
+    else process.env.CODEXBRIDGE_DEBUG_WEIXIN = previous;
+  });
+  let log = '';
+  t.mock.method(process.stderr, 'write', line => { log += line; return true; });
+  const data = { textPreview: 'private message', scopeId:'private-peer', error:'timed out secret-detail',
+    messages:[{text:'private nested'}], durationMs: 42, messageCount: 2, messageId:'9007199254740997', outputState:'complete' };
+  writeSequencedDebugLog('weixin-runtime','delivery',data,{envVar:null});
+  assert.doesNotMatch(log,/private|secret-detail/);
+  assert.match(log,/"errorKind":"timeout"/);
+  assert.match(log,/"durationMs":42/);
+  assert.match(log,/"messageCount":2/);
+  assert.match(log,/9007199254740997/);
+  process.env.CODEXBRIDGE_DEBUG_WEIXIN='1';
+  writeSequencedDebugLog('bridge-coordinator','diagnose',data,{envVar:null});
+  assert.match(log,/private message/);
+});
