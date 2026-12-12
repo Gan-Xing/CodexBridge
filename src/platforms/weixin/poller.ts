@@ -1,3 +1,5 @@
+import { inboundJournalKey, type WeixinDeliveryJournal } from './delivery_journal.js';
+import type { InboundTextEvent } from '../../types/platform.js';
 import { parseSlashCommand } from '../../core/command_parser.js';
 
 interface CompletionLike {
@@ -10,14 +12,11 @@ interface EventOutcome {
 }
 
 interface WeixinPollerPlugin {
+  openDeliveryJournal?: () => WeixinDeliveryJournal;
+  resumePendingReplies?: () => Promise<void>;
   loadSyncCursor?: () => string | null;
   pollOnce(params: { syncCursor: string | null }): Promise<{ syncCursor?: string | null; events?: unknown[] }>;
   commitSyncCursor?: (syncCursor: string | null | undefined) => Promise<void>;
-}
-
-interface PendingCursorCommit {
-  syncCursor: string | null | undefined;
-  afterCommitActions: Array<() => Promise<void> | void>;
 }
 
 interface WeixinPollerOptions {
@@ -40,9 +39,6 @@ export class WeixinPoller {
     this.sleep = sleep;
     this.running = false;
     this.nextSyncCursor = null;
-    this.pendingCursorCommits = [];
-    this.commitPumpPromise = null;
-    this.commitBlocked = false;
   }
 
   plugin: WeixinPollerPlugin;
@@ -51,34 +47,48 @@ export class WeixinPoller {
   sleep: (ms: number) => Promise<void>;
   running: boolean;
   nextSyncCursor: string | null;
-  pendingCursorCommits: PendingCursorCommit[];
-  commitPumpPromise: Promise<void> | null;
-  commitBlocked: boolean;
+  journal?: WeixinDeliveryJournal;
 
   async start() {
     this.running = true;
     this.nextSyncCursor = this.plugin.loadSyncCursor?.() ?? null;
+    this.journal = this.plugin.openDeliveryJournal?.();
+    this.journal?.recover();
+    let initial = Boolean(this.journal);
+    const background = new Set<Promise<void>>();
+    let recovery: Promise<void> | null = null;
     while (this.running) {
       try {
-        const result = await this.plugin.pollOnce({ syncCursor: this.nextSyncCursor });
-        this.nextSyncCursor = result?.syncCursor ?? this.nextSyncCursor;
-        const dispatchOutcome = await this.dispatchEvents(result?.events ?? []);
-        void dispatchOutcome.completion.catch(async (error) => {
-          // Service-mode cursor persistence must not wait on long-running turn completion.
-          // We still surface background failures through onError for observability.
-          await this.onError(error);
-        });
-        this.enqueueCursorCommit({
-          syncCursor: result?.syncCursor ?? this.nextSyncCursor,
-          afterCommitActions: dispatchOutcome.afterCommitActions,
-        });
-        this.ensureCommitPump();
+        const result = initial
+          ? { events: [], syncCursor: this.nextSyncCursor }
+          : await this.plugin.pollOnce({ syncCursor: this.nextSyncCursor });
+        initial = false;
+        const events = collapseRestartEvents(result?.events ?? []);
+        this.journal?.receive(events as InboundTextEvent[], this.nextSyncCursor);
+        const cursor = result?.syncCursor ?? this.nextSyncCursor;
+        if (this.journal) {
+          await this.plugin.commitSyncCursor?.(cursor);
+          this.nextSyncCursor = cursor;
+        }
+        const outcome = await this.dispatchEvents(this.journal?.received() ?? events);
+        const task = outcome.completion.catch(this.onError);
+        background.add(task);
+        void task.finally(() => background.delete(task));
+        if (!this.journal) {
+          await this.plugin.commitSyncCursor?.(cursor);
+          this.nextSyncCursor = cursor;
+        }
+        for (const action of outcome.afterCommitActions) await action();
+        if (!recovery && this.plugin.resumePendingReplies) {
+          recovery = this.plugin.resumePendingReplies().catch(this.onError).finally(() => { recovery = null; });
+        }
       } catch (error) {
         await this.onError(error);
         await this.sleep(2000);
       }
     }
-    await this.commitPumpPromise;
+    await Promise.allSettled(background);
+    await recovery;
   }
 
   stop() {
@@ -88,55 +98,40 @@ export class WeixinPoller {
   async dispatchEvents(events: unknown[]) {
     const completions: Promise<void>[] = [];
     const afterCommitActions: Array<() => Promise<void> | void> = [];
-    for (const event of collapseRestartEvents(events)) {
-      const outcome = await this.onEvent(event);
-      const completion = extractCompletionPromise(outcome);
-      if (completion) {
-        completions.push(completion);
-      }
-      const afterCommit = extractAfterCommitAction(outcome);
-      if (afterCommit) {
-        afterCommitActions.push(afterCommit);
+    for (const event of events) {
+      const key = this.journal && inboundJournalKey(event as InboundTextEvent);
+      if (key && !this.journal.begin(key)) continue;
+      const finish = (interrupted = false) => {
+        if (key) this.journal.finish(key, interrupted);
+      };
+      try {
+        const outcome = await this.onEvent(event);
+        const completion = extractCompletionPromise(outcome);
+        const action = extractAfterCommitAction(outcome);
+        if (completion) {
+          completions.push(completion.then(() => { if (!action) finish(); }, error => {
+            finish(true);
+            return this.onError(error);
+          }));
+        }
+        if (action) {
+          afterCommitActions.push(async () => {
+            if (completion) await completion;
+            try { await action(); finish(); } catch (error) { finish(true); throw error; }
+          });
+        } else if (!completion) {
+          finish();
+        }
+      } catch (error) {
+        if (!key) throw error;
+        finish(true);
+        await this.onError(error);
       }
     }
     return {
       completion: completions.length === 0 ? Promise.resolve() : Promise.all(completions).then(() => {}),
       afterCommitActions,
     };
-  }
-
-  enqueueCursorCommit(entry: PendingCursorCommit) {
-    this.pendingCursorCommits.push(entry);
-  }
-
-  ensureCommitPump() {
-    if (this.commitPumpPromise || this.commitBlocked) {
-      return;
-    }
-    this.commitPumpPromise = this.runCommitPump()
-      .finally(() => {
-        this.commitPumpPromise = null;
-        if (this.pendingCursorCommits.length > 0 && !this.commitBlocked) {
-          this.ensureCommitPump();
-        }
-      });
-  }
-
-  async runCommitPump() {
-    while (this.pendingCursorCommits.length > 0) {
-      const entry = this.pendingCursorCommits[0];
-      try {
-        await this.plugin.commitSyncCursor?.(entry.syncCursor);
-        for (const afterCommit of entry.afterCommitActions) {
-          await afterCommit();
-        }
-        this.pendingCursorCommits.shift();
-      } catch (error) {
-        this.commitBlocked = true;
-        await this.onError(error);
-        return;
-      }
-    }
   }
 }
 

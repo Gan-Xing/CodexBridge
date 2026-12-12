@@ -169,6 +169,8 @@ export interface SendMessageReq {
 }
 
 export interface SendMessageResp {
+  message_id?: string;
+  errcode?: number;
   ret?: number;
   errmsg?: string;
 }

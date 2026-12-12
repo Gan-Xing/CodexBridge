@@ -1,3 +1,4 @@
+import { inboundJournalKey } from '../platforms/weixin/delivery_journal.js';
 import { parseSlashCommand } from '../core/command_parser.js';
 import { isAgentCommandEnabled } from '../core/command_availability.js';
 import { writeSequencedDebugLog } from '../core/sequenced_stderr.js';
@@ -11,6 +12,7 @@ import type {
 import type { OutputArtifact, ProviderApprovalRequest, ProviderTurnProgress } from '../types/provider.js';
 
 interface DeliveryResult {
+  durable?: boolean;
   success: boolean;
   deliveredCount: number;
   deliveredText: string;
@@ -55,7 +57,10 @@ interface PlatformPluginLike {
   stop(): Promise<void>;
   pollOnce(): Promise<{ syncCursor?: string | null; events: InboundTextEvent[] }>;
   commitSyncCursor?(syncCursor: string | null | undefined): Promise<void> | void;
-  sendText(params: { externalScopeId: string; content: string }): Promise<DeliveryResult | null | undefined>;
+  markMediaPending?(key: string, pending: boolean): void;
+  stageFinalReply?(key: string, scope: string, content: string): void;
+  deliveryCommand?(scope: string, text: string): string | null;
+  sendText(params: { externalScopeId: string; content: string; replyKey?: string; part?: string }): Promise<DeliveryResult | null | undefined>;
   sendTyping?(params: { externalScopeId: string; status: 'start' | 'stop' }): Promise<void> | void;
   sendMedia?(params: { externalScopeId: string; filePath: string; caption?: string | null }): Promise<PlatformMediaDeliveryResult | null | undefined>;
 }
@@ -441,6 +446,7 @@ export class WeixinBridgeRuntime {
       const delivery = await this.sendTextWithRetry({
         externalScopeId: event.externalScopeId,
         content,
+        replyKey: inboundJournalKey(event),
       });
       if (!delivery.success && this.isRateLimitedDeliveryFailure(delivery)) {
         await this.ensureScopeNoticeDelivered(
@@ -532,9 +538,11 @@ export class WeixinBridgeRuntime {
       ? async () => {}
       : this.startTypingKeepalive(event.externalScopeId);
     try {
-      const response = await this.bridgeCoordinator.handleInboundEvent(event, {
+      const deliveryNotice = this.platformPlugin.deliveryCommand?.(event.externalScopeId, String(event.text ?? ''));
+      const response: RuntimeResponse = deliveryNotice ? { type: 'message', messages: [{ text: deliveryNotice }] }
+        : await this.bridgeCoordinator.handleInboundEvent(event, {
         onProgress: async (progress) => {
-          if (options.suppressProgressDelivery) {
+          if (options.suppressProgressDelivery || inboundJournalKey(event)) {
             return;
           }
           await this.handleProgressUpdate(event, streamState, progress);
@@ -571,64 +579,40 @@ export class WeixinBridgeRuntime {
       const hasCompleteMediaOnlyFinal = !hasComparableFinalText
         && artifactMessages.length > 0
         && (codexTurnMeta?.outputState ?? 'complete') === 'complete';
-      if (hasCompleteMediaOnlyFinal) {
-        await this.stopPreviewStreaming(streamState);
-        const finalDelivery: FinalDelivery = {
-          source: codexTurnMeta?.finalSource ?? 'thread_items_media',
-          mode: 'media_only_complete',
-          finalText: '',
-          sentContent: '',
-          delivered: true,
-          rateLimited: false,
-          error: null,
-        };
-        response.meta = {
-          ...(response.meta ?? {}),
-          runtimeDelivery: {
-            mode: finalDelivery.mode,
-            delivered: finalDelivery.delivered,
-            rateLimited: finalDelivery.rateLimited,
-            error: finalDelivery.error,
-            errorCode: finalDelivery.errorCode ?? null,
-          },
-        };
-        debugRuntime('final_delivery_decision', {
-          scopeId: event.externalScopeId,
-          outputState: codexTurnMeta?.outputState ?? null,
-          finalSource: finalDelivery.source,
-          finalText: '',
-          streamedPreview: truncateDebugText(streamState.streamedText),
-          previewChunkCount: streamState.sentChunkCount,
-          completionMode: finalDelivery.mode,
-          deliveryContent: finalDelivery.sentContent,
-        });
-      } else if (hasComparableFinalText || codexTurnMeta) {
-        const finalDelivery = await this.ensureFinalDelivered(event, streamState, response, codexTurnMeta);
-        response.meta = {
-          ...(response.meta ?? {}),
-          runtimeDelivery: {
-            mode: finalDelivery.mode,
-            delivered: finalDelivery.delivered,
-            rateLimited: finalDelivery.rateLimited,
-            error: finalDelivery.error,
-            errorCode: finalDelivery.errorCode ?? null,
-          },
-        };
-        debugRuntime('final_delivery_decision', {
-          scopeId: event.externalScopeId,
-          outputState: codexTurnMeta?.outputState ?? null,
-          finalSource: finalDelivery.source,
-          finalText: truncateDebugText(finalDelivery.finalText),
-          streamedPreview: truncateDebugText(streamState.streamedText),
-          previewChunkCount: streamState.sentChunkCount,
-          completionMode: finalDelivery.mode,
-          deliveryContent: truncateDebugText(finalDelivery.sentContent),
-        });
+      const key = inboundJournalKey(event);
+      if (key && artifactMessages.length) this.platformPlugin.markMediaPending?.(key, true);
+      let finalDelivery: FinalDelivery | null = null;
+      if (!hasCompleteMediaOnlyFinal && (hasComparableFinalText || codexTurnMeta)) {
+        finalDelivery = await this.ensureFinalDelivered(event, streamState, response, codexTurnMeta);
       } else {
         await this.stopPreviewStreaming(streamState);
       }
       if (artifactMessages.length > 0) {
-        await this.deliverArtifactMessages(event, artifactMessages);
+        const mediaDelivered = await this.deliverArtifactMessages(event, artifactMessages);
+        if (key && mediaDelivered) this.platformPlugin.markMediaPending?.(key, false);
+        if (!finalDelivery || !mediaDelivered) {
+          finalDelivery = {
+            source: codexTurnMeta?.finalSource ?? 'thread_items_media',
+            mode: mediaDelivered ? 'media_only_complete' : 'media_delivery_incomplete',
+            finalText: finalDelivery?.finalText ?? '', sentContent: finalDelivery?.sentContent ?? '',
+            delivered: mediaDelivered && (finalDelivery?.delivered ?? true),
+            rateLimited: finalDelivery?.rateLimited ?? false, error: finalDelivery?.error ?? null,
+          };
+        }
+      }
+      if (finalDelivery) {
+        response.meta = {
+          ...(response.meta ?? {}),
+          runtimeDelivery: {
+            mode: finalDelivery.mode, delivered: finalDelivery.delivered, rateLimited: finalDelivery.rateLimited,
+            error: finalDelivery.error, errorCode: finalDelivery.errorCode ?? null,
+          },
+        };
+        debugRuntime('final_delivery_decision', {
+          scopeId: event.externalScopeId, outputState: codexTurnMeta?.outputState ?? null,
+          finalSource: finalDelivery.source, completionMode: finalDelivery.mode, delivered: finalDelivery.delivered,
+          previewChunkCount: streamState.sentChunkCount,
+        });
       }
       if (!options.deferPostResponseAction) {
         await this.runPostResponseAction(response, event);
@@ -795,13 +779,17 @@ export class WeixinBridgeRuntime {
         : null
       : null,
   ): Promise<FinalDelivery> {
-    await this.stopPreviewStreaming(streamState);
-
     const outputState = codexTurnMeta?.outputState ?? 'complete';
     const errorMessage = String(codexTurnMeta?.errorMessage ?? '').trim();
     const finalText = extractResponseMessageText(response);
     const artifactMessages = extractResponseArtifactMessages(response);
     const normalizedFinal = normalizeComparableText(finalText);
+    const key = inboundJournalKey(event);
+    if (key && outputState === 'complete' && normalizedFinal) {
+      // Durable events send typing while the model runs, so there is no preview to reconcile.
+      this.platformPlugin.stageFinalReply?.(key, event.externalScopeId, finalText);
+    }
+    await this.stopPreviewStreaming(streamState);
     debugRuntime('final_delivery_begin', {
       scopeId: event.externalScopeId,
       outputState,
@@ -831,6 +819,7 @@ export class WeixinBridgeRuntime {
         const delivery = await this.sendTextWithRetry({
           externalScopeId: event.externalScopeId,
           content: commitContent,
+          replyKey: inboundJournalKey(event),
         });
         partialCommitDelivery = delivery;
         if (delivery.success) {
@@ -857,6 +846,7 @@ export class WeixinBridgeRuntime {
       const failureDelivery = await this.sendTextWithRetry({
         externalScopeId: event.externalScopeId,
         content: failureMessage,
+        replyKey: inboundJournalKey(event), part: 'error',
       });
       if (
         !failureDelivery.success
@@ -946,6 +936,7 @@ export class WeixinBridgeRuntime {
       const delivery = await this.sendTextWithRetry({
         externalScopeId: event.externalScopeId,
         content: commitContent,
+          replyKey: inboundJournalKey(event),
       });
       if (delivery.success) {
         return {
@@ -959,6 +950,7 @@ export class WeixinBridgeRuntime {
         };
       }
       lastFailedDelivery = delivery;
+      if (delivery.durable) break;
       debugRuntime('final_delivery_attempt_failed', {
         scopeId: event.externalScopeId,
         attempt,
@@ -1031,12 +1023,14 @@ export class WeixinBridgeRuntime {
 
   async sendTextWithRetry({
     externalScopeId,
-    content,
+    content, replyKey, part,
   }: {
     externalScopeId: string;
     content: string;
+    replyKey?: string;
+    part?: string;
   }): Promise<DeliveryResult> {
-    const result = await this.platformPlugin.sendText({ externalScopeId, content });
+    const result = await this.platformPlugin.sendText({ externalScopeId, content, ...(replyKey ? { replyKey, part } : {}) });
     return this.normalizeTextDeliveryResult(result, content);
   }
 
@@ -1131,7 +1125,7 @@ export class WeixinBridgeRuntime {
   async deliverArtifactMessages(
     event: InboundTextEvent,
     artifacts: OutputArtifact[],
-  ): Promise<void> {
+  ): Promise<boolean> {
     debugRuntime('artifact_delivery_begin', {
       scopeId: event.externalScopeId,
       artifactCount: artifacts.length,
@@ -1146,6 +1140,7 @@ export class WeixinBridgeRuntime {
     for (const artifact of artifacts) {
       const filePath = String(artifact?.path ?? '').trim();
       if (!filePath) {
+        deliveryErrors.push(this.i18n.t('runtime.error.unknownDeliveryFailure'));
         continue;
       }
       const result = await this.sendMediaWithRetry({
@@ -1177,7 +1172,7 @@ export class WeixinBridgeRuntime {
         artifactCount: artifacts.length,
         errorCount: 0,
       });
-      return;
+      return true;
     }
     debugRuntime('artifact_delivery_complete', {
       scopeId: event.externalScopeId,
@@ -1187,6 +1182,7 @@ export class WeixinBridgeRuntime {
     });
     const failureDelivery = await this.sendTextWithRetry({
       externalScopeId: event.externalScopeId,
+      replyKey: inboundJournalKey(event), part: 'attachment-error',
       content: this.i18n.t('runtime.error.attachmentDeliveryFailed', {
         error: deliveryErrors[0] ?? this.i18n.t('runtime.error.unknownDeliveryFailure'),
       }),
@@ -1197,6 +1193,7 @@ export class WeixinBridgeRuntime {
         this.i18n.t('runtime.error.weixinRateLimitedNotice'),
       );
     }
+    return false;
   }
 
   async runPostResponseAction(response: RuntimeResponse, event: InboundTextEvent): Promise<void> {

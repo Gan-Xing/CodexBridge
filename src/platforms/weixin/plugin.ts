@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { WeixinDeliveryJournal } from './delivery_journal.js';
 import { WeixinAccountStore } from './account_store.js';
 import {
   createWeixinOfficialTransport,
@@ -10,6 +11,7 @@ import {
   MessageItemType,
   type MessageItem,
   type WeixinMessage,
+  type SendMessageResp,
 } from './official/types.js';
 import {
   findAccountIdsByContextToken,
@@ -164,6 +166,78 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
   private markSessionExpired(): void {
     pauseSession(this.config.accountId);
     this.onActivity?.({ kind: 'reauthorization_required' });
+  }
+
+  serviceHealth?: () => unknown;
+  private journal?: WeixinDeliveryJournal;
+  private activeDeliveries = new Map<number, Promise<{ success: boolean; error: string; errorCode?: number }>>();
+
+  openDeliveryJournal() {
+    if (!this.config.accountId) throw new Error('Missing WeChat account');
+    return this.journal ??= new WeixinDeliveryJournal(this.config.accountsDir, this.config.accountId);
+  }
+
+  deliveryCommand(scope: string, text: string): string | null {
+    if (!this.journal || !/^\/delivery(?:\s|$)/i.test(text.trim())) return null;
+    const [, action, rawId, ...extra] = text.trim().split(/\s+/);
+    if (!action) return this.journal.status(scope, this.i18n);
+    if (!extra.length && action === 'dismiss' && this.journal.dismiss(scope, rawId ?? '')) return this.i18n.t('weixin.delivery.dismissed');
+    if (!extra.length && ['resend','confirm'].includes(action) && /^\d+$/.test(rawId ?? '')) {
+      const updated = this.journal.resolve(scope, Number(rawId), action === 'confirm');
+      return updated ? this.i18n.t('weixin.delivery.updated') : this.i18n.t('weixin.delivery.missing');
+    }
+    return this.i18n.t('weixin.delivery.usage');
+  }
+
+  markMediaPending(key: string, pending: boolean) {
+    this.journal?.mediaPending(key, pending);
+  }
+
+  stageFinalReply(key: string, scope: string, content: string) {
+    if (!content || !this.journal) return;
+    this.journal.enqueue(key, 'final', scope, splitWeixinText(formatWeixinText(content), this.config.maxMessageLength));
+  }
+
+  async resumePendingReplies() {
+    for (const id of this.journal?.due() ?? []) await this.deliverStoredReply(id);
+  }
+
+  private deliverStoredReply(id: number) {
+    const active = this.activeDeliveries.get(id);
+    if (active) return active;
+    const task = this.sendStoredChunks(id).finally(() => this.activeDeliveries.delete(id));
+    this.activeDeliveries.set(id, task);
+    return task;
+  }
+
+  private async sendStoredChunks(id: number): Promise<{ success: boolean; error: string; errorCode?: number }> {
+    const reply = this.journal.read(id);
+    for (const chunk of reply.chunks) {
+      if (chunk.state === 'sent') continue;
+      if (chunk.state !== 'pending') return { success: false, error: this.i18n.t('weixin.delivery.uncertain') };
+      const token = getStoredContextToken(this.config.accountsDir, this.config.accountId, reply.scope);
+      if (!this.client || isSessionPaused(this.config.accountId)) {
+        this.journal.save(reply, 'pending', 60_000);
+        return { success: false, error: this.i18n.t('weixin.delivery.offline'), errorCode: SESSION_EXPIRED_ERRCODE };
+      }
+      // Claim this exact chunk before writing to the network. A crash leaves an uncertain receipt.
+      chunk.state = 'sending';
+      this.journal.save(reply, 'sending');
+      const delivery: WeixinTextDelivery = { kind: 'weixin.sendmessage', payload: buildTextMessageReq({
+        to: reply.scope, text: chunk.text, contextToken: token, clientId: chunk.clientId,
+      }) as WeixinTextDelivery['payload'] };
+      const result = await this.sendDeliveryWithRetry({ externalScopeId: reply.scope, delivery, maxAttempts: 1, requireReceipt: true });
+      if (!result.success) {
+        chunk.state = result.uncertain ? 'unknown' : 'pending';
+        this.journal.save(reply, chunk.state, 60_000);
+        return result;
+      }
+      chunk.state = 'sent';
+      chunk.receipt = result.receipt ?? undefined;
+      chunk.text = '';
+      this.journal.save(reply, reply.chunks.every(c => c.state === 'sent') ? 'sent' : 'pending');
+    }
+    return { success: true, error: '' };
   }
 
   async start() {
@@ -427,7 +501,17 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
     return { path: filePath };
   }
 
-  async sendText({ externalScopeId, content }: { externalScopeId: string; content: string }) {
+  async sendText({ externalScopeId, content, replyKey, part = 'final' }: {
+    externalScopeId: string; content: string; replyKey?: string; part?: string;
+  }) {
+    if (replyKey && this.journal) {
+      const chunks = splitWeixinText(formatWeixinText(content), this.config.maxMessageLength);
+      const id = this.journal.enqueue(replyKey, part, externalScopeId, chunks);
+      const result = await this.deliverStoredReply(id);
+      return { ...result, durable: true, deliveredCount: result.success ? chunks.length : 0,
+        deliveredText: result.success ? content : '', failedIndex: result.success ? null : 0,
+        failedText: result.success ? '' : content };
+    }
     if (!this.client) {
       return {
         success: false,
@@ -487,7 +571,8 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
     };
   }
 
-  async sendDeliveryWithRetry({ externalScopeId, delivery, maxAttempts = 4 }: {
+  async sendDeliveryWithRetry({ externalScopeId, delivery, maxAttempts = 4, requireReceipt = false }: {
+    requireReceipt?: boolean;
     externalScopeId: string;
     delivery: WeixinTextDelivery;
     maxAttempts?: number;
@@ -500,8 +585,9 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
         content: chunkText,
         attempt,
       });
+      let upstreamRejected = false;
       try {
-        const result = await this.runWithMessageSendGate(async () => this.client?.sendMessage({
+        const result: SendMessageResp = await this.runWithMessageSendGate(async () => this.client?.sendMessage({
           toUserId: delivery.payload.msg.to_user_id,
           text: chunkText,
           contextToken: delivery.payload.msg.context_token ?? null,
@@ -522,6 +608,10 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
             errorCode: SESSION_EXPIRED_ERRCODE,
           };
         }
+        if (requireReceipt && result.ret == null && result.errcode == null && result.message_id == null) {
+          return { success: false, error: this.i18n.t('weixin.delivery.invalidReceipt'), uncertain: true };
+        }
+        upstreamRejected = Boolean(result.ret || result.errcode);
         assertSuccessfulSendResult(
           result,
           this.i18n.t('platform.weixin.plugin.sendFailure', {
@@ -530,7 +620,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
           }),
         );
         this.onActivity?.({ kind: 'receipt', messageId: stringValue((result as { message_id?: unknown }).message_id) });
-        return { success: true, error: '' };
+        return { success: true, error: '', receipt: stringValue(result.message_id) };
       } catch (error) {
         lastError = error;
         debugWeixin('send_text_failed', {
@@ -540,6 +630,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
           error: error instanceof Error ? (error.stack || error.message) : String(error),
         });
         const errorCode = extractWeixinErrorCode(error);
+        if (requireReceipt && !upstreamRejected) return { success: false, error: this.i18n.t('weixin.delivery.uncertain'), uncertain: true };
         if (errorCode === -2 && attempt < maxAttempts) {
           await this.sleepImpl(Math.max(
             this.chunkIntervalMs,
@@ -678,6 +769,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       if (!messageId) {
         throw new Error('sendMediaFile returned no messageId');
       }
+      this.onActivity?.({ kind: 'receipt', messageId: 'lastReceiptId' in result ? stringValue(result.lastReceiptId) : null });
       const captionError = typeof (result as { captionError?: unknown } | null)?.captionError === 'string'
         ? (result as { captionError: string }).captionError
         : '';
@@ -751,6 +843,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
           ? Boolean(getStoredContextToken(this.config.accountsDir, this.config.accountId, normalizedScopeId))
           : false,
         contextTokenMatchedAccountIds: matchedAccountIds,
+        ...(this.serviceHealth ? { serviceHealth: this.serviceHealth() } : {}),
       },
     };
   }
@@ -957,8 +1050,8 @@ function inferMimeFromPath(filePath: string): string | null {
   return base ? getMimeFromFilename(base) : null;
 }
 
-function assertSuccessfulSendResult(result: { ret?: number }, messageTemplate: string, ) {
-  const ret = Number(result?.ret ?? 0);
+function assertSuccessfulSendResult(result: { ret?: number; errcode?: number }, messageTemplate: string, ) {
+  const ret = Number(result?.ret || result?.errcode || 0);
   if (ret === 0) {
     return;
   }
