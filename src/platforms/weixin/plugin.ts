@@ -98,7 +98,13 @@ interface WeixinTypingDelivery extends PlatformDeliveryRequest {
   };
 }
 
+export type WeixinServiceActivity =
+  | { kind: 'poll_ok' | 'poll_error' | 'reauthorization_required' }
+  | { kind: 'inbound' | 'receipt'; messageId: string | null };
+
 interface WeixinPlatformPluginOptions {
+  beforePoll?: () => void;
+  onActivity?: (activity: WeixinServiceActivity) => void;
   config?: WeixinConfig;
   accountStore?: WeixinAccountStore;
   chunkIntervalMs?: number;
@@ -111,12 +117,16 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
   constructor({
     config,
     accountStore,
+    beforePoll,
+    onActivity,
     chunkIntervalMs = 3000,
     sleepImpl = sleep,
     nowFn = Date.now,
     locale = null,
   }: WeixinPlatformPluginOptions = {}) {
     this.i18n = createI18n(locale);
+    this.beforePoll = beforePoll;
+    this.onActivity = onActivity;
     this.id = 'weixin';
     this.displayName = 'WeChat';
     this.accountStore = accountStore ?? new WeixinAccountStore();
@@ -134,6 +144,8 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
     this.nextMessageSendAt = 0;
   }
 
+  private readonly beforePoll?: () => void;
+  private readonly onActivity?: (activity: WeixinServiceActivity) => void;
   id: string;
   displayName: string;
   accountStore: WeixinAccountStore;
@@ -148,6 +160,11 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
   i18n: Translator;
   messageSendQueue: Promise<void>;
   nextMessageSendAt: number;
+
+  private markSessionExpired(): void {
+    pauseSession(this.config.accountId);
+    this.onActivity?.({ kind: 'reauthorization_required' });
+  }
 
   async start() {
     if (this.running && this.client) {
@@ -212,6 +229,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
         setStoredContextToken(this.config.accountsDir, this.config.accountId, scope.externalScopeId, contextToken);
       }
     }
+    this.onActivity?.({ kind: 'inbound', messageId: stringValue(payload.message_id) });
     debugWeixin('accept_message', {
       scopeId: scope.externalScopeId,
       chatType: scope.chatType,
@@ -260,6 +278,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
     if (!this.client) {
       throw new Error(this.i18n.t('platform.weixin.plugin.pollOnceNotStarted'));
     }
+    this.beforePoll?.();
     const remainingPauseMs = getRemainingPauseMs(this.config.accountId);
     if (remainingPauseMs > 0) {
       await this.sleepImpl(Math.min(remainingPauseMs, 5000));
@@ -279,15 +298,19 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       syncCursorLength: typeof syncCursor === 'string' ? syncCursor.length : 0,
       syncCursorPreview: previewCursor(syncCursor),
     });
-    const response = await this.client.getUpdates({ syncCursor });
+    const response = await this.client.getUpdates({ syncCursor }).catch((error) => {
+      this.onActivity?.({ kind: 'poll_error' });
+      throw error;
+    });
     if (isSessionExpiredResponse(response)) {
-      pauseSession(this.config.accountId);
+      this.markSessionExpired();
       return {
         syncCursor,
         events: [],
         raw: response,
       };
     }
+    this.onActivity?.({ kind: (response.ret || response.errcode) ? 'poll_error' : 'poll_ok' });
     const nextCursor = stringValue(response.get_updates_buf);
     const rawMessages = Array.isArray(response.msgs) ? response.msgs as WeixinInboundPayload[] : [];
     debugWeixin('poll_result', {
@@ -492,7 +515,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
           result,
         });
         if (isSessionExpiredResponse(result)) {
-          pauseSession(this.config.accountId);
+          this.markSessionExpired();
           return {
             success: false,
             error: `session expired (errcode ${SESSION_EXPIRED_ERRCODE})`,
@@ -506,6 +529,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
             clientId: delivery.payload.msg.client_id,
           }),
         );
+        this.onActivity?.({ kind: 'receipt', messageId: stringValue((result as { message_id?: unknown }).message_id) });
         return { success: true, error: '' };
       } catch (error) {
         lastError = error;
@@ -586,7 +610,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       status: delivery.payload.status,
     });
     if (isSessionExpiredResponse(response)) {
-      pauseSession(this.config.accountId);
+      this.markSessionExpired();
     }
   }
 
@@ -662,7 +686,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
         : null;
       if (captionErrorCode === SESSION_EXPIRED_ERRCODE
         || (captionError && captionError.includes(String(SESSION_EXPIRED_ERRCODE)))) {
-        pauseSession(this.config.accountId);
+        this.markSessionExpired();
       }
       if (captionError) {
         debugWeixin('send_media_caption_failed', {
@@ -697,7 +721,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       });
       if ((isWeixinSendResponseError(error) && error.code === SESSION_EXPIRED_ERRCODE)
         || message.includes(String(SESSION_EXPIRED_ERRCODE))) {
-        pauseSession(this.config.accountId);
+        this.markSessionExpired();
       }
       return {
         success: false,
