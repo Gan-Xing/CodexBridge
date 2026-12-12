@@ -364,6 +364,8 @@ export class CodexAppClient extends EventEmitter {
 
   connected: boolean;
 
+  runningVersion: string | null = null;
+
   startPromise: Promise<void> | null;
 
   childStartError: Error | null;
@@ -1319,7 +1321,7 @@ export class CodexAppClient extends EventEmitter {
   }
 
   async initialize(): Promise<void> {
-    await this.request('initialize', {
+    const handshake = await this.request('initialize', {
       clientInfo: this.clientInfo,
       capabilities: {
         experimentalApi: true,
@@ -1331,6 +1333,9 @@ export class CodexAppClient extends EventEmitter {
         ],
       },
     }, { timeoutMs: 30_000 });
+    this.runningVersion = typeof handshake?.userAgent === 'string'
+      ? handshake.userAgent.match(/^[^\s/]+\/(\d+\.\d+\.\d+[\w.+-]*)/u)?.[1] ?? null
+      : null;
     this.send({ jsonrpc: '2.0', method: 'initialized' });
   }
 
