@@ -345,3 +345,100 @@ test('Cloud routing and error text use the current coordinator locale', async t 
     assert.match(localized.localStatusHint(dm('/st')), /Your next text goes to Cloud/);
   } finally { localized.close(); }
 });
+
+const accountA = {identity: 'login-A', authPath: '/chat-A/auth.json', codexHome: '/chat-A'};
+const accountB = {identity: 'login-B', authPath: '/chat-B/auth.json', codexHome: '/chat-B'};
+const secondId = '00000000-0000-8000-a000-000000000002';
+const thirdId = '00000000-0000-8000-a000-000000000003';
+
+test('account directory reuses existing numbers, pages metadata and resumes imported threads with the DM login', async t => {
+  const calls: CloudTurnOptions[] = [];
+  const {service, options} = setup(t, async o => {calls.push(o);return {threadId: o.threadId ?? uuid, text:'reply'};});
+  await service.handle(dm('/nc local prompt'));
+  service.close();
+  const queries: (string | null | undefined)[] = [];
+  const configured: ConstructorParameters<typeof WeixinCloudSessions>[0] = {...options, allowedScopes: [], resolveAccount: () => accountA, accountDirectory: {
+    list: async ({cursor, expectedIdentity, authPath}) => {
+      assert.equal(expectedIdentity, accountA.identity);
+      assert.equal(authPath, accountA.authPath);
+      queries.push(cursor);
+      return cursor ? {items:[{threadId: thirdId, title:'Older session'}], nextCursor:null}
+        : {items:[{threadId: uuid, title:'Official name'}, {threadId: secondId, title:'Web session'}], nextCursor:'cursor-2'};
+    },
+  }};
+  const directory = new WeixinCloudSessions(configured);
+  try {
+    assert.match(await directory.handle(dm('/th -c prev')), /first directory page/);
+    const first = await directory.handle(dm('/th -c'));
+    assert.match(first, /Cloud #1 \*.*Official name/);
+    assert.match(first, /Cloud #2.*no turn recorded.*Web session/);
+    assert.match(await directory.handle(dm('/cl -ls -nx')), /Cloud #3.*Older session/);
+    assert.match(await directory.handle(dm('/th -c next')), /last page/);
+    assert.match(await directory.handle(dm('/cloud list prev')), /Cloud #2.*Web session/);
+    assert.deepEqual(queries, [null,'cursor-2',null]);
+    assert.match(await directory.handle(dm('/st -c 2')), /no turn recorded/);
+    assert.match(await directory.handle(dm('/cl -r 2')), /No successful reply/);
+    assert.match(directory.destinationHint(dm('route')), /Cloud #1/);
+    assert.match(await directory.handle(dm('/o -c 2')), /Selected Cloud #2/);
+    assert.equal(calls.length, 1);
+    assert.match(await directory.handle(dm('continue web thread')), /reply/);
+    assert.equal(calls[1].threadId, secondId);
+    assert.equal(calls[1].expectedIdentity, accountA.identity);
+    assert.equal(calls[1].authPath, accountA.authPath);
+    assert.equal(calls[1].codexHome, accountA.codexHome);
+    assert.match(await directory.handle(dm('/st -c 2')), /completed/);
+  } finally { directory.close(); }
+  const restarted = new WeixinCloudSessions(configured);
+  try {
+    assert.match(await restarted.handle(dm('/th -c')), /Cloud #2 \*.*Web session/);
+    assert.match(await restarted.handle(dm('/cl -r 2')), /reply/);
+  } finally { restarted.close(); }
+});
+
+test('personal access is per DM and imported metadata stays private after logout or a login change during discovery', async t => {
+  const {service, options} = setup(t, async () => ({threadId:uuid,text:'ok'}));
+  service.close();
+  let alice: typeof accountA | null = accountA;
+  let release: (() => void) | null = null;
+  let fail = false;
+  let block = false;
+  const directory = new WeixinCloudSessions({...options, resolveAccount: event => event.externalScopeId === 'alice' ? alice
+    : event.externalScopeId === 'outside-allowlist' ? accountB : null, accountDirectory:{
+    list: async ({expectedIdentity, authPath}) => {
+      if (block) await new Promise<void>(resolve => { release = resolve; });
+      if (fail) throw new Error('sensitive provider detail');
+      if (authPath === accountB.authPath && expectedIdentity === accountB.identity) {
+        return {items:[{threadId:thirdId, title:'B metadata'}],nextCursor:null};
+      }
+      return {items:[{threadId:secondId, title:'A metadata'}, ...(block ? [{threadId:uuid,title:'Unverified'}] : [])],nextCursor:null};
+    },
+  }});
+  try {
+    assert.match(await directory.handle(dm('/th -c')), /A metadata/);
+    assert.match(await directory.handle(dm('/th -c', 'outside-allowlist')), /B metadata/);
+    assert.match(await directory.handle(dm('/th -c','bob')), /No Cloud sessions/);
+    const sourceLess = dm('/th -c');
+    sourceLess.metadata.weixin = {chatType:'dm', senderId:'alice'};
+    assert.doesNotMatch(await directory.handle(sourceLess), /A metadata/);
+    await directory.handle(dm('/o -c 1'));
+    fail = true;
+    const fallback = await directory.handle(dm('/th -c'));
+    assert.match(fallback, /Unable to load.*\nCloud #1 \*.*A metadata/);
+    assert.doesNotMatch(fallback, /sensitive provider detail/);
+    fail = false;
+    block = true;
+    const racing = directory.handle(dm('/th -c'));
+    assert.match(await directory.handle(dm('/th -c')), /loading/);
+    alice = accountB;
+    release!();
+    assert.match(await racing, /Directory withheld/);
+    alice = accountA;
+    assert.match(await directory.handle(dm('/st -c 2')), /not found/);
+    alice = null; // This DM is in the shared host allowlist under the same Codex identity.
+    assert.doesNotMatch(await directory.handle(dm('/th -c')), /A metadata/);
+    assert.match(await directory.handle(dm('/o -c 1')), /not found/);
+    assert.match(await directory.handle(dm('/cl -r 1')), /not found/);
+    assert.match(await directory.handle(dm('continue')), /not found/);
+    assert.match(directory.destinationHint(dm('/st')), /paused/);
+  } finally { directory.close(); }
+});
