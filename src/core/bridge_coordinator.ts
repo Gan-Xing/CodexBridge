@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import { formatPlatformScopeKey } from './contracts.js';
+import { weixinDirectMessageSender } from '../platforms/weixin/direct_message.js';
 import { isAgentCommandEnabled } from './command_availability.js';
 import { parseBridgeCommand } from './command_parser.js';
 import { commandRegistry, getCommandDefinition, renderCommandShortcuts } from './command_registry.js';
@@ -926,6 +927,7 @@ export class BridgeCoordinator {
   weiboHotSearch: WeiboHotSearchServiceLike | null;
 
   codexAuthManager: CodexAuthManagerLike | null;
+  private readonly weixinHostLoginPeer: string | null;
   codexInstructionsManager: CodexInstructionsManagerLike;
   codexExperimentalFeaturesManager: CodexExperimentalFeaturesManagerLike;
   codexGoalManager: CodexGoalManagerLike;
@@ -961,6 +963,7 @@ export class BridgeCoordinator {
     defaultCwd = null,
     restartBridge = null,
     codexAuthManager = null,
+    weixinHostLoginPeer = null,
     codexInstructionsManager = null,
     codexExperimentalFeaturesManager = null,
     codexGoalManager = null,
@@ -983,6 +986,7 @@ export class BridgeCoordinator {
     this.restartBridge = restartBridge;
     this.weiboHotSearch = weiboHotSearch;
     this.codexAuthManager = codexAuthManager;
+    this.weixinHostLoginPeer = weixinHostLoginPeer;
     this.codexInstructionsManager = codexInstructionsManager ?? new CodexInstructionsManager();
     this.codexExperimentalFeaturesManager = codexExperimentalFeaturesManager ?? new CodexExperimentalFeaturesManager();
     this.codexGoalManager = codexGoalManager ?? new CodexGoalManager();
@@ -1539,6 +1543,9 @@ export class BridgeCoordinator {
   }
 
   async handleLoginCommand(event, args = []) {
+    if (event.platform === 'weixin' && (!this.weixinHostLoginPeer || weixinDirectMessageSender(event) !== this.weixinHostLoginPeer)) {
+      return messageResponse([this.t('coordinator.login.personalDm')], this.buildScopedSessionMeta(event));
+    }
     if (!this.codexAuthManager) {
       return messageResponse([
         this.t('coordinator.login.unsupported'),

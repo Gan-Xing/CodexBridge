@@ -728,6 +728,7 @@ function makeRuntime({
   locale = null,
   platformPlugins = [],
   codexAuthManager = null,
+  weixinHostLoginPeer = null,
   codexInstructionsManager = null,
   codexExperimentalFeaturesManager = null,
   codexGoalManager = null,
@@ -748,6 +749,7 @@ function makeRuntime({
     locale,
     restartBridge,
     codexAuthManager,
+    weixinHostLoginPeer,
     codexInstructionsManager,
     codexExperimentalFeaturesManager,
     codexGoalManager,
@@ -2579,15 +2581,20 @@ test('/helps renders English help text when locale is set to en', async () => {
   assert.match(text, /Note: this is not a strict shell CLI\. It borrows familiar CLI help conventions for chat commands\.$/u);
 });
 
+const hostLoginPeer = 'wx-host-scanner';
+
+function hostLoginEvent(text: string, peer = hostLoginPeer) {
+  return {
+    platform: 'weixin', externalScopeId: peer, text,
+    metadata: { weixin: { chatType: 'dm', senderId: peer, messageId: 'incoming-message' } },
+  };
+}
+
 test('/login starts a pending Codex device login flow', async () => {
   const codexAuthManager = makeFakeCodexAuthManager();
-  const { runtime } = makeRuntime({ codexAuthManager });
+  const { runtime } = makeRuntime({ codexAuthManager, weixinHostLoginPeer: hostLoginPeer });
 
-  const result = await runtime.services.bridgeCoordinator.handleInboundEvent({
-    platform: 'weixin',
-    externalScopeId: 'wx-user-login-start-1',
-    text: '/login',
-  });
+  const result = await runtime.services.bridgeCoordinator.handleInboundEvent(hostLoginEvent('/login'));
 
   const text = result.messages.map((message) => message.text ?? '').join('\n');
   assert.match(text, /Codex 登录 \| 等待授权/);
@@ -2651,13 +2658,9 @@ test('/login returns a friendly message when the OpenAI device endpoint is block
   const codexAuthManager = makeFakeCodexAuthManager({
     startError: new Error('Device login request failed: <!DOCTYPE html><title>Just a moment...</title>'),
   });
-  const { runtime } = makeRuntime({ codexAuthManager });
+  const { runtime } = makeRuntime({ codexAuthManager, weixinHostLoginPeer: hostLoginPeer });
 
-  const result = await runtime.services.bridgeCoordinator.handleInboundEvent({
-    platform: 'weixin',
-    externalScopeId: 'wx-user-login-start-blocked',
-    text: '/login',
-  });
+  const result = await runtime.services.bridgeCoordinator.handleInboundEvent(hostLoginEvent('/login'));
 
   const text = result.messages.map((message) => message.text ?? '').join('\n');
   assert.match(text, /无法开始 Codex 登录/);
@@ -2672,13 +2675,9 @@ test('/login list shows saved Codex accounts and marks the active one', async ()
     ],
     activeAccountId: 'acct-2',
   });
-  const { runtime } = makeRuntime({ codexAuthManager });
+  const { runtime } = makeRuntime({ codexAuthManager, weixinHostLoginPeer: hostLoginPeer });
 
-  const result = await runtime.services.bridgeCoordinator.handleInboundEvent({
-    platform: 'weixin',
-    externalScopeId: 'wx-user-login-list-1',
-    text: '/login list',
-  });
+  const result = await runtime.services.bridgeCoordinator.handleInboundEvent(hostLoginEvent('/login list'));
 
   const text = result.messages.map((message) => message.text ?? '').join('\n');
   assert.match(text, /Codex 账号池 \| 2 个账号/);
@@ -2706,13 +2705,9 @@ test('/login reports completion when a pending authorization has just finished',
       },
     ],
   });
-  const { runtime } = makeRuntime({ codexAuthManager });
+  const { runtime } = makeRuntime({ codexAuthManager, weixinHostLoginPeer: hostLoginPeer });
 
-  const result = await runtime.services.bridgeCoordinator.handleInboundEvent({
-    platform: 'weixin',
-    externalScopeId: 'wx-user-login-done-1',
-    text: '/login',
-  });
+  const result = await runtime.services.bridgeCoordinator.handleInboundEvent(hostLoginEvent('/login'));
 
   const text = result.messages.map((message) => message.text ?? '').join('\n');
   assert.match(text, /Codex 登录已完成，并已保存到本机/);
@@ -2728,13 +2723,9 @@ test('/login 1 switches the active Codex account and reconnects native providers
     ],
     activeAccountId: 'acct-2',
   });
-  const { runtime, openai } = makeRuntime({ codexAuthManager });
+  const { runtime, openai } = makeRuntime({ codexAuthManager, weixinHostLoginPeer: hostLoginPeer });
 
-  const result = await runtime.services.bridgeCoordinator.handleInboundEvent({
-    platform: 'weixin',
-    externalScopeId: 'wx-user-login-switch-1',
-    text: '/login 1',
-  });
+  const result = await runtime.services.bridgeCoordinator.handleInboundEvent(hostLoginEvent('/login 1'));
 
   const text = result.messages.map((message) => message.text ?? '').join('\n');
   assert.match(text, /Codex 登录账号已切换/);
@@ -2753,21 +2744,61 @@ test('/login 1 is blocked when any active turn is still running', async () => {
     ],
     activeAccountId: 'acct-1',
   });
-  const { runtime } = makeRuntime({ codexAuthManager });
+  const { runtime } = makeRuntime({ codexAuthManager, weixinHostLoginPeer: hostLoginPeer });
   runtime.services.activeTurns.beginScopeTurn({
     platform: 'weixin',
     externalScopeId: 'wx-user-login-busy-other',
   });
 
-  const result = await runtime.services.bridgeCoordinator.handleInboundEvent({
-    platform: 'weixin',
-    externalScopeId: 'wx-user-login-busy-current',
-    text: '/login 1',
-  });
+  const result = await runtime.services.bridgeCoordinator.handleInboundEvent(hostLoginEvent('/login 1'));
 
   const text = result.messages.map((message) => message.text ?? '').join('\n');
   assert.match(text, /暂时不能切换全局登录账号/);
   assert.equal(codexAuthManager.switchCalls.length, 0);
+});
+
+test('only the configured scanner’s original direct messages can reach the WeChat host account pool', async () => {
+  const codexAuthManager = makeFakeCodexAuthManager({
+    accounts: [{ id: 'host', email: 'host@example.com' }],
+  });
+  const { runtime } = makeRuntime({ codexAuthManager, weixinHostLoginPeer: hostLoginPeer });
+  const scanner = hostLoginEvent('/lg -ls');
+  const blocked = [
+    hostLoginEvent('/lg -ls', 'other-wechat-user'),
+    { ...scanner, metadata: {} },
+    { ...scanner, metadata: { weixin: { ...scanner.metadata.weixin, messageId: '' } } },
+    { ...scanner, metadata: { weixin: { ...scanner.metadata.weixin, senderId: 'someone-else' } } },
+    { ...scanner, metadata: { weixin: { ...scanner.metadata.weixin, chatType: 'group' } } },
+    { ...scanner, metadata: { ...scanner.metadata, codexbridge: { automationJobId: 'job' } } },
+  ];
+  for (const event of blocked) {
+    for (const text of ['/lg', '/lg -ls', '/lg -x', '/lg 1']) {
+      const reply = await runtime.services.bridgeCoordinator.handleInboundEvent({ ...event, text });
+      assert.match(reply.messages[0].text, /私聊中发送 \/lg -c/);
+    }
+  }
+  const unshared = makeRuntime({ codexAuthManager }).runtime;
+  assert.match((await unshared.services.bridgeCoordinator.handleInboundEvent(scanner)).messages[0].text, /私聊中发送 \/lg -c/);
+  assert.deepEqual(codexAuthManager.startCalls, []);
+  assert.deepEqual(codexAuthManager.cancelCalls, []);
+  assert.deepEqual(codexAuthManager.switchCalls, []);
+  const telegram = await unshared.services.bridgeCoordinator.handleInboundEvent({
+    platform: 'telegram', externalScopeId: 'telegram-user', text: '/login list',
+  });
+  assert.match(telegram.messages.map(message => message.text).join('\n'), /host@example\.com/);
+});
+
+test('stored automation prompts cannot invoke the host login flow in the scanner’s chat', async () => {
+  const codexAuthManager = makeFakeCodexAuthManager();
+  const { runtime } = makeRuntime({ defaultCwd: '/tmp', codexAuthManager, weixinHostLoginPeer: hostLoginPeer });
+  const coordinator = runtime.services.bridgeCoordinator;
+  await coordinator.handleInboundEvent(hostLoginEvent('/auto add every 30m | /login'));
+  await coordinator.handleInboundEvent(hostLoginEvent('/auto confirm'));
+  const [job] = runtime.services.automationJobs.listForScope({ platform: 'weixin', externalScopeId: hostLoginPeer });
+  assert.ok(job);
+  const reply = await coordinator.runAutomationJob(job);
+  assert.match(reply.messages[0].text, /私聊中发送 \/lg -c/);
+  assert.deepEqual(codexAuthManager.startCalls, []);
 });
 
 test('/instructions shows current content, stages inline set, and applies it on ok', async () => {

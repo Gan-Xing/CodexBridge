@@ -231,6 +231,12 @@ async function runWeixinServe(args: string[]) {
     beforePoll: () => health?.beforePoll(),
     onActivity: event => health?.record(event),
   });
+  const cloudAllowlist = process.env.CODEXBRIDGE_CLOUD_ALLOWED_USERS;
+  const allowedScopes = cloudAllowlist === undefined ? platformPlugin.config.allowFrom : cloudAllowlist.split(',');
+  const botId = platformPlugin.config.accountId;
+  const savedBot = botId ? accountStore.loadAccount(botId) : null;
+  const qrPeer = savedBot && savedBot.token === platformPlugin.config.token ? savedBot.user_id : null;
+  const weixinHostLoginPeer = qrPeer && qrPeer !== '*' && allowedScopes.some(s => s.trim() === qrPeer) ? qrPeer : null;
   const runtime = createCodexBridgeRuntime({
     platformPlugins: [platformPlugin],
     providerPlugins: providers,
@@ -241,6 +247,7 @@ async function runWeixinServe(args: string[]) {
     repositories,
     assistantAttachmentRoot: path.join(stateDir, 'assistant', 'attachments'),
     codexAuthManager,
+    weixinHostLoginPeer,
     codexGoalManager: createWeixinServeCodexGoalManager(stateDir),
     restartBridge: async ({ event }) => {
       await queueWeixinBridgeRestart({
@@ -249,11 +256,6 @@ async function runWeixinServe(args: string[]) {
       });
     },
   });
-  const cloudAllowlist = process.env.CODEXBRIDGE_CLOUD_ALLOWED_USERS;
-  const allowedScopes = cloudAllowlist === undefined ? platformPlugin.config.allowFrom : cloudAllowlist.split(',');
-  const botId = platformPlugin.config.accountId;
-  const savedBot = botId ? accountStore.loadAccount(botId) : null;
-  const qrPeer = savedBot && savedBot.token === platformPlugin.config.token ? savedBot.user_id : null;
   const bin = String(codexProfiles.profiles.find(profile => profile.providerKind === 'openai-native')?.config.cliBin ?? 'codex');
   const getLocale = (event: InboundTextEvent) => runtime.services.bridgeCoordinator.resolveScopeLocale({
     platform: event.platform, externalScopeId: event.externalScopeId,
@@ -261,7 +263,7 @@ async function runWeixinServe(args: string[]) {
   const cloudAccounts = new WeixinCloudAccounts({
     stateDir, botId, bin, getLocale,
     hostAuthPath: codexAuthManager.authPath,
-    hostPeer: qrPeer && qrPeer !== '*' && allowedScopes.some(s => s.trim() === qrPeer) ? qrPeer : null,
+    hostPeer: weixinHostLoginPeer,
   });
   const cloudSessions = new WeixinCloudSessions({
     stateDir, allowedScopes, bin, getLocale,

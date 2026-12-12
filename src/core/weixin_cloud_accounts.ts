@@ -4,6 +4,7 @@ import path from 'node:path';
 import { CodexAppClient } from '../providers/codex/app_client.js';
 import { cloudFileAuthArgs, cloudLoginEnv, readCloudIdentity } from '../providers/codex/cloud_identity.js';
 import type { InboundTextEvent } from '../types/platform.js';
+import { weixinDirectMessageSender } from '../platforms/weixin/direct_message.js';
 import { parseBridgeCommand } from './command_parser.js';
 import type { WeixinCloudAccount } from './weixin_cloud_sessions.js';
 
@@ -48,12 +49,9 @@ export class WeixinCloudAccounts {
   constructor(private options: Options) {}
 
   private scope(event: InboundTextEvent) {
-    const wx = event.metadata?.weixin as {chatType?: unknown; senderId?: unknown; messageId?: unknown} | undefined;
-    const messageId = wx?.messageId || event.metadata?.weixinDeliveryKey;
-    if (event.platform !== 'weixin' || !this.options.botId || event.metadata?.codexbridge ||
-      wx?.chatType !== 'dm' || !event.externalScopeId || wx.senderId !== event.externalScopeId ||
-      typeof messageId !== 'string' || !messageId.trim()) return null;
-    const id = createHash('sha256').update(JSON.stringify([this.options.botId, event.externalScopeId])).digest('hex');
+    const sender = weixinDirectMessageSender(event);
+    if (!this.options.botId || !sender) return null;
+    const id = createHash('sha256').update(JSON.stringify([this.options.botId, sender])).digest('hex');
     return path.join(this.options.stateDir, 'weixin', 'cloud', 'accounts', id);
   }
 
