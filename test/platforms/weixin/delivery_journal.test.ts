@@ -74,6 +74,8 @@ test('after an unknown network receipt only the owner can resolve the exact chun
   assert.match(journal.status('u'), /待确认/);
   assert.equal(plugin.deliveryCommand('u', '/dl -h'), null);
   assert.equal(plugin.deliveryCommand('u', '/dl'), plugin.deliveryCommand('u', '/delivery'));
+  plugin.deliveryCommand('u', '/dl -- confirm ' + id);
+  plugin.deliveryCommand('u', '/dl -- resend ' + id);
   plugin.deliveryCommand('other', '/dl -ok ' + id);
   assert.match(journal.status('u'), /待确认/);
   plugin.deliveryCommand('u', '/dl -ok ' + id);
