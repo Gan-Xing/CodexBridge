@@ -29,7 +29,7 @@ It borrows the most useful CLI help conventions while staying chat-friendly:
 - `/helps` shows the full command catalog
 - `/helps <command>` shows one command in detail
 - every slash command supports `-h`, `--help`, `-help`, and `-helps`
-- every slash command also supports a short alias such as `/h`, `/st`, `/us`, `/lg`, `/sp`, `/rv`, `/sk`, `/n`, `/up`, `/as`, `/td`, `/rmd`, `/nt`, `/pd`, `/ms`, `/m`, `/psn`, `/ins`, `/th`, `/se`, `/nx`, `/pv`, `/o`, `/pk`, `/rn`, `/perm`, `/al`, `/dn`, `/rc`, `/rt`, and `/rs`
+- many slash commands also support short aliases such as `/h`, `/st`, `/us`, `/lg`, `/sp`, `/rv`, `/sk`, `/n`, `/up`, `/as`, `/td`, `/rmd`, `/nt`, `/pd`, `/ms`, `/m`, `/psn`, `/ins`, `/th`, `/se`, `/nx`, `/pv`, `/o`, `/pk`, `/rn`, `/perm`, `/al`, `/dn`, `/rc`, `/rt`, and `/rs`
 - `/lang` and `/lang <zh|en>` to switch reply language for this scope (higher priority than env).
 - thread browsing is index-first on WeChat, so `/open 2` is preferred over copying raw thread ids
 - before the bot reaches roughly 10 consecutive replies, the user can proactively send a single `/` to break the WeChat-side frequency limit; it is swallowed by the bridge, not forwarded to Codex, and does not create a reply
@@ -173,6 +173,29 @@ Show pending text replies and interrupted requests for this WeChat conversation.
 | `/delivery dismiss <reference>` | You checked what an interrupted request already did. Acknowledge the interruption, then send a fresh request if further work is needed. |
 
 While a reply is generated, WeChat shows the typing indicator. Check the visible reply before requesting a resend. If a request was interrupted during execution, check its effects before sending it again.
+
+### `/cloud`
+
+Use official Codex Cloud from a WeChat DM. The bridge sends the prompt you give to `/cloud new` and subsequent text you send while that Cloud thread is selected. Existing WeChat history and local workspace files stay on the bridge host. Messages with attachments are rejected.
+
+**Host setup**
+
+1. Sign the host Codex CLI into a ChatGPT account with access to the intended Codex Cloud repository or environment. Check that `codex exec --help` lists `--cloud`. The bridge uses the native Codex CLI configured for the service. [Official CLI Cloud support](https://github.com/openai/codex/pull/65586)
+2. Set `CODEXBRIDGE_CLOUD_ALLOWED_USERS` to the exact WeChat sender IDs allowed to use that account, separated by commas. The normal WeChat DM policy also applies. If the variable is unset, the bridge uses the individual IDs in `WEIXIN_ALLOWED_USERS`. An empty value disables Cloud. Groups and wildcard entries do not grant access.
+3. Optionally set `CODEXBRIDGE_CLOUD_ENV_ID` to a saved Cloud environment ID. Without an ID the CLI uses the GitHub origin of the bridge's default working directory. Restart the WeChat service after changing its environment. [Service environment example](../../config/examples/weixin.service.env.example)
+
+| Command | What it does |
+| --- | --- |
+| `/cloud` or `/cloud help` | Show the Cloud commands. |
+| `/cloud new <prompt>` | Start and select a new Cloud thread. Use `/cloud new --env <id> <prompt>` to override the default environment for this thread. |
+| `/cloud reply <prompt>` | Send a follow-up to the selected thread. Ordinary text in the same DM also goes there. |
+| `/cloud list` | List up to 30 recent sessions for this DM and the active Codex login. An asterisk marks the selected session. |
+| `/cloud open <number>` | Select a listed thread for further messages. The bridge must have recorded its Cloud UUID. |
+| `/cloud status [number]` | Show the latest turn state recorded by the bridge and the Cloud UUID if available. Omit the number for the selected session. |
+| `/cloud result [number]` | Read the most recent successful reply saved for that session, even if a later turn failed. |
+| `/cloud local` or `/cloud exit` | Return subsequent text to the original local conversation. Previously submitted Cloud work can continue. |
+
+Only one Cloud request can run at a time in each DM. If the bridge times out or restarts mid-request, `/cloud status` can show an unknown outcome. Check the task in Codex Cloud before submitting more work. The bridge does not automatically retry. After checking a failed or interrupted turn, use `/cloud open <number>` to resume if its UUID was saved. If Cloud asks for approval or input, handle it there. The WeChat `/stop` command applies to local turns.
 
 ### `/login` and `/lg`
 

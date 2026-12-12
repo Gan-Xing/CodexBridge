@@ -46,7 +46,7 @@ Project bootstrap is now focused on:
 
 Current implemented bridge pieces:
 
-- Core session routing with WeChat-friendly slash commands, including `/helps`, `/status`, `/delivery`, `/usage`, `/login`, `/stop`, `/review`, `/plan`, `/skills`, `/plugins`, `/automation`, `/weibo`, `/new`, `/uploads`, `/as`, `/log`, `/todo`, `/remind`, `/note`, `/provider`, `/models`, `/model`, `/personality`, `/instructions`, `/fast`, `/threads`, `/search`, `/next`, `/prev`, `/open`, `/peek`, `/rename`, `/permissions`, `/allow`, `/deny`, `/reconnect`, `/retry`, `/restart`, and `/lang`
+- Core session routing with WeChat-friendly slash commands, including `/helps`, `/status`, `/delivery`, `/cloud`, `/usage`, `/login`, `/stop`, `/review`, `/plan`, `/skills`, `/plugins`, `/automation`, `/weibo`, `/new`, `/uploads`, `/as`, `/log`, `/todo`, `/remind`, `/note`, `/provider`, `/models`, `/model`, `/personality`, `/instructions`, `/fast`, `/threads`, `/search`, `/next`, `/prev`, `/open`, `/peek`, `/rename`, `/permissions`, `/allow`, `/deny`, `/reconnect`, `/retry`, `/restart`, and `/lang`
 - `/open` now rebinds the current scope and immediately returns a short recent-turn preview, so users can resume an old thread with one command instead of calling `/peek` first
 - File-backed JSON repositories for persistent bridge state
 - WeChat platform skeleton for Hermes-compatible iLink config loading, QR account state reuse, inbound DM normalization, long-poll client/poller wiring, context-token persistence, text chunking, and outbound text/typing delivery
@@ -182,6 +182,18 @@ Examples:
 /models
 /ms
 ```
+
+### Official Codex Cloud sessions
+
+In an authorized WeChat DM, send `/cloud new <prompt>` to start a conversation on Codex Cloud. Subsequent plain-text messages in that DM go to the selected Cloud thread. Send `/cloud local` to return to your original local conversation.
+
+```text
+/cloud new Summarize the setup steps in this repository's README.
+Which step needs a GitHub connection?
+/cloud local
+```
+
+The bridge host needs a Codex CLI with `codex exec --cloud`, a ChatGPT login with Cloud access, and an authorized WeChat sender ID. [Cloud setup, environment selection, and recovery](docs/usage/weixin-slash-commands.md#cloud)
 
 ### `/automation` and `/auto`
 
