@@ -151,3 +151,18 @@ test('a confirmed text receipt never hides an interrupted attachment or a post-r
   assert.match(journal.status('u'), /没有待处理/);
   journal.close();
 });
+
+test('pruning completed deliveries preserves the highest issued confirmation number', async t => {
+  const { rootDir } = setup(t);
+  const journal = new WeixinDeliveryJournal(rootDir, 'test');
+  const first = journal.enqueue('old', 'final', 'u', ['text']);
+  const reply = journal.read(first);
+  reply.chunks[0] = { ...reply.chunks[0], text:'', state:'sent' };
+  journal.save(reply, 'sent');
+  journal.close();
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 45 * 86400_000 });
+  const again = new WeixinDeliveryJournal(rootDir, 'test');
+  again.recover();
+  assert.ok(again.enqueue('new','final','u',['text']) > first);
+  again.close();
+});

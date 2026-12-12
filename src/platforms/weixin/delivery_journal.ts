@@ -25,6 +25,7 @@ export function inboundJournalKey(event: InboundTextEvent): string | undefined {
 
 export class WeixinDeliveryJournal {
   private db: DatabaseSync;
+  private lastPrunedAt = 0;
 
   constructor(accountsDir: string, accountId: string) {
     const dir = path.resolve(accountsDir, '..', 'deliveries', createHash('sha256').update(accountId).digest('hex'));
@@ -58,12 +59,20 @@ export class WeixinDeliveryJournal {
       for (const chunk of reply.chunks) if (chunk.state === 'sending') chunk.state = 'unknown';
       this.save(reply, 'unknown');
     }
-    const cutoff = Date.now() - 30 * 86400_000;
-    this.db.prepare("DELETE FROM replies WHERE state='sent' AND updated < ?").run(cutoff);
+    this.prune(Date.now());
+  }
+
+  private prune(now: number) {
+    if (now - this.lastPrunedAt < 86400_000) return;
+    const cutoff = now - 30 * 86400_000;
+    // The highest row keeps SQLite's next reply number monotonic even when all old replies expire.
+    this.db.prepare("DELETE FROM replies WHERE state='sent' AND updated < ? AND id < (SELECT MAX(id) FROM replies)").run(cutoff);
     this.db.prepare("DELETE FROM inbound WHERE state='done' AND updated < ? AND key NOT IN (SELECT inbound_key FROM replies)").run(cutoff);
+    this.lastPrunedAt = now;
   }
 
   receive(events: InboundTextEvent[], cursor: string | null) {
+    this.prune(Date.now());
     if (!events.length) return;
     const add = this.db.prepare("INSERT OR IGNORE INTO inbound VALUES (?, ?, ?, 'received', ?)");
     this.db.exec('BEGIN IMMEDIATE');
@@ -125,9 +134,13 @@ export class WeixinDeliveryJournal {
   }
 
   status(scope: string, i18n = createI18n()): string {
-    const pending = this.db.prepare("SELECT id, state FROM replies WHERE scope=? AND state!='sent' ORDER BY id LIMIT 20").all(scope);
+    const pending = this.db.prepare("SELECT id, state, chunks, updated FROM replies WHERE scope=? AND state!='sent' ORDER BY id LIMIT 20").all(scope);
     const interrupted = this.db.prepare(`SELECT key, updated, state FROM inbound WHERE scope=? AND state IN ('interrupted','media_interrupted') ORDER BY updated DESC LIMIT 10`).all(scope);
-    const lines = pending.map(row => `#${row.id} ${i18n.t('weixin.delivery.' + row.state)}`);
+    const lines = pending.map(row => {
+      const chunks: TextChunk[] = JSON.parse(String(row.chunks));
+      const index = chunks.findIndex(chunk => chunk.state !== 'sent');
+      return `#${row.id} ${i18n.t('weixin.delivery.' + row.state)} (${index + 1}/${chunks.length}, ${new Date(Number(row.updated)).toISOString()})`;
+    });
     for (const row of interrupted) {
       lines.push(i18n.t(row.state === 'media_interrupted' ? 'weixin.delivery.mediaInterrupted' : 'weixin.delivery.interrupted', {
         ref: String(row.key).slice(0, 12), time: new Date(Number(row.updated)).toISOString(),
