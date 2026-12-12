@@ -1427,7 +1427,7 @@ export class BridgeCoordinator {
     const platformAvailable = !['cloud', 'delivery'].includes(requested) || event.platform === 'weixin';
     const enabled = requested !== 'agent' || isAgentCommandEnabled();
     const spec = platformAvailable && enabled && getCommandDefinition(requested)?.name === requested
-      ? getCommandHelpSpecs(this.currentI18n)[requested] : null;
+      ? getCommandHelpSpecs(this.currentI18n, event.platform === 'weixin')[requested] : null;
     if (!spec) {
       return messageResponse([
         this.t('coordinator.command.unknown', { name: requested }),
@@ -17519,7 +17519,7 @@ function normalizeHelpTarget(value, platform) {
 }
 
 function renderCommandCatalog(i18n: Translator, { showGoal, weixin }: { showGoal: boolean; weixin: boolean }) {
-  const specs = getCommandHelpSpecs(i18n);
+  const specs = getCommandHelpSpecs(i18n, weixin);
   const lines = [
     i18n.t('coordinator.help.catalogTitle'),
     '',
@@ -17567,7 +17567,7 @@ function renderCommandHelp(spec: CommandHelpSpec, i18n: Translator, weixin: bool
   return lines.join('\n');
 }
 
-function getCommandHelpSpecs(i18n: Translator) {
+function getCommandHelpSpecs(i18n: Translator, weixin: boolean) {
   return Object.freeze({
   helps: freezeCommandHelp({
     name: 'helps',
@@ -17622,7 +17622,7 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   login: freezeCommandHelp({
     name: 'login',
-    summary: i18n.t('coordinator.help.summary.login'),
+    summary: i18n.t(weixin ? 'weixin.cloud.loginSummary' : 'coordinator.help.summary.login'),
     usage: [
       '/login',
       '/login list',
@@ -17637,7 +17637,7 @@ function getCommandHelpSpecs(i18n: Translator) {
       '/login cancel',
     ],
     notes: [
-      i18n.t('coordinator.help.note.login'),
+      i18n.t(weixin ? 'weixin.cloud.hostLoginNote' : 'coordinator.help.note.login'),
     ],
   }),
   stop: freezeCommandHelp({

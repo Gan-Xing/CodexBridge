@@ -2514,7 +2514,7 @@ test('/helps lists all supported slash commands and help entrypoints', async () 
   assert.match(text, /斜杠命令/);
   assert.match(text, /\/helps \(\/h, \/help\) 查看所有斜杠命令/);
   assert.match(text, /\/usage \(\/us\) 查看当前 Codex 账号，以及 5 小时 \/ 本周剩余用量/);
-  assert.match(text, /\/login \(\/lg\) 管理本机 Codex 登录账号/);
+  assert.match(text, /\/login \(\/lg\) 登录个人 Codex 账号/);
   assert.match(text, /\/stop \(\/sp\) 请求中断当前正在执行的回复/);
   assert.match(text, /\/review \(\/rv\) 对当前工作区改动运行原生 Codex 代码审查/);
   assert.equal(text.includes('/agent (/ag)'), isAgentCommandEnabled());
@@ -2557,7 +2557,7 @@ test('/helps renders English help text when locale is set to en', async () => {
   assert.match(text, /Slash Commands/);
   assert.match(text, /\/helps \(\/h, \/help\) Show all slash commands/);
   assert.match(text, /\/usage \(\/us\) Show the current Codex account plus 5-hour and weekly remaining usage/);
-  assert.match(text, /\/login \(\/lg\) Manage the host Codex login account/);
+  assert.match(text, /\/login \(\/lg\) Sign in to your Codex account/);
   assert.match(text, /\/review \(\/rv\) Run a native Codex code review for the current workspace changes/);
   assert.equal(text.includes('/agent (/ag)'), isAgentCommandEnabled());
   assert.match(text, /\/uploads \(\/up, \/ul\) Enter upload staging mode/);
@@ -5708,6 +5708,7 @@ test('WeChat list and open help describe the account directory and scoped fallba
     assert.match(login, /\/lg -c -s/);
     assert.match(login, /\/lg -c -x/);
     assert.match(login, /\/lg -c -out/);
+    assert.match(login, locale === 'en' ? /explicit host-account access/ : /宿主账号共享授权/);
     assert.doesNotMatch((await send('/th -h', 'telegram')).messages[0].text, /\/th -c/);
     assert.doesNotMatch((await send('/lg -h', 'telegram')).messages[0].text, /\/lg -c/);
   }

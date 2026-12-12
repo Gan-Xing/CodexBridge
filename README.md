@@ -185,18 +185,17 @@ Examples:
 
 ### Official Codex Cloud sessions
 
-In an authorized WeChat DM, send `/nc` (full form `/new --cloud`), then send your first task. You can also send the task on the same line. Follow up with ordinary text. Send `/o -l` to return to the original local conversation.
+Anyone who can message the bot privately can sign in to their own Codex account. Send `/lg -c` in your WeChat DM and follow the device sign-in instructions. If you scanned the bridge’s WeChat login QR code and the operator explicitly granted your WeChat ID access to the host account, your DM can reuse that Codex login. Use `/lg -c -s` to check the account for your DM.
 
-```text
-/nc
-Summarize the setup steps in this repository's README.
-Which step needs a GitHub connection?
-/o -l
-```
+| In your WeChat DM | What happens |
+| --- | --- |
+| `/th -c` | Lists Codex Cloud threads visible to your signed-in account, including threads started outside WeChat. Ordinary ChatGPT conversations remain in ChatGPT. |
+| `/th -c -nx` or `/th -c -pv` | Shows the next or previous page of the Cloud directory. |
+| `/o -c 2` | Opens the thread labelled **Cloud #2**. Send a message to continue that thread from WeChat. |
+| `/nc` or `/nc Summarize this repository` | Starts a new Cloud conversation with your next message or with the supplied task. |
+| `/st` or `/o -l` | Shows where your next message will go, or switches it back to the local conversation. |
 
-Use `/st` to see where your next message goes, `/th -c` to list Cloud conversations and `/o -c 2` to reopen Cloud #2. The original `/cloud new` and `/cloud local` forms remain available. Use `/h` for the shortcut catalog and `/h <command>` for action shortcuts.
-
-The bridge host needs a Codex CLI with `codex exec --cloud`, a ChatGPT login with Cloud access, and an authorized WeChat sender ID. [Cloud setup, environment selection, and recovery](docs/usage/weixin-slash-commands.md#cloud)
+The bridge needs a Codex CLI with `codex exec --cloud`. Your account needs access to Codex Cloud and to the environment or GitHub repository used for a new task. [WeChat Cloud commands and setup](docs/usage/weixin-slash-commands.md#cloud)
 
 ### `/automation` and `/auto`
 
@@ -339,7 +338,7 @@ All slash commands support command-scoped help flags:
 Best-practice rule:
 
 - use `/helps` for command discovery
-- use `/login` and `/login list` to manage the host Codex account pool before switching accounts with `/login <index>`
+- use `/lg -c` to sign in to your own Codex Cloud account. The explicitly authorized QR scanner can also manage host accounts with `/login list` and `/login <index>`
 - use `/review`, `/review base <branch>`, or `/review commit <sha>` when you want a native Codex code review without changing the current thread binding
 - use `/plan on` when you want later turns in the current session to prioritize planning first, and `/plan off` when you want to restore the default collaboration mode
 - use `/skills` to inspect what Codex can currently see in the active project, `/skills search <keyword>` for related matches, and `/skills show <index>` to understand what a skill is for before enabling or disabling it
