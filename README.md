@@ -46,7 +46,7 @@ Project bootstrap is now focused on:
 
 Current implemented bridge pieces:
 
-- Core session routing with WeChat-friendly slash commands, including `/helps`, `/status`, `/usage`, `/login`, `/stop`, `/review`, `/plan`, `/skills`, `/plugins`, `/automation`, `/weibo`, `/new`, `/uploads`, `/as`, `/log`, `/todo`, `/remind`, `/note`, `/provider`, `/models`, `/model`, `/personality`, `/instructions`, `/fast`, `/threads`, `/search`, `/next`, `/prev`, `/open`, `/peek`, `/rename`, `/permissions`, `/allow`, `/deny`, `/reconnect`, `/retry`, `/restart`, and `/lang`
+- Core session routing with WeChat-friendly slash commands, including `/helps`, `/status`, `/delivery`, `/usage`, `/login`, `/stop`, `/review`, `/plan`, `/skills`, `/plugins`, `/automation`, `/weibo`, `/new`, `/uploads`, `/as`, `/log`, `/todo`, `/remind`, `/note`, `/provider`, `/models`, `/model`, `/personality`, `/instructions`, `/fast`, `/threads`, `/search`, `/next`, `/prev`, `/open`, `/peek`, `/rename`, `/permissions`, `/allow`, `/deny`, `/reconnect`, `/retry`, `/restart`, and `/lang`
 - `/open` now rebinds the current scope and immediately returns a short recent-turn preview, so users can resume an old thread with one command instead of calling `/peek` first
 - File-backed JSON repositories for persistent bridge state
 - WeChat platform skeleton for Hermes-compatible iLink config loading, QR account state reuse, inbound DM normalization, long-poll client/poller wiring, context-token persistence, text chunking, and outbound text/typing delivery
@@ -172,7 +172,9 @@ Recommended entrypoints:
 
 ### `/models` and `/ms`
 
-List available models for the current provider profile.
+List available models for the current provider profile. ChatGPT conversations and automations follow the default advertised by the active account. A supported session model or profile override takes precedence.
+
+If a text reply is interrupted, use `/delivery` in the same WeChat conversation to check its delivery status. [WeChat command guide](docs/usage/weixin-slash-commands.md#delivery)
 
 Examples:
 
@@ -547,6 +549,9 @@ bash ./scripts/service/restart-systemd-user.sh
 bash ./scripts/service/logs-systemd-user.sh
 bash ./scripts/service/logs-systemd-user.sh --follow
 ```
+
+On any supported platform, run `node --import tsx src/cli.ts weixin status --state-dir <state-dir>` from the checkout. It reports the service heartbeat, recent WeChat inbound and send acknowledgements, reauthorization state, and installed and running Codex versions for each provider. The running version comes from the app-server handshake. After a CLI update the service validates replacement backends with a model-list request, then switches at an idle poll boundary after WeChat tasks and embedded API requests finish. In WeChat, `/status` shows the Codex version and `/status details` includes recent traffic times.
+
 
 The installer uses `Restart=always` and attempts to enable `loginctl linger` so the user service can continue after logout. If linger cannot be enabled automatically, run:
 

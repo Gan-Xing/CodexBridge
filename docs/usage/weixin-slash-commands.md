@@ -161,6 +161,19 @@ Examples:
 /st
 ```
 
+### `/delivery`
+
+Show pending text replies and interrupted requests for this WeChat conversation. The bridge records incoming message IDs before advancing the poll cursor. After a restart it resumes unsent text chunks and skips chunks already acknowledged by WeChat.
+
+| Command | When to use it |
+| --- | --- |
+| `/delivery` | Look up the reply number or interrupted-request reference in the current conversation. |
+| `/delivery confirm <number>` | You received the chunk whose acknowledgement is missing. The bridge can continue with the remaining text. |
+| `/delivery resend <number>` | You checked the chat and the chunk is missing. Ask the bridge to send it again. |
+| `/delivery dismiss <reference>` | You checked what an interrupted request already did. Acknowledge the interruption, then send a fresh request if further work is needed. |
+
+An interruption during a streaming preview can leave the entire reply awaiting confirmation. Check the visible text before requesting a resend. Commands that may have already run require a user decision before they are run again.
+
 ### `/login` and `/lg`
 
 Manage the host Codex login account pool.
