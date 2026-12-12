@@ -112,6 +112,19 @@ test('CodexAppClient forwards thread title and ephemeral start requests', async 
   assert.equal(started.threadId, 'thread-1');
 });
 
+test('CodexAppClient resumes an existing thread without returning its turn history', async () => {
+  const client = new CodexAppClient({ codexCliBin: 'codex' });
+  client.request = async (method, params) => {
+    assert.equal(method, 'thread/resume');
+    assert.equal(params.threadId, 'thread-1');
+    assert.equal(params.excludeTurns, true);
+    return { thread: { id: 'thread-1', turns: [] } };
+  };
+
+  const result = await client.resumeThread({ threadId: 'thread-1' });
+  assert.deepEqual(result, { thread: { id: 'thread-1', turns: [] } });
+});
+
 test('CodexAppClient normalizes second-based thread timestamps to milliseconds', async () => {
   const client = new CodexAppClient({
     codexCliBin: 'codex',

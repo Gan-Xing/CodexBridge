@@ -571,6 +571,7 @@ export class CodexAppClient extends EventEmitter {
   async resumeThread({ threadId }: { threadId: string }): Promise<unknown> {
     return this.request('thread/resume', {
       threadId,
+      excludeTurns: true,
       cwd: null,
       approvalPolicy: null,
       baseInstructions: null,

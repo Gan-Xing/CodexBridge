@@ -1635,7 +1635,13 @@ export class WeixinBridgeRuntime {
           bridgeSessionId: reboundBridgeSessionId,
         });
       }
+      const archivedThreadError = this.resolveArchivedAutomationThreadError(response);
+      if (archivedThreadError) {
+        await this.pauseAutomationJobForArchivedThread(job, scopeId, archivedThreadError);
+        return response;
+      }
       const deliveryMeta = response?.meta?.runtimeDelivery ?? null;
+      const responsePreview = buildAutomationResultPreview(response);
       if (
         deliveryMeta?.delivered === false
         && (
@@ -1643,6 +1649,11 @@ export class WeixinBridgeRuntime {
           || this.isSessionExpiredDeliveryFailure(deliveryMeta)
         )
       ) {
+        this.queueScopeNotice(scopeId, responsePreview, {
+          reason: 'automation-delivery-failed',
+          error: deliveryMeta?.error ?? null,
+          errorCode: deliveryMeta?.errorCode ?? null,
+        });
         this.automationJobs?.deferJob?.(
           job.id,
           Date.now() + this.resolveDeliveryRetryMs(deliveryMeta),
@@ -1650,7 +1661,7 @@ export class WeixinBridgeRuntime {
         return response;
       }
       const liveJob = this.automationJobs?.getById?.(job.id) ?? job;
-      const preview = buildAutomationResultPreview(response) || liveJob?.lastResultPreview || null;
+      const preview = responsePreview || liveJob?.lastResultPreview || null;
       const delivered = deliveryMeta?.delivered !== false;
       const error = delivered
         ? null
@@ -1663,6 +1674,13 @@ export class WeixinBridgeRuntime {
       return response;
     } catch (error) {
       const message = formatAutomationError(error);
+      if (isArchivedCodexSessionError(message)) {
+        await this.pauseAutomationJobForArchivedThread(job, scopeId, message);
+        return {
+          type: 'message',
+          messages: [],
+        };
+      }
       this.automationJobs?.completeJob?.(job.id, {
         resultPreview: null,
         error: message,
@@ -1677,6 +1695,34 @@ export class WeixinBridgeRuntime {
       });
       throw error;
     }
+  }
+
+  resolveArchivedAutomationThreadError(response: RuntimeResponse | null | undefined): string | null {
+    const codexTurnError = String(response?.meta?.codexTurn?.errorMessage ?? '').trim();
+    if (codexTurnError && isArchivedCodexSessionError(codexTurnError)) {
+      return codexTurnError;
+    }
+    const messageText = response ? extractResponseMessageText(response) : '';
+    if (messageText && isArchivedCodexSessionError(messageText)) {
+      return messageText;
+    }
+    return null;
+  }
+
+  async pauseAutomationJobForArchivedThread(job: any, scopeId: string, errorMessage: string): Promise<void> {
+    const notice = buildArchivedAutomationNotice(job, errorMessage);
+    const lastError = `绑定的 Codex 会话已归档：${errorMessage}`;
+    if (typeof this.automationJobs?.updateJob === 'function') {
+      this.automationJobs.updateJob(job.id, {
+        status: 'paused',
+        running: false,
+        lastRunAt: Date.now(),
+        lastError,
+      });
+    } else {
+      this.automationJobs?.pauseJob?.(job.id);
+    }
+    await this.ensureScopeNoticeDelivered(scopeId, notice);
   }
 
   async isScopeBusyForAutomation(job: any): Promise<boolean> {
@@ -1772,6 +1818,29 @@ export class WeixinBridgeRuntime {
     });
   }
 
+  queueScopeNotice(
+    externalScopeId: string,
+    content: string | null | undefined,
+    metadata: { reason?: string | null; error?: string | null; errorCode?: number | null } = {},
+  ): void {
+    const scopeId = String(externalScopeId ?? '').trim();
+    const normalizedContent = String(content ?? '').trim();
+    if (!scopeId || !normalizedContent || this.shouldSuppressScopeNotice(scopeId, normalizedContent)) {
+      return;
+    }
+    this.pendingScopeNotices.set(scopeId, {
+      content: normalizedContent,
+      queuedAt: Date.now(),
+    });
+    debugRuntime('scope_notice_queued', {
+      scopeId,
+      reason: metadata.reason ?? null,
+      contentPreview: truncateDebugText(normalizedContent),
+      error: metadata.error ?? null,
+      errorCode: metadata.errorCode ?? null,
+    });
+  }
+
   async ensureScopeNoticeDelivered(externalScopeId: string, content: string): Promise<void> {
     const scopeId = String(externalScopeId ?? '').trim();
     const normalizedContent = String(content ?? '').trim();
@@ -1790,13 +1859,8 @@ export class WeixinBridgeRuntime {
       this.noteScopeNoticeDelivered(scopeId, normalizedContent);
       return;
     }
-    this.pendingScopeNotices.set(scopeId, {
-      content: normalizedContent,
-      queuedAt: Date.now(),
-    });
-    debugRuntime('scope_notice_queued', {
-      scopeId,
-      contentPreview: truncateDebugText(normalizedContent),
+    this.queueScopeNotice(scopeId, normalizedContent, {
+      reason: 'direct-notice-delivery-failed',
       error: delivery.error,
       errorCode: delivery.errorCode ?? null,
     });
@@ -1915,6 +1979,26 @@ function formatAutomationError(error: unknown): string {
     return error.message;
   }
   return String(error ?? 'unknown error');
+}
+
+function isArchivedCodexSessionError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /(?:session|thread)\s+[\w-]+\s+is archived\b/i.test(message)
+    || /\bis archived\b[\s\S]*\bcodex unarchive\b/i.test(message)
+    || /(?:Codex\s*)?会话[\s\S]*已归档/i.test(message);
+}
+
+function buildArchivedAutomationNotice(job: any, errorMessage: string): string {
+  const title = String(job?.title ?? 'automation').trim() || 'automation';
+  const reason = truncateDebugText(String(errorMessage ?? '').trim(), 500)
+    || '绑定的 Codex 会话已归档。';
+  return [
+    '自动化任务已暂停：绑定的 Codex 会话已归档。',
+    `任务：${title}`,
+    `原因：${reason}`,
+    '',
+    '如果需要继续，请新建或重绑这个任务；如果不需要，保持暂停或删除任务。',
+  ].join('\n');
 }
 
 function normalizeResponseArtifact(message: RuntimeResponseMessage): OutputArtifact | null {
