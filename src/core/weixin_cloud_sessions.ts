@@ -50,6 +50,7 @@ export class WeixinCloudSessions {
   private db: DatabaseSync;
   private readonly authorized: Set<string>;
   private readonly controllers = new Set<AbortController>();
+  private drainingRoutes: Set<string> | null = null;
   private closed = false;
 
   constructor(private readonly options: Options) {
@@ -101,10 +102,11 @@ export class WeixinCloudSessions {
   }
 
   targets(event: InboundTextEvent): boolean {
-    if (this.closed || !this.weixin(event)) return false;
+    if (!this.weixin(event)) return false;
     if (cloudCommand(event.text)) return true;
     if (event.text.trimStart().startsWith('/')) return false;
-    return Boolean(this.route(this.scope(event)));
+    const scope = this.scope(event);
+    return this.drainingRoutes ? this.drainingRoutes.has(scope) : Boolean(this.route(scope));
   }
 
   isTurn(event: InboundTextEvent): boolean {
@@ -115,11 +117,18 @@ export class WeixinCloudSessions {
 
   isBusy(): boolean { return this.controllers.size !== 0; }
 
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
+  beginShutdown(): void {
+    if (this.drainingRoutes) return;
+    // Keep recognizing opted-in chats while the platform drains buffered inbound messages.
+    this.drainingRoutes = new Set(this.db.prepare('SELECT scope FROM routes').all().map(row => String(row.scope)));
     for (const controller of this.controllers) controller.abort();
     this.db.exec("UPDATE runs SET state='interrupted' WHERE state='running'");
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.beginShutdown();
+    this.closed = true;
     this.db.close();
   }
 
@@ -133,6 +142,9 @@ export class WeixinCloudSessions {
     if (!this.targets(event)) return null;
     const english = (event.locale || this.options.locale || 'zh').toLowerCase().startsWith('en');
     const say = (zh: string, en: string) => english ? en : zh;
+    if (this.drainingRoutes) {
+      return say('服务正在关闭，这条消息未转发。请在服务恢复后重发。', 'The bridge is shutting down. This message was not forwarded. Please retry when the bridge is available.');
+    }
     const wx = this.weixin(event)!;
     const scope = this.scope(event);
     const command = cloudCommand(event.text);
@@ -158,6 +170,8 @@ export class WeixinCloudSessions {
     const noSession = say('没有找到这个云端会话。用 /cloud list 查看编号，或用 /cloud new <任务> 新建。', 'Cloud session not found. Use /cloud list or /cloud new <prompt>.');
     const label = (s: Chat['state']) => ({ running: say('等待云端回复', 'awaiting Cloud reply'), done: say('已完成', 'completed'), failed: say('失败', 'failed'), interrupted: say('结果待核对', 'outcome unknown') })[s];
     switch (action) {
+      case '-h':
+      case '--help':
       case 'help':
         return say('官方 Codex Cloud 会话', 'Official Codex Cloud sessions') + '\n' + [
           say('/cloud new [--env <环境ID>] <任务>  新建并选中云端会话；默认使用服务配置的环境或 GitHub 仓库', '/cloud new [--env <id>] <prompt>  Create a Cloud session using the configured environment or GitHub repository'),
@@ -245,7 +259,8 @@ export class WeixinCloudSessions {
     let observed = expectedThread;
     let identityVerified = false;
     const recordThread = (id: string) => {
-      if (this.closed || !uuidPattern.test(id) || (observed && id !== observed)) throw new Error('Invalid Cloud thread identity');
+      if (controller.signal.aborted) throw Object.assign(new Error('Bridge shutting down'), { code: 'interrupted' });
+      if (!uuidPattern.test(id) || (observed && id !== observed)) throw new Error('Invalid Cloud thread identity');
       if (!identityVerified && this.owner(scope) !== owner) {
         throw Object.assign(new Error('Cloud account changed during submission'), { code: 'auth' });
       }
@@ -264,8 +279,8 @@ export class WeixinCloudSessions {
       if (this.owner(scope) !== owner) return say('云端请求已结束。切回提交时的账号后用 /cloud result 查看。', 'The Cloud request finished. Switch back to its account and use /cloud result.');
       return say(`云端会话 #${n}`, `Cloud #${n}`) + '\n' + result.text;
     } catch (err) {
-      const code = typeof err === 'object' && err && 'code' in err ? String(err.code) : 'failed';
-      if (!this.closed) this.db.prepare("UPDATE runs SET state=?,error=? WHERE id=?").run(
+      const code = controller.signal.aborted ? 'interrupted' : typeof err === 'object' && err && 'code' in err ? String(err.code) : 'failed';
+      if (!controller.signal.aborted) this.db.prepare("UPDATE runs SET state=?,error=? WHERE id=?").run(
         ['timeout', 'interrupted', 'protocol', 'output_limit'].includes(code) ? 'interrupted' : 'failed', safeCode(code), runId);
       return say(`云端会话 #${n}：`, `Cloud #${n}: `) + describeError(code, english);
     } finally { this.controllers.delete(controller); }

@@ -30,6 +30,9 @@ test('Cloud opt-in uses the specified environment, honors the selected session a
     calls.push(o); o.onThreadStarted?.(uuid); return {threadId:uuid,text:'answer ' + calls.length};
   });
   assert.equal(await service.handle(dm('before opt-in')), null);
+  for (const alias of ['/cloud -h', '/cloud --help']) {
+    assert.equal(await service.handle(dm(alias)), await service.handle(dm('/cloud help')));
+  }
   assert.match(await service.handle(dm('/cloud new --env env-2 first\nquestion')), /answer 1/);
   assert.equal(calls[0].prompt, 'first\nquestion');
   assert.equal(calls[0].environmentId, 'env-2');
@@ -107,6 +110,38 @@ test('concurrent submissions are blocked while status is live; restarted request
     assert.match(await recovered.handle(dm('fresh question')), /new answer/);
     assert.equal(calls.length,1);assert.equal(calls[0].prompt,'fresh question');assert.equal(calls[0].threadId,uuid);
   } finally { recovered.close(); }
+});
+
+test('queued Cloud messages keep their route while draining and after close', async t => {
+  let complete!: (value: {threadId: string; text: string}) => void;
+  let submitted = 0;
+  let signal: AbortSignal;
+  const {service, options} = setup(t, o => {
+    submitted++;
+    signal = o.signal!;
+    o.onThreadStarted?.(uuid);
+    return new Promise(resolve => { complete = resolve; });
+  });
+  const active = service.handle(dm('/cloud new run'));
+  service.beginShutdown();
+  service.beginShutdown();
+  assert.equal(signal!.aborted, true);
+  assert.match(await service.handle(dm('queued for cloud')), /was not forwarded/);
+  assert.match(await service.handle(dm('/cloud status')), /shutting down/);
+  assert.equal(await service.handle(dm('ordinary local text', 'bob')), null);
+  assert.equal(await service.handle(dm('/status')), null);
+  service.close();
+  service.close();
+  assert.match(await service.handle(dm('late cloud text')), /was not forwarded/);
+  complete({threadId: uuid, text: 'late result'});
+  assert.match(await active, /may still be running/);
+  assert.equal(submitted, 1);
+
+  const restarted = new WeixinCloudSessions(options);
+  try {
+    assert.match(await restarted.handle(dm('/cloud status')), /outcome unknown/);
+    assert.match(await restarted.handle(dm('/cloud result')), /No successful reply/);
+  } finally { restarted.close(); }
 });
 
 test('missing UUID, attachments and invalid environment instructions never accidentally submit a second task', async t => {
