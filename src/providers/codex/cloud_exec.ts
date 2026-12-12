@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import { cloudFileAuthArgs, cloudLoginEnv, readCloudIdentity } from './cloud_identity.js';
 
 export interface CloudTurnOptions {
   bin: string;
@@ -11,6 +12,9 @@ export interface CloudTurnOptions {
   signal?: AbortSignal;
   onThreadStarted?: (threadId: string) => void;
   timeoutMs?: number;
+  codexHome?: string;
+  authPath?: string;
+  expectedIdentity?: string;
 }
 
 export interface CloudTurnResult {
@@ -95,7 +99,16 @@ export async function runCloudTurn(options: CloudTurnOptions): Promise<CloudTurn
   if (environmentId != null && (threadId || !/^[a-z0-9][a-z0-9._-]{0,255}$/i.test(environmentId))) {
     throw new CloudTurnError('environment');
   }
-  const args = ['exec', '--cloud', '--json'];
+  const { codexHome, authPath, expectedIdentity } = options;
+  const personal = [codexHome, authPath, expectedIdentity].some(value => value !== undefined);
+  const checkIdentity = () => {
+    if (!personal) return;
+    if (!codexHome || !authPath || !expectedIdentity || !path.isAbsolute(codexHome) || !path.isAbsolute(authPath)
+      || path.resolve(authPath) !== path.join(path.resolve(codexHome), 'auth.json')
+      || readCloudIdentity(authPath) !== expectedIdentity) throw new CloudTurnError('auth');
+  };
+  checkIdentity();
+  const args = ['exec', ...(personal ? cloudFileAuthArgs : []), '--cloud', '--json'];
   if (threadId) args.push('resume', threadId);
   else if (environmentId) args.push('--env', environmentId);
   args.push('-');
@@ -103,7 +116,8 @@ export async function runCloudTurn(options: CloudTurnOptions): Promise<CloudTurn
   let child: ChildProcessWithoutNullStreams;
   try {
     child = spawn(command.bin, command.args, {
-      cwd, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32', windowsHide: true,
+      cwd, ...(personal ? { env: cloudLoginEnv(codexHome) } : {}),
+      stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32', windowsHide: true,
     });
   } catch {
     throw new CloudTurnError('launch');
@@ -143,6 +157,7 @@ export async function runCloudTurn(options: CloudTurnOptions): Promise<CloudTurn
             throw new CloudTurnError('protocol');
           }
           if (!id) {
+            checkIdentity();
             id = next;
             onThreadStarted?.(id);
           }
@@ -156,8 +171,8 @@ export async function runCloudTurn(options: CloudTurnOptions): Promise<CloudTurn
           streamError = classify(typeof detail === 'string' ? detail : '');
           if (event.type === 'turn.failed') terminalFailure = true;
         }
-      } catch {
-        stop(new CloudTurnError('protocol'));
+      } catch (error) {
+        stop(error instanceof CloudTurnError ? error : new CloudTurnError('protocol'));
       }
     };
     child.stdout.on('data', (bytes: Buffer) => {
@@ -198,6 +213,7 @@ export async function runCloudTurn(options: CloudTurnOptions): Promise<CloudTurn
         return reject(code === 0 && !terminalFailure ? new CloudTurnError('protocol') : diagnostic);
       }
       if (!id || !answer.trim()) return reject(new CloudTurnError('protocol'));
+      try { checkIdentity(); } catch (error) { return reject(error); }
       resolve({ threadId: id, text: answer });
     });
     signal?.addEventListener('abort', abort, { once: true });

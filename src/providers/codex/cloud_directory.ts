@@ -1,5 +1,6 @@
 import http2, { type IncomingHttpHeaders } from 'node:http2';
-import { decodeJwtPayload, extractCodexTokenIdentity, readCodexAuthState } from './auth_state.js';
+import { cloudIdentityFromAuth, readCloudAuth } from './cloud_identity.js';
+import { decodeJwtPayload, extractCodexTokenIdentity } from './auth_state.js';
 
 // Only the unary ListThreads RPC. Protocol and field numbers from openai/codex
 // rust-v0.177.4: cloud-client/src/{discovery,activation_wire}.rs.
@@ -33,23 +34,18 @@ export interface CloudDirectoryPage {
 
 function credentials({ authPath, expectedIdentity }: ListCloudThreadsOptions) {
   if (!authPath || !expectedIdentity) throw new CloudDirectoryError('auth');
-  const state = readCodexAuthState(authPath);
+  const state = readCloudAuth(authPath);
   const identity = state?.identity;
   const accountId = identity?.accountId;
   const accessToken = state?.tokens.accessToken;
   if (identity?.authMode !== 'chatgpt' || !accountId || !accessToken
-    || JSON.stringify([accountId, identity.email?.trim().toLowerCase() ?? null]) !== expectedIdentity
-    || !/^[!-~]+$/u.test(accountId) || !/^[!-~]+$/u.test(accessToken)
-    || (state.tokens.accountId && state.tokens.accountId !== accountId)) {
+    || cloudIdentityFromAuth(state) !== expectedIdentity
+    || !/^[!-~]+$/u.test(accountId) || !/^[!-~]+$/u.test(accessToken)) {
     throw new CloudDirectoryError('auth');
   }
   // The official Cloud preview borrows the host login. It does not rotate that login's refresh token.
   const tokenIdentity = extractCodexTokenIdentity({ accessToken });
   const expiry = tokenIdentity.accessTokenExpiresAt;
-  if ((tokenIdentity.accountId && tokenIdentity.accountId !== accountId)
-    || (identity.email && tokenIdentity.email && tokenIdentity.email.toLowerCase() !== identity.email.toLowerCase())) {
-    throw new CloudDirectoryError('auth');
-  }
   if (expiry != null && expiry <= Date.now()) throw new CloudDirectoryError('auth');
   for (const token of [state.tokens.idToken, accessToken]) {
     if (!token) continue;
