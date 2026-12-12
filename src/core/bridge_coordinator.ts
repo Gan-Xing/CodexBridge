@@ -1404,7 +1404,7 @@ export class BridgeCoordinator {
     const requested = normalizeHelpTarget(args[0]);
     if (!requested) {
       const showGoal = await this.isCodexGoalCommandAvailable();
-      return textResponse(renderCommandCatalog(this.currentI18n, { showGoal }), this.buildScopedSessionMeta(event));
+      return textResponse(renderCommandCatalog(this.currentI18n, { showGoal, showCloud: event.platform === 'weixin' }), this.buildScopedSessionMeta(event));
     }
     if (requested === 'goal' && !(await this.isCodexGoalCommandAvailable())) {
       return messageResponse([
@@ -17599,8 +17599,10 @@ function resolveCommandHelpSpec(name, i18n: Translator) {
 
 function renderCommandCatalog(i18n: Translator, {
   showGoal = true,
+  showCloud = false,
 }: {
   showGoal?: boolean;
+  showCloud?: boolean;
 } = {}) {
   const specs = getCommandHelpSpecs(i18n);
   const lines = [
@@ -17608,7 +17610,7 @@ function renderCommandCatalog(i18n: Translator, {
     '',
   ];
   for (const commandName of COMMAND_HELP_ORDER) {
-    if (!showGoal && commandName === 'goal') {
+    if ((!showGoal && commandName === 'goal') || (!showCloud && commandName === 'cloud')) {
       continue;
     }
     const spec = specs[commandName];
@@ -17954,6 +17956,15 @@ function getCommandHelpSpecs(i18n: Translator) {
     notes: [
       i18n.t('coordinator.help.note.weibo'),
     ],
+  }),
+  cloud: freezeCommandHelp({
+    name: 'cloud',
+    aliases: [],
+    summary: i18n.t('weixin.cloud.helpSummary'),
+    usage: ['/cloud new <prompt>', '/cloud new --env <id> <prompt>', '/cloud list', '/cloud status',
+      '/cloud result', '/cloud open <number>', '/cloud reply <prompt>', '/cloud local'],
+    examples: [i18n.t('weixin.cloud.helpExample'), '/cloud open 1', '/cloud local'],
+    notes: [i18n.t('weixin.cloud.helpNote')],
   }),
   new: freezeCommandHelp({
     name: 'new',
@@ -18577,6 +18588,7 @@ const COMMAND_HELP_ORDER = Object.freeze([
   'use',
   'automation',
   'weibo',
+  'cloud',
   'new',
   'uploads',
   'assistant',
