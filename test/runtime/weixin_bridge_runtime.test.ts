@@ -523,6 +523,10 @@ test('WeixinBridgeRuntime delivers Cloud replies and live status to WeChat and p
   let notifyStart!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const started = new Promise<void>(resolve => { notifyStart = resolve; });
+  let localStarted!: () => void;
+  let localRelease!: () => void;
+  const localRunning = new Promise<void>(resolve => { localStarted = resolve; });
+  const localGate = new Promise<void>(resolve => { localRelease = resolve; });
   const submissions: { prompt: string; threadId?: string }[] = [];
   const cloudSessions = new WeixinCloudSessions({
     stateDir, weixinAccountId: 'test-bot', getCodexAccountId: () => 'test-owner',
@@ -542,13 +546,20 @@ test('WeixinBridgeRuntime delivers Cloud replies and live status to WeChat and p
     coordinator: {
       async handleInboundEvent({ text }) {
         localMessages.push(text);
-        return completeResponse('Local answer');
+        if (text === 'long local turn') {
+          localStarted();
+          await localGate;
+        }
+        const response = completeResponse('Local answer');
+        if (text === '/n') return { ...response, meta: { ...response.meta, localSessionSelected: true } };
+        return response;
       },
     },
     sendText: payload => { sent.push(payload); },
   });
   t.after(async () => {
     release();
+    localRelease();
     await runtime.waitForIdle();
     cloudSessions.close();
     rmSync(stateDir, { recursive: true, force: true });
@@ -562,31 +573,49 @@ test('WeixinBridgeRuntime delivers Cloud replies and live status to WeChat and p
   });
 
   await (await dispatch('before Cloud', '1')).completion;
-  const creating = await dispatch('/cloud new first question', '2');
+  const longLocal = await dispatch('long local turn', 'local-running');
+  await localRunning;
+  await dispatch('/nc', 'arm');
+  assert.equal(submissions.length, 0);
+  await dispatch('/st', 'status-armed');
+  const delivery = (id: string) => sent.find(item => item.replyKey === 'test-delivery-' + id)?.content ?? '';
+  assert.match(delivery('status-armed'), /Cloud/i);
+  const creating = await dispatch('first question', '2');
   assert.equal(creating?.type, 'scheduled');
   await started;
-  await dispatch('/cloud status', '3');
-  assert.equal(sent.length, 2);
-  assert.match(sent[1].content, /awaiting Cloud reply/);
-  assert.equal(sent[1].replyKey, 'test-delivery-3');
+  await dispatch('/st -c', '3');
+  assert.match(delivery('3'), /awaiting Cloud reply/);
+  localRelease();
+  await longLocal.completion;
+  await dispatch('/o -l', 'leave-while-running');
+  await (await dispatch('local during Cloud turn', 'during')).completion;
+  assert.equal(delivery('during'), 'Local answer');
   release();
   await creating.completion;
-  assert.match(sent[2].content, /Cloud answer for first question/);
-  assert.equal(sent[2].replyKey, 'test-delivery-2');
+  await dispatch('/o -c 1', 'reopen');
+  assert.match(delivery('2'), /Cloud answer for first question/);
 
   await (await dispatch('follow-up question', '4')).completion;
-  assert.match(sent[3].content, /Cloud answer for follow-up question/);
-  assert.equal(sent[3].replyKey, 'test-delivery-4');
-  await dispatch('/cloud local', '5');
+  assert.match(delivery('4'), /Cloud answer for follow-up question/);
+  await dispatch('/o -l', '5');
   await (await dispatch('back on 144', '6')).completion;
   assert.deepEqual(submissions, [
     { prompt: 'first question', threadId: undefined },
     { prompt: 'follow-up question', threadId: thread },
   ]);
-  assert.deepEqual(localMessages, ['before Cloud', 'back on 144']);
-  assert.equal(sent.length, 6);
-  assert.ok(sent.every(delivery => delivery.externalScopeId === scope));
-  assert.equal(sent.at(-1)?.content, 'Local answer');
+  assert.deepEqual(localMessages, ['before Cloud', 'long local turn', '/st', 'local during Cloud turn', 'back on 144']);
+  assert.ok(sent.every(item => item.externalScopeId === scope));
+  assert.equal(delivery('6'), 'Local answer');
+
+  await dispatch('/o -c 1', '7');
+  await dispatch('/open invalid', '8');
+  await (await dispatch('same cloud', '9')).completion;
+  assert.equal(submissions.at(-1)?.threadId, thread);
+  await dispatch('/n', '10');
+  assert.match(delivery('10'), /local/i);
+  await (await dispatch('new local session', '11')).completion;
+  assert.equal(localMessages.at(-1), 'new local session');
+  assert.equal(submissions.length, 3);
 });
 
 test('WeixinBridgeRuntime swallows a single slash keepalive pulse without replying or forwarding to Codex', async () => {

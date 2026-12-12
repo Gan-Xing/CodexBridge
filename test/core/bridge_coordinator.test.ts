@@ -11,6 +11,8 @@ import {
   REVIEW_COMMAND_SKILL_ACTIONS,
   THREAD_COMMAND_SKILL_ACTIONS,
 } from '../../src/core/bridge_coordinator.js';
+import { isAgentCommandEnabled } from '../../src/core/command_availability.js';
+import { CodexInstructionsManager } from '../../src/providers/codex/instructions_state.js';
 import { CodexNativeApiServer } from '../../src/providers/codex/native_api_server.js';
 import { CodexNativeApiSideTaskRouter } from '../../src/providers/codex/native_api_side_task_router.js';
 import { CodexNativeRuntime } from '../../src/providers/codex/native_runtime.js';
@@ -2510,14 +2512,14 @@ test('/helps lists all supported slash commands and help entrypoints', async () 
 
   const text = result.messages[0]?.text ?? '';
   assert.match(text, /斜杠命令/);
-  assert.match(text, /\/helps \(\/help, \/h\) 查看所有斜杠命令/);
+  assert.match(text, /\/helps \(\/h, \/help\) 查看所有斜杠命令/);
   assert.match(text, /\/usage \(\/us\) 查看当前 Codex 账号，以及 5 小时 \/ 本周剩余用量/);
   assert.match(text, /\/login \(\/lg\) 管理本机 Codex 登录账号/);
   assert.match(text, /\/stop \(\/sp\) 请求中断当前正在执行的回复/);
   assert.match(text, /\/review \(\/rv\) 对当前工作区改动运行原生 Codex 代码审查/);
-  assert.doesNotMatch(text, /\/agent/);
+  assert.equal(text.includes('/agent (/ag)'), isAgentCommandEnabled());
   assert.match(text, /\/uploads \(\/up, \/ul\) 开启上传暂存模式/);
-  assert.match(text, /\/as \(\/assistant\) 助理记录统一入口/);
+  assert.match(text, /\/assistant \(\/as\) 助理记录统一入口/);
   assert.match(text, /\/todo \(\/td\) 指定为待办类型的助理入口/);
   assert.match(text, /\/remind \(\/rmd\) 指定为提醒类型的助理入口/);
   assert.match(text, /\/note \(\/nt\) 指定为笔记类型的助理入口/);
@@ -2526,7 +2528,7 @@ test('/helps lists all supported slash commands and help entrypoints', async () 
   assert.match(text, /\/model \(\/m\) 查看或切换当前 scope 的模型设置/);
   assert.match(text, /\/personality \(\/psn\) 查看或切换当前会话的 personality/);
   assert.match(text, /\/instructions \(\/ins\) 查看、起草或确认全局自定义指令/);
-  assert.match(text, /\/fast 开启或关闭 Fast 模式/);
+  assert.match(text, /\/fast \(\/f\) 开启或关闭 Fast 模式/);
   assert.match(text, /\/threads \(\/th\) 线程命令统一入口：查看列表，并支持自然语言搜索、打开、预览、改名和批量管理/);
   assert.match(text, /\/search \(\/se\) 用自然语言搜索相关线程，并显示候选列表/);
   assert.match(text, /\/next \(\/nx\) 翻到当前线程列表的下一页/);
@@ -2535,8 +2537,8 @@ test('/helps lists all supported slash commands and help entrypoints', async () 
   assert.match(text, /\/allow \(\/al\) 查看并批准当前回合中的审批请求/);
   assert.match(text, /\/deny \(\/dn\) 拒绝当前回合中的审批请求/);
   assert.match(text, /\/retry \(\/rt\) 在同一线程里重试上一条请求/);
-  assert.match(text, /\/lang 查看\/切换当前会话的语言/);
-  assert.match(text, /\/lang 查看\/切换当前会话的语言\n⭐️ \/ 本地续聊脉冲：若 bot 单独连续发送接近 10 条消息/u);
+  assert.match(text, /\/lang \(\/ln\) 查看\/切换当前会话的语言/);
+  assert.match(text, /\/lang \(\/ln\) 查看\/切换当前会话的语言\n⭐️ \/ 本地续聊脉冲：若 bot 单独连续发送接近 10 条消息/u);
   assert.match(text, /说明：这不是严格的 shell CLI，而是借用 CLI 的帮助习惯做聊天命令。$/u);
   assert.match(text, /帮助：\/helps <命令>/);
   assert.match(text, /示例：\/helps threads  或  \/threads -h/);
@@ -2553,13 +2555,13 @@ test('/helps renders English help text when locale is set to en', async () => {
 
   const text = result.messages[0]?.text ?? '';
   assert.match(text, /Slash Commands/);
-  assert.match(text, /\/helps \(\/help, \/h\) Show all slash commands/);
+  assert.match(text, /\/helps \(\/h, \/help\) Show all slash commands/);
   assert.match(text, /\/usage \(\/us\) Show the current Codex account plus 5-hour and weekly remaining usage/);
   assert.match(text, /\/login \(\/lg\) Manage the host Codex login account/);
   assert.match(text, /\/review \(\/rv\) Run a native Codex code review for the current workspace changes/);
-  assert.doesNotMatch(text, /\/agent/);
+  assert.equal(text.includes('/agent (/ag)'), isAgentCommandEnabled());
   assert.match(text, /\/uploads \(\/up, \/ul\) Enter upload staging mode/);
-  assert.match(text, /\/as \(\/assistant\) Unified assistant record entry/);
+  assert.match(text, /\/assistant \(\/as\) Unified assistant record entry/);
   assert.match(text, /\/todo \(\/td\) Typed assistant entry for todo records/);
   assert.match(text, /\/remind \(\/rmd\) Typed assistant entry for reminder records/);
   assert.match(text, /\/note \(\/nt\) Typed assistant entry for note records/);
@@ -2571,9 +2573,9 @@ test('/helps renders English help text when locale is set to en', async () => {
   assert.match(text, /\/model \(\/m\) View or switch model settings for the current scope/);
   assert.match(text, /\/personality \(\/psn\) View or switch the active session personality/);
   assert.match(text, /\/instructions \(\/ins\) View, draft, or confirm the global custom instructions/);
-  assert.match(text, /\/fast Enable or disable Fast mode/);
-  assert.match(text, /\/lang Show or switch the current language used for text replies/);
-  assert.match(text, /\/lang Show or switch the current language used for text replies\n⭐️ \/ Local keepalive pulse: when the bot is about to send roughly 10 consecutive messages on its own/u);
+  assert.match(text, /\/fast \(\/f\) Enable or disable Fast mode/);
+  assert.match(text, /\/lang \(\/ln\) Show or switch the current language used for text replies/);
+  assert.match(text, /\/lang \(\/ln\) Show or switch the current language used for text replies\n⭐️ \/ Local keepalive pulse: when the bot is about to send roughly 10 consecutive messages on its own/u);
   assert.match(text, /Note: this is not a strict shell CLI\. It borrows familiar CLI help conventions for chat commands\.$/u);
 });
 
@@ -5285,7 +5287,7 @@ test('/goal stays hidden until goals is enabled and then manages the native goal
     text: '/helps',
   });
   const visibleText = visibleCatalog.messages.map((message) => message.text ?? '').join('\n');
-  assert.match(visibleText, /\/goal 设置或查看当前绑定 Codex 线程的原生 goals 目标/);
+  assert.match(visibleText, /\/goal \(\/gl\) 设置或查看当前绑定 Codex 线程的原生 goals 目标/);
 
   const missingThread = await runtime.services.bridgeCoordinator.handleInboundEvent({
     platform: 'weixin',
@@ -5660,6 +5662,144 @@ test('/use without enough arguments returns the full use help page', async () =>
   assert.match(text, /用@gm 查看最新的邮件，并用@gc把重要事情都记录到谷歌日历中/u);
 });
 
+test('registered command shortcuts share help, capability gates, and long and short actions', async () => {
+  const { runtime } = makeRuntime({ codexExperimentalFeaturesManager: makeFakeCodexExperimentalFeaturesManager([]) });
+  const send = (text: string, platform = 'weixin') => runtime.services.bridgeCoordinator.handleInboundEvent({
+    platform, externalScopeId: 'wx-help-shortcuts', text,
+  });
+  for (const [name, shortcut] of [['assistant', 'as'], ['delivery', 'dl'], ['cloud', 'cl'], ['mcp', 'mc']]) {
+    const expected = await send('/h ' + name);
+    assert.match(expected.messages[0].text, new RegExp('命令：/' + name));
+    assert.deepEqual((await send('/' + shortcut + ' -h')).messages, expected.messages);
+    assert.deepEqual((await send('/h ' + shortcut)).messages, expected.messages);
+  }
+  for (const unknown of ['/h constructor', '/h __proto__']) {
+    assert.match((await send(unknown)).messages[0].text, /未知命令/);
+  }
+  const cloud = await send('/h cloud');
+  for (const command of ['/cloud', '/cl', '/cl help', '/nc -h', '/h nc']) {
+    assert.deepEqual((await send(command)).messages, cloud.messages);
+  }
+  const delivery = await send('/dl -h');
+  assert.match(delivery.messages[0].text, /\/delivery resend .*\/dl -r/);
+  const disabledGoal = await send('/gl -h');
+  assert.match(disabledGoal.messages[0].text, /goals/);
+  const otherPlatform = await send('/h cloud', 'telegram');
+  assert.match(otherPlatform.messages[0].text, /未知命令/);
+  const otherHelp = await send('/n -h', 'telegram');
+  assert.doesNotMatch(otherHelp.messages[0].text, /--cloud|\/nc/);
+});
+
+test('instructions long and short actions preserve multiline text and literal options through confirmation', async (t) => {
+  const body = '    --help 保持原文\n  第二行 --cloud  -c\n\n最后一行  \n\n';
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'weixin-shortcut-instructions-'));
+  t.after(() => fs.promises.rm(directory, { recursive: true, force: true }));
+  for (const name of ['/instructions set', '/ins -s']) {
+    const filePath = path.join(directory, name === '/ins -s' ? 'short.md' : 'long.md');
+    const manager = new CodexInstructionsManager({ filePath });
+    const { runtime } = makeRuntime({ codexInstructionsManager: manager });
+    const scope = { platform: 'weixin', externalScopeId: 'wx-literal' };
+    const draft = await runtime.services.bridgeCoordinator.handleInboundEvent({ ...scope, text: name + ' --\n' + body });
+    assert.match(draft.messages[0].text, /已生成自定义指令修改草案/);
+    assert.equal(fs.existsSync(filePath), false);
+    await runtime.services.bridgeCoordinator.handleInboundEvent({ ...scope, text: '/ins -ok' });
+    assert.equal(await fs.promises.readFile(filePath, 'utf8'), body);
+  }
+});
+
+test('literal command bodies cannot dispatch management actions', async t => {
+  const manager = makeFakeCodexInstructionsManager();
+  const { runtime } = makeRuntime({ codexInstructionsManager: manager });
+  const coordinator = runtime.services.bridgeCoordinator;
+  const scope = { platform: 'weixin', externalScopeId: 'wx-literal-actions' };
+  const send = (text: string) => coordinator.handleInboundEvent({ ...scope, text });
+
+  assert.match((await send('/pg -- del 2')).messages[0].text, /命令：\/plugins/);
+  const alias = await send('/pg -al -- clear myalias');
+  assert.ok(alias.messages[0].text.includes('clear'));
+  assert.ok(!alias.messages[0].text.includes('myalias'));
+
+  const search = t.mock.method(coordinator, 'normalizeThreadCommandWithCodex', async () => null);
+  await send('/th -- archive 2');
+  assert.equal(search.mock.calls[0].arguments[2].command, 'search');
+  assert.equal(search.mock.calls[0].arguments[2].userInput, 'archive 2');
+
+  const automation = t.mock.method(coordinator, 'normalizeAutomationDraftFromNaturalLanguage', async () => null);
+  await send('/auto -- delete 2');
+  assert.equal(automation.mock.calls[0].arguments[2], 'delete 2');
+  await withEnvOverride('CODEXBRIDGE_ENABLE_AGENT_COMMAND', '1', async () => {
+    const agent = t.mock.method(coordinator, 'normalizeAgentCommandWithCodex', async () => ({ action: 'reject' }));
+    await send('/ag -- stop 2');
+    assert.equal(agent.mock.calls[0].arguments[2].subcommand, 'add');
+    assert.equal(agent.mock.calls[0].arguments[2].userInput, 'stop 2');
+  });
+
+  await send('/as -- done 1');
+  assert.equal(runtime.services.assistantRecords.listForScope(scope).length, 1);
+  await send('/ins -- clear');
+  await send('/ins -ok');
+  assert.deepEqual(manager.writes, ['clear']);
+});
+
+test('agent confirmation keeps literal decisions and multiline feedback in the mission and WeChat reply', async () => {
+  await withEnvOverride('CODEXBRIDGE_ENABLE_AGENT_COMMAND', '1', async () => {
+    for (const [text, feedback, explicitApproval] of [
+      ['/ag -ok -- reject example', 'reject example', false],
+      ['/ag -ok 2 -y first\n  second', 'first\n  second', true],
+    ] as const) {
+      const { runtime } = makeRuntime();
+      const jobs = runtime.services.agentJobs;
+      const scope = { platform: 'weixin', externalScopeId: 'wx-mission-confirmation' };
+      const params: Parameters<typeof jobs.createJob>[0] = {
+        scopeRef: scope, title: 'Review', originalInput: 'Inspect', goal: 'Review',
+        expectedOutput: 'Summary', plan: ['Inspect'], category: 'code', riskLevel: 'low', mode: 'codex',
+        providerProfileId: 'openai-default', bridgeSessionId: 'local', cwd: null, locale: 'zh-CN',
+      };
+      if (explicitApproval) jobs.createJob({ ...params, title: 'Other job' });
+      const job = jobs.createJob(params);
+      jobs.startJob(job.id, { confirmChecklist: true, confirmPrompt: true });
+      const queued = jobs.getMissionDetail(job.id).mission;
+      const running = transitionMission(queued, 'running', { at: queued.updatedAt + 1, activeAttemptId: 'attempt' });
+      jobs.getMissionRepository().saveMission(transitionMission(running, 'waiting_user', {
+        at: running.updatedAt + 1, reason: 'Host feedback',
+      }));
+      const reply = await runtime.services.bridgeCoordinator.handleInboundEvent({ ...scope, text });
+      const output = reply.messages.map(message => message.text).join('\n');
+      assert.ok(output.includes('已记录补充信息：' + feedback), output);
+      assert.equal(output.includes('已记录确认决定'), explicitApproval);
+      assert.ok(!output.includes('已记录拒绝决定'));
+      const detail = jobs.getMissionDetail(job.id);
+      assert.equal(detail.mission.status, 'queued');
+      assert.ok(detail.workpadStatus.notes.some(note => note.includes(feedback)));
+    }
+  });
+});
+
+test('stop and retry refuse extra parameters and escaped empty arguments', async () => {
+  const { runtime } = makeRuntime();
+  const coordinator = runtime.services.bridgeCoordinator;
+  for (const [name, commands] of [
+    ['stop', ['/sp -l extra', '/sp -ll', '/stop --', '/sp -l --']],
+    ['retry', ['/rt --local --cluod', '/rt -ll', '/retry --', '/rt -l --']],
+  ] as const) {
+    for (const text of commands) {
+      const response = await coordinator.handleInboundEvent({ platform: 'weixin', externalScopeId: 'wx-invalid-control', text });
+      assert.match(response.messages[0].text, new RegExp('命令：/' + name), text);
+    }
+  }
+});
+
+test('new and open mark only completed local selections', async () => {
+  const { runtime } = makeRuntime();
+  const send = (text: string) => runtime.services.bridgeCoordinator.handleInboundEvent({
+    platform: 'weixin', externalScopeId: 'wx-local-select', text,
+  });
+  assert.equal((await send('/n')).meta?.localSessionSelected, true);
+  for (const command of ['/o', '/o 123', '/o -h', '/n -h', '/h new']) {
+    assert.equal((await send(command)).meta?.localSessionSelected, undefined, command);
+  }
+});
+
 test('slash commands support first-argument help flags like -h', async () => {
   const { runtime } = makeRuntime();
 
@@ -5744,8 +5884,13 @@ test('slash commands support -help, -helps, and --help variants', async () => {
   }
 });
 
-test('slash commands treat help flags in later argument positions as help requests', async () => {
+test('permissions help after a mode leaves the access setting unchanged', async () => {
   const { runtime } = makeRuntime();
+
+  const scope = { platform: 'weixin', externalScopeId: 'wx-user-1' };
+  await runtime.services.bridgeCoordinator.handleInboundEvent({ ...scope, text: '/n' });
+  const session = runtime.services.bridgeSessions.resolveScopeSession(scope);
+  const settings = runtime.services.bridgeSessions.getSessionSettings(session.id);
 
   const result = await runtime.services.bridgeCoordinator.handleInboundEvent({
     platform: 'weixin',
@@ -5756,6 +5901,7 @@ test('slash commands treat help flags in later argument positions as help reques
   const text = result.messages[0]?.text ?? '';
   assert.match(text, /命令：\/permissions/);
   assert.match(text, /\/permissions -h/);
+  assert.deepEqual(runtime.services.bridgeSessions.getSessionSettings(session.id), settings);
 });
 
 test('/allow -h and /deny -h mention the full-access workaround for approval issues', async () => {
@@ -6491,6 +6637,7 @@ test('/new creates a fresh session on the current provider profile', async () =>
   });
 
   assert.match(result.messages[0]?.text ?? '', /已创建新的 Bridge 会话/);
+  assert.equal(result.meta?.localSessionSelected, true);
   assert.equal(openai.startThreadCalls.length, 2);
   assert.ok(rebound);
   assert.equal(
@@ -6516,6 +6663,7 @@ test('/new reports a provider timeout and preserves the existing binding', async
   const reply = await runtime.services.bridgeCoordinator.handleInboundEvent({ ...scope, text: '/new' });
 
   assert.equal(reply.type, 'message');
+  assert.equal(reply.meta?.localSessionSelected, undefined);
   assert.match(reply.messages[0].text, /Timed out.*model\/list/);
   assert.ok(reply.messages.some((message) => message.text?.startsWith('/new')));
   assert.equal(runtime.services.bridgeSessions.resolveScopeSession(scope)?.id, original.id);
@@ -6807,6 +6955,7 @@ test('/next and /prev paginate the current thread browser page', async () => {
     text: '/prev',
   });
 
+  for (const page of [firstPage, nextPage, previousPage]) assert.equal(page.meta?.localSessionSelected, undefined);
   assert.match(firstPage.messages[0]?.text ?? '', /新线程00006/);
   assert.doesNotMatch(firstPage.messages[0]?.text ?? '', /新线程00001/);
   assert.match(nextPage.messages[0]?.text ?? '', /第 2 页/);
@@ -7138,9 +7287,10 @@ test('/open accepts the current-page index in addition to raw thread ids', async
   const opened = await runtime.services.bridgeCoordinator.handleInboundEvent({
     platform: 'weixin',
     externalScopeId: 'wx-browser',
-    text: '/open 2',
+    text: '/o 2',
   });
 
+  assert.equal(opened.meta?.localSessionSelected, true);
   assert.equal(opened.session?.codexThreadId, first.session?.codexThreadId);
 });
 
@@ -11204,17 +11354,25 @@ test('explicit plugin targeting syntaxes rewrite the task text and attach plugin
       skills: [],
     });
 
+    // This alias predates the /cl system shortcut. All three plugin targeting
+    // forms must still reach the saved plugin; command dispatch stays separate.
+    runtime.repositories.pluginAliases.save({
+      platform: 'weixin', externalScopeId: scopeId, providerProfileId: 'openai-default',
+      alias: 'cl', pluginId: 'gmail@openai-curated', pluginName: 'gmail',
+      marketplaceName: 'openai-curated', marketplacePath: null, displayName: 'Gmail', updatedAt: Date.now(),
+    });
+    const task = '查今天未读邮件\n  解释 --help 和 -c';
     const result = await runtime.services.bridgeCoordinator.handleInboundEvent({
       platform: 'weixin',
       externalScopeId: scopeId,
-      text,
+      text: text.replace('gm', 'cl').replace('/use ', '/u ').replace('查今天未读邮件', task),
     });
 
-    assert.equal(result.messages[0]?.text ?? '', 'openai: 查今天未读邮件');
+    assert.equal(result.messages[0]?.text ?? '', 'openai: ' + task);
     assert.equal(openai.startTurnCalls.length, 1);
-    assert.equal(openai.startTurnCalls[0]?.inputText, '查今天未读邮件');
+    assert.equal(openai.startTurnCalls[0]?.inputText, task);
     assert.equal(openai.startTurnCalls[0]?.event?.metadata?.codexbridge?.explicitPluginTarget?.pluginId, 'gmail@openai-curated');
-    assert.equal(openai.startTurnCalls[0]?.event?.metadata?.codexbridge?.explicitPluginTarget?.alias, 'gm');
+    assert.equal(openai.startTurnCalls[0]?.event?.metadata?.codexbridge?.explicitPluginTarget?.alias, 'cl');
     assert.equal(openai.startTurnCalls[0]?.event?.metadata?.codexbridge?.explicitPluginTarget?.syntax, syntax);
     assert.equal(openai.startTurnCalls[0]?.event?.metadata?.codexbridge?.explicitPluginTargets?.length, 1);
   }

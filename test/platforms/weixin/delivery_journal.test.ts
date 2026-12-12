@@ -72,8 +72,13 @@ test('after an unknown network receipt only the owner can resolve the exact chun
   assert.deepEqual(sent, ['first','second']);
   assert.equal(journal.read(id).chunks[0].receipt,'9007199254740997');
   assert.match(journal.status('u'), /待确认/);
-  assert.equal(journal.resolve('other', id, true), false);
-  assert.equal(journal.resolve('u', id, true), true);
+  assert.equal(plugin.deliveryCommand('u', '/dl -h'), null);
+  assert.equal(plugin.deliveryCommand('u', '/dl'), plugin.deliveryCommand('u', '/delivery'));
+  plugin.deliveryCommand('u', '/dl -- confirm ' + id);
+  plugin.deliveryCommand('u', '/dl -- resend ' + id);
+  plugin.deliveryCommand('other', '/dl -ok ' + id);
+  assert.match(journal.status('u'), /待确认/);
+  plugin.deliveryCommand('u', '/dl -ok ' + id);
   await plugin.resumePendingReplies();
   assert.deepEqual(sent,['first','second','third']);
   assert.equal(journal.read(id).chunks.every(c => c.state === 'sent'),true);

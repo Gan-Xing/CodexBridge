@@ -29,10 +29,69 @@ It borrows the most useful CLI help conventions while staying chat-friendly:
 - `/helps` shows the full command catalog
 - `/helps <command>` shows one command in detail
 - every slash command supports `-h`, `--help`, `-help`, and `-helps`
-- many slash commands also support short aliases such as `/h`, `/st`, `/us`, `/lg`, `/sp`, `/rv`, `/sk`, `/n`, `/up`, `/as`, `/td`, `/rmd`, `/nt`, `/pd`, `/ms`, `/m`, `/psn`, `/ins`, `/th`, `/se`, `/nx`, `/pv`, `/o`, `/pk`, `/rn`, `/perm`, `/al`, `/dn`, `/rc`, `/rt`, and `/rs`
+- every command has a short form. Send `/h` to see the catalog and `/h <command>` for action shortcuts. For example, `/dl -r 15` means `/delivery resend 15`. The slash sent by itself retains its keepalive behavior.
 - `/lang` and `/lang <zh|en>` to switch reply language for this scope (higher priority than env).
 - thread browsing is index-first on WeChat, so `/open 2` is preferred over copying raw thread ids
 - before the bot reaches roughly 10 consecutive replies, the user can proactively send a single `/` to break the WeChat-side frequency limit; it is swallowed by the bridge, not forwarded to Codex, and does not create a reply
+
+<details>
+<summary>All command shortcuts</summary>
+
+<!-- command-shortcuts:start -->
+| Command | Shortcut |
+| --- | --- |
+| `/new` | `/n` |
+| `/threads` | `/th` |
+| `/open` | `/o` |
+| `/status` | `/st` |
+| `/cloud` | `/cl` |
+| `/stop` | `/sp` |
+| `/retry` | `/rt` |
+| `/delivery` | `/dl` |
+| `/helps` | `/h` |
+| `/usage` | `/us` |
+| `/login` | `/lg` |
+| `/uploads` | `/up` |
+| `/search` | `/se` |
+| `/next` | `/nx` |
+| `/prev` | `/pv` |
+| `/peek` | `/pk` |
+| `/rename` | `/rn` |
+| `/reconnect` | `/rc` |
+| `/restart` | `/rs` |
+| `/provider` | `/pd` |
+| `/models` | `/ms` |
+| `/model` | `/m` |
+| `/personality` | `/psn` |
+| `/instructions` | `/ins` |
+| `/fast` | `/f` |
+| `/plan` | `/pl` |
+| `/experimental` | `/exp` |
+| `/compact` | `/cp` |
+| `/goal` | `/gl` |
+| `/review` | `/rv` |
+| `/skills` | `/sk` |
+| `/plugins` | `/pg` |
+| `/apps` | `/ap` |
+| `/mcp` | `/mc` |
+| `/use` | `/u` |
+| `/automation` | `/auto` |
+| `/agent` | `/ag` |
+| `/weibo` | `/wb` |
+| `/assistant` | `/as` |
+| `/log` | `/lo` |
+| `/todo` | `/td` |
+| `/remind` | `/rmd` |
+| `/note` | `/nt` |
+| `/permissions` | `/perm` |
+| `/allow` | `/al` |
+| `/deny` | `/dn` |
+| `/lang` | `/ln` |
+<!-- command-shortcuts:end -->
+
+Use `/nc` for `/new --cloud`. The availability of `/ag` and `/gl` follows the agent and goals feature settings.
+
+</details>
 
 ## Fast Start
 
@@ -176,7 +235,20 @@ While a reply is generated, WeChat shows the typing indicator. Check the visible
 
 ### `/cloud`
 
-Use official Codex Cloud from a WeChat DM. The bridge sends the prompt you give to `/cloud new` and subsequent text you send while that Cloud thread is selected. Existing WeChat history and local workspace files stay on the bridge host. Messages with attachments are rejected.
+Open a Cloud conversation with `/nc` (full form `/new --cloud`). The bridge saves your selection and prompts for the first text. That first message creates the official thread. Plain text then continues the same thread. You can also include the task with the command. Use `/o -l` to restore your previous local conversation.
+
+| Full command | Shortcut | Effect |
+| --- | --- | --- |
+| `/new` | `/n` | Create a local conversation. An optional argument is a directory, including a directory named `cloud`. |
+| `/new --cloud [task]` | `/nc [task]` | Select Cloud. With a task, submit immediately. |
+| `/threads --cloud` | `/th -c` | List recent Cloud conversations in this DM and account. |
+| `/open --cloud 2` | `/o -c 2` | Resume Cloud #2. The plain `/o 2` still selects a **local** list entry. |
+| `/status` | `/st` | See the destination of the next message along with local status. |
+| `/status --cloud [number]` | `/st -c [number]` | Show the latest Cloud turn state recorded by this bridge. |
+| `/cloud result [number]` | `/cl -r [number]` | Read the last successful reply. |
+| `/open --local` | `/o -l` | Return to the original local conversation. |
+
+Cloud sessions accept text from authorized DMs. Existing WeChat history and local workspace files stay on the bridge host. Attachments prompt for a text message. You can include ordinary option names in your prompt, or use `--` before a leading option, for example `/nc -- --help 是什么意思？`.
 
 **Host setup**
 
@@ -195,7 +267,7 @@ Use official Codex Cloud from a WeChat DM. The bridge sends the prompt you give 
 | `/cloud result [number]` | Read the most recent successful reply saved for that session, even if a later turn failed. |
 | `/cloud local` or `/cloud exit` | Return subsequent text to the original local conversation. Previously submitted Cloud work can continue. |
 
-Only one Cloud request can run at a time in each DM. If the bridge times out or restarts mid-request, `/cloud status` can show an unknown outcome. Check the task in Codex Cloud before submitting more work. The bridge does not automatically retry. After checking a failed or interrupted turn, use `/cloud open <number>` to resume if its UUID was saved. If Cloud asks for approval or input, handle it there. The WeChat `/stop` command applies to local turns.
+Only one Cloud request can run at a time in each DM. If the bridge times out or restarts mid-request, `/cloud status` can show an unknown outcome. Check the task in Codex Cloud before submitting more work. The bridge does not automatically retry. After checking a failed or interrupted turn, use `/cloud open <number>` to resume if its UUID was saved. If Cloud asks for approval or input, handle it there. While Cloud is selected, `/sp` and `/rt` report its status. Use `/sp -l` or `/rt -l` to explicitly interrupt or retry a local turn.
 
 ### `/login` and `/lg`
 

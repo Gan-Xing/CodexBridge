@@ -4,6 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { runCloudTurn } from '../providers/codex/cloud_exec.js';
 import type { InboundTextEvent } from '../types/platform.js';
+import { parseBridgeCommand } from './command_parser.js';
 
 interface Options {
   stateDir: string;
@@ -14,6 +15,7 @@ interface Options {
   cwd: string;
   environmentId?: string | null;
   locale?: string | null;
+  getLocale?: (event: InboundTextEvent) => string | null;
   run?: typeof runCloudTurn;
 }
 
@@ -29,15 +31,12 @@ interface Chat {
 
 type WeixinEventInfo = { chatType?: string; senderId?: string; messageId?: string; attachmentCount?: number; attachmentErrors?: unknown[] };
 
+// Session numbers start at 1. A zero route records a selection before any Cloud thread exists.
+const waitingForTask = 0;
 const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 function key(...parts: string[]) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
-}
-
-function cloudCommand(text: string) {
-  const match = /^\/cloud(?:\s+(\S+))?(?:\s+([\s\S]*))?$/i.exec(text.trim());
-  return match && { action: (match[1] ?? 'help').toLowerCase(), arg: (match[2] ?? '').trim() };
 }
 
 function positiveNumber(arg: string): number | null {
@@ -50,6 +49,7 @@ export class WeixinCloudSessions {
   private db: DatabaseSync;
   private readonly authorized: Set<string>;
   private readonly controllers = new Set<AbortController>();
+  private readonly pendingLocalSwitches = new Map<string, symbol>();
   private drainingRoutes: Set<string> | null = null;
   private closed = false;
 
@@ -73,6 +73,7 @@ export class WeixinCloudSessions {
         id INTEGER PRIMARY KEY, scope TEXT NOT NULL, owner TEXT NOT NULL, n INTEGER NOT NULL,
         request TEXT NOT NULL UNIQUE, state TEXT NOT NULL, reply TEXT, error TEXT
       );
+      CREATE TABLE IF NOT EXISTS route_requests (request TEXT PRIMARY KEY);
       CREATE INDEX IF NOT EXISTS cloud_history ON runs(owner,n,id);
       CREATE UNIQUE INDEX IF NOT EXISTS cloud_inflight ON runs(scope) WHERE state='running';
       UPDATE runs SET state='interrupted' WHERE state='running';
@@ -101,18 +102,77 @@ export class WeixinCloudSessions {
     } catch { return null; }
   }
 
+  private isDirect(event: InboundTextEvent): boolean {
+    const wx = this.weixin(event);
+    return wx?.chatType === 'dm' && wx.senderId === event.externalScopeId;
+  }
+
+  private requestId(event: InboundTextEvent, scope: string) {
+    const id = this.weixin(event)?.messageId || event.metadata?.weixinDeliveryKey;
+    return typeof id === 'string' && id.trim() ? key(scope, id) : null;
+  }
+
+  private isEnglish(event: InboundTextEvent) {
+    return (this.options.getLocale?.(event) || event.locale || this.options.locale || 'zh').toLowerCase().startsWith('en');
+  }
+
+  private say(event: InboundTextEvent) {
+    const english = this.isEnglish(event);
+    return (zh: string, en: string) => english ? en : zh;
+  }
+
+  localStatusHint(event: InboundTextEvent): string | null {
+    const command = parseBridgeCommand(event.text, {weixin: true});
+    if (command?.name !== 'status' || command.helpRequested || command.args.length > 1) return null;
+    if (command.args.length && !['details', 'detail', 'full'].includes(command.args[0].toLowerCase())) return null;
+    const destination = this.destinationHint(event);
+    return destination && destination + this.say(event)('下方是本地会话状态。', ' Local session status follows.');
+  }
+
+  destinationHint(event: InboundTextEvent): string | null {
+    if (this.drainingRoutes || !this.isDirect(event)) return null;
+    const scope = this.scope(event);
+    if (!this.requestId(event, scope)) return null;
+    const route = this.route(scope);
+    const say = this.say(event);
+    if (!route) return say('当前文字发往本地会话。', 'Your next text goes to local chat.');
+    if (!this.authorized.has(event.externalScopeId) || route.owner !== this.owner(scope)) {
+      return say('云端文字提交已暂停，请核对登录和授权。', 'Cloud text submission is paused. Check the login and access.');
+    }
+    if (route.n === waitingForTask) {
+      return say('当前等待第一条云端任务。', 'Waiting for the first Cloud task.');
+    }
+    return say('当前文字发往云端会话 #' + route.n + '。', 'Your next text goes to Cloud #' + route.n + '.');
+  }
+
+  // Complete a local selection only if the user has not chosen another route in the meantime.
+  prepareLocalSwitch(event: InboundTextEvent): (() => boolean) | null {
+    if (this.drainingRoutes || !this.isDirect(event)) return null;
+    const scope = this.scope(event);
+    const request = this.requestId(event, scope);
+    if (!request || !this.route(scope) || this.handled(request)) return null;
+    const token = this.pendingLocalSwitches.get(scope) ?? Symbol();
+    this.pendingLocalSwitches.set(scope, token);
+    return () => {
+      if (this.drainingRoutes || this.pendingLocalSwitches.get(scope) !== token) return false;
+      return this.changeRoute(scope, request, () => this.clearRoute(scope));
+    };
+  }
+
   targets(event: InboundTextEvent): boolean {
     if (!this.weixin(event)) return false;
-    if (cloudCommand(event.text)) return true;
-    if (event.text.trimStart().startsWith('/')) return false;
+    const command = parseBridgeCommand(event.text, {weixin: true});
+    if (command?.helpRequested) return false;
+    if (command?.name === 'cloud') return command.action !== 'help' && command.args.length > 0;
+    if (event.text.trimStart().startsWith('/') && !(command && ['stop', 'retry'].includes(command.name) && !command.target)) return false;
     const scope = this.scope(event);
     return this.drainingRoutes ? this.drainingRoutes.has(scope) : Boolean(this.route(scope));
   }
 
   isTurn(event: InboundTextEvent): boolean {
     if (!this.targets(event)) return false;
-    const command = cloudCommand(event.text);
-    return !command || command.action === 'new' || command.action === 'reply';
+    const command = parseBridgeCommand(event.text, {weixin: true});
+    return !command || (['new', 'reply'].includes(command.action ?? '') && !!command.bodyText.trim() && !command.environmentError);
   }
 
   isBusy(): boolean { return this.controllers.size !== 0; }
@@ -140,23 +200,26 @@ export class WeixinCloudSessions {
 
   async handle(event: InboundTextEvent): Promise<string | null> {
     if (!this.targets(event)) return null;
-    const english = (event.locale || this.options.locale || 'zh').toLowerCase().startsWith('en');
+    const english = this.isEnglish(event);
     const say = (zh: string, en: string) => english ? en : zh;
     if (this.drainingRoutes) {
       return say('服务正在关闭，这条消息未转发。请在服务恢复后重发。', 'The bridge is shutting down. This message was not forwarded. Please retry when the bridge is available.');
     }
     const wx = this.weixin(event)!;
     const scope = this.scope(event);
-    const command = cloudCommand(event.text);
-    const action = command?.action ?? 'reply';
-    let arg = command?.arg ?? event.text.trim();
-    let environmentId = this.options.environmentId || undefined;
-    if (wx.chatType !== 'dm' || wx.senderId !== event.externalScopeId) {
+    const request = this.requestId(event, scope);
+    const duplicate = say('这条微信消息已经处理。用 /st 查看当前去向。', 'This WeChat message was already handled. Use /st for the current route.');
+    const command = parseBridgeCommand(event.text, {weixin: true});
+    let action = command ? command.action || command.name : 'reply';
+    const arg = command ? command.bodyText : event.text;
+    const environmentId = command?.environmentId ?? (this.options.environmentId || undefined);
+    if (!this.isDirect(event)) {
       return say('云端会话仅支持已授权的微信私聊。', 'Cloud sessions require an authorized WeChat direct message.');
     }
-    if ((action === 'local' || action === 'exit') && !arg) {
+    if (action === 'local' || action === 'exit') {
+      if (arg.trim()) return say('请单独发送 /o -l 回到本地会话。', 'Send /o -l on its own to return to local chat.');
       // Clearing a route never reads or discloses another Codex account's threads.
-      this.db.prepare('DELETE FROM routes WHERE scope=?').run(scope);
+      if (!this.changeRoute(scope, request, () => this.clearRoute(scope))) return duplicate;
       return say('已切回本地会话。已提交的云端任务可能仍在运行。', 'Switched to local chat. Previously submitted Cloud work may still be running.');
     }
     if (!this.authorized.has(event.externalScopeId)) {
@@ -165,39 +228,40 @@ export class WeixinCloudSessions {
     const owner = this.owner(scope);
     if (!owner) return say('无法识别已登录的 Codex Cloud 账号。恢复登录后再试，或用 /cloud local 回到本地。', 'Cloud account identity is unavailable. Restore the login, or use /cloud local.');
     const route = this.route(scope);
-    const selected = route?.owner === owner ? this.getChat(owner, route.n) : undefined;
-    const number = arg ? positiveNumber(arg) : selected?.n;
+    const waiting = route?.owner === owner && route.n === waitingForTask;
+    const selected = route?.owner === owner && !waiting ? this.getChat(owner, route.n) : undefined;
+    const number = arg.trim() ? positiveNumber(arg.trim()) : selected?.n;
     const noSession = say('没有找到这个云端会话。用 /cloud list 查看编号，或用 /cloud new <任务> 新建。', 'Cloud session not found. Use /cloud list or /cloud new <prompt>.');
     const label = (s: Chat['state']) => ({ running: say('等待云端回复', 'awaiting Cloud reply'), done: say('已完成', 'completed'), failed: say('失败', 'failed'), interrupted: say('结果待核对', 'outcome unknown') })[s];
+    const waitingStatus = say('已切到云端，请发送第一条文字任务。', 'Switched to Cloud. Send the first text task.');
     switch (action) {
-      case '-h':
-      case '--help':
-      case 'help':
-        return say('官方 Codex Cloud 会话', 'Official Codex Cloud sessions') + '\n' + [
-          say('/cloud new [--env <环境ID>] <任务>  新建并选中云端会话；默认使用服务配置的环境或 GitHub 仓库', '/cloud new [--env <id>] <prompt>  Create a Cloud session using the configured environment or GitHub repository'),
-          say('/cloud list  查看此私聊的云端会话', '/cloud list  List Cloud sessions for this chat'),
-          say('/cloud open <编号>  选中之前的会话', '/cloud open <number>  Select an existing session'),
-          say('/cloud status [编号]  查看桥接器记录的状态', '/cloud status [number]  Show the last status recorded by the bridge'),
-          say('/cloud result [编号]  查看最近一次成功答复', '/cloud result [number]  Show the last successful reply'),
-          say('/cloud reply <问题>  在选中会话追问，也可直接发送文字', '/cloud reply <prompt>  Continue the selected session, or just send text'),
-          say('/cloud local  回到原本地会话', '/cloud local  Return to your local session'),
-        ].join('\n');
+      case 'stop':
+      case 'retry': {
+        let status = say('请核对当前 Codex 登录账号。', 'Check the current Codex login.');
+        if (waiting) status = waitingStatus;
+        if (selected) status = say('云端会话 #', 'Cloud #') + selected.n + '  ' + label(selected.state);
+        const local = action === 'stop' ? '/sp -l' : '/rt -l';
+        return status + '\n' + say('用 /st -c 查看状态，/cl -r 查看已有答复。如需操作本地请求，请用 ' + local + '。',
+          'Use /st -c for status or /cl -r for a saved reply. To act on a local request, use ' + local + '.');
+      }
       case 'list': {
+        if (arg.trim()) return say('请单独发送 /th -c 查看云端会话。', 'Send /th -c on its own to list Cloud sessions.');
         const rows = this.db.prepare('SELECT n FROM chats WHERE owner=? ORDER BY n DESC LIMIT 30').all(owner);
         return rows.length ? rows.map(row => {
           const chat = this.getChat(owner, Number(row.n))!;
-          return `#${chat.n}${chat.n === selected?.n ? ' *' : ''}  ${label(chat.state)}  ${chat.title}`;
+          return say('云端 #', 'Cloud #') + `${chat.n}${chat.n === selected?.n ? ' *' : ''}  ${label(chat.state)}  ${chat.title}`;
         }).join('\n') : say('此私聊暂无云端会话。用 /cloud new <任务> 开始。', 'No Cloud sessions in this chat. Use /cloud new <prompt>.');
       }
       case 'status':
       case 'result':
       case 'open': {
+        if (waiting && !arg.trim() && (action === 'status' || action === 'result')) return waitingStatus;
         if (action === 'status' && !arg && !selected) return say('当前未选中此账号的云端会话。用 /cloud list 查看。', 'No Cloud session selected for this account. Use /cloud list.');
         const chat = number && this.getChat(owner, number);
         if (!chat || (action === 'open' && !arg)) return noSession;
         if (action === 'status') {
           const detail = chat.error ? '\n' + describeError(chat.error, english) : '';
-          return `#${chat.n}  ${label(chat.state)}  ${chat.title}` + (chat.thread ? `\nCodex Cloud UUID: ${chat.thread}` : '') + detail;
+          return say('桥接器最近记录：云端 #', 'Last recorded by the bridge: Cloud #') + `${chat.n}  ${label(chat.state)}  ${chat.title}` + (chat.thread ? `\nCodex Cloud UUID: ${chat.thread}` : '') + detail;
         }
         if (action === 'result') {
           const last = this.db.prepare("SELECT reply FROM runs WHERE owner=? AND n=? AND state='done' ORDER BY id DESC LIMIT 1").get(owner, chat.n);
@@ -206,8 +270,10 @@ export class WeixinCloudSessions {
         }
         if (this.pending(scope)) return say('请等当前云端请求结束后再切换会话。', 'Wait for the current Cloud request before switching sessions.');
         if (!chat.thread) return say('没有取得该会话的云端 UUID，无法续聊。请在 Codex Cloud 核对后决定是否新建会话。', 'No Cloud UUID was received. Check Codex Cloud before starting another session.');
-        this.db.prepare('UPDATE chats SET confirmed=? WHERE owner=? AND n=?').run(chat.run, owner, chat.n);
-        this.select(scope, owner, chat.n);
+        if (!this.changeRoute(scope, request, () => {
+          this.db.prepare('UPDATE chats SET confirmed=? WHERE owner=? AND n=?').run(chat.run, owner, chat.n);
+          this.select(scope, owner, chat.n);
+        })) return duplicate;
         return say(`已选中云端会话 #${chat.n}。下一条文字会发往 Codex Cloud。`, `Selected Cloud #${chat.n}. Your next text goes to Codex Cloud.`);
       }
       case 'new':
@@ -218,15 +284,14 @@ export class WeixinCloudSessions {
     if (event.attachments?.length || wx.attachmentCount || wx.attachmentErrors?.length) {
       return say('云端会话目前接收文字。附件未提交，请改发文字。', 'Cloud chat accepts text. Attachments were not submitted.');
     }
-    if (action === 'new' && /^--env(?:\s|$)/.test(arg)) {
-      const match = /^--env[ \t]+([^\s]+)(?:\s+([\s\S]+))?$/.exec(arg);
-      if (!match || !match[2]?.trim() || match[1].startsWith('-') || match[1].length > 256 || /[\u0000-\u001f\u007f]/u.test(match[1])) {
-        return say('用 /cloud new --env <环境ID> <任务> 指定云端环境。', 'Use /cloud new --env <environment-id> <prompt>.');
-      }
-      environmentId = match[1];
-      arg = match[2].trim();
+    if (command?.environmentError || (command?.environmentId && !arg.trim())) {
+      return say('用 /nc -e <环境ID> <任务> 指定云端环境。', 'Use /nc -e <environment-id> <prompt>.');
     }
-    if (!arg) return say(`用 /cloud ${action} <任务或问题> 提交文字。`, `Use /cloud ${action} <prompt>.`);
+    if (waiting && action === 'reply' && arg.trim()) action = 'new';
+    const arm = action === 'new' && !arg.trim() && command?.action === 'new' && !command.literal;
+    if (!arm && !arg.trim()) return say('请发送文字任务。', 'Please send a text prompt.');
+    if (!request) return say('缺少微信消息标识，未提交任务。', 'Missing WeChat message identifier. No task was submitted.');
+    if (this.handled(request)) return duplicate;
     if (action === 'reply' && !selected) {
       return route && route.owner !== owner
         ? say('Codex 登录账号已改变。请用 /cloud list 选择当前账号的会话，或 /cloud local 返回。', 'The Codex account changed. Use /cloud list to select a session or /cloud local to return.')
@@ -237,10 +302,9 @@ export class WeixinCloudSessions {
       return say(`上一次提交未确认成功。请先在 Codex Cloud 核对；已有 UUID 时，输入 /cloud open ${selected.n} 后可继续。否则请显式新建会话。`,
         `The last submission did not complete successfully. Check Codex Cloud first. If a UUID was received, use /cloud open ${selected.n} to continue; otherwise start a new session explicitly.`);
     }
-    const source = wx.messageId || event.metadata?.weixinDeliveryKey;
-    if (typeof source !== 'string' || !source.trim()) return say('缺少微信消息标识，未提交任务。', 'Missing WeChat message identifier. No task was submitted.');
-    const request = key(scope, source);
-    if (this.db.prepare('SELECT 1 FROM runs WHERE request=?').get(request)) return say('这条微信消息已经处理。用 /cloud status 或 /cloud result 查看。', 'This WeChat message was already handled. Use /cloud status or /cloud result.');
+    if (arm) {
+      return this.changeRoute(scope, request, () => this.select(scope, owner, waitingForTask)) ? waitingStatus : duplicate;
+    }
     let n: number, runId: number;
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -251,6 +315,7 @@ export class WeixinCloudSessions {
       } else { n = selected.n; }
       runId = Number(this.db.prepare("INSERT INTO runs(scope,owner,n,request,state) VALUES(?,?,?,?,'running')").run(scope, owner, n, request).lastInsertRowid);
       this.db.exec('COMMIT');
+      if (action === 'new') this.pendingLocalSwitches.delete(scope);
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
 
     const controller = new AbortController();
@@ -277,17 +342,40 @@ export class WeixinCloudSessions {
       if (!result.text?.trim()) throw new Error('No Cloud reply');
       this.db.prepare("UPDATE runs SET state='done', reply=? WHERE id=?").run(result.text, runId);
       if (this.owner(scope) !== owner) return say('云端请求已结束。切回提交时的账号后用 /cloud result 查看。', 'The Cloud request finished. Switch back to its account and use /cloud result.');
-      return say(`云端会话 #${n}`, `Cloud #${n}`) + '\n' + result.text;
+      const current = action === 'new' ? this.route(scope) : null;
+      const followup = current?.owner === owner && current.n === n
+        ? say('。直接发文字可继续此云端会话。', '. Send plain text to continue this Cloud session.') : '';
+      return say(`云端会话 #${n}`, `Cloud #${n}`) + followup + '\n' + result.text;
     } catch (err) {
       const code = controller.signal.aborted ? 'interrupted' : typeof err === 'object' && err && 'code' in err ? String(err.code) : 'failed';
       if (!controller.signal.aborted) this.db.prepare("UPDATE runs SET state=?,error=? WHERE id=?").run(
         ['timeout', 'interrupted', 'protocol', 'output_limit'].includes(code) ? 'interrupted' : 'failed', safeCode(code), runId);
-      return say(`云端会话 #${n}：`, `Cloud #${n}: `) + describeError(code, english);
+      return say(`云端会话 #${n}：`, `Cloud #${n}: `) + describeError(code, english) + '\n/st -c ' + n;
     } finally { this.controllers.delete(controller); }
   }
 
   private select(scope: string, owner: string, n: number) {
     this.db.prepare('INSERT INTO routes VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET owner=excluded.owner,n=excluded.n').run(scope, owner, n);
+  }
+
+  private clearRoute(scope: string) {
+    this.db.prepare('DELETE FROM routes WHERE scope=?').run(scope);
+  }
+
+  private handled(request: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM runs WHERE request=? UNION ALL SELECT 1 FROM route_requests WHERE request=? LIMIT 1').get(request, request);
+  }
+
+  private changeRoute(scope: string, request: string | null, change: () => void): boolean {
+    if (request && this.handled(request)) return false;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      change();
+      if (request) this.db.prepare('INSERT INTO route_requests(request) VALUES(?)').run(request);
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    this.pendingLocalSwitches.delete(scope);
+    return true;
   }
 
   private pending(scope: string) {

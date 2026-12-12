@@ -251,6 +251,9 @@ async function runWeixinServe(args: string[]) {
   const cloudSessions = new WeixinCloudSessions({
     stateDir,
     locale: i18n.locale,
+    getLocale: event => runtime.services.bridgeCoordinator.resolveScopeLocale({
+      platform: event.platform, externalScopeId: event.externalScopeId,
+    }, event),
     weixinAccountId: platformPlugin.config.accountId,
     allowedScopes: cloudAllowlist === undefined ? platformPlugin.config.allowFrom : cloudAllowlist.split(','),
     bin: String(codexProfiles.profiles.find(profile => profile.providerKind === 'openai-native')?.config.cliBin ?? 'codex'),

@@ -1,6 +1,6 @@
 import type { WeixinCloudSessions } from '../core/weixin_cloud_sessions.js';
 import { inboundJournalKey } from '../platforms/weixin/delivery_journal.js';
-import { parseSlashCommand } from '../core/command_parser.js';
+import { parseBridgeCommand, parseSlashCommand } from '../core/command_parser.js';
 import { isAgentCommandEnabled } from '../core/command_availability.js';
 import { writeSequencedDebugLog } from '../core/sequenced_stderr.js';
 import { WeixinPoller } from '../platforms/weixin/poller.js';
@@ -34,6 +34,7 @@ interface RuntimeResponse {
   type?: string | null;
   messages?: RuntimeResponseMessage[] | null;
   meta?: {
+    localSessionSelected?: boolean;
     codexTurn?: {
       outputState?: string | null;
       previewText?: string | null;
@@ -144,7 +145,7 @@ interface PendingScopeNotice {
 interface WeixinBridgeRuntimeOptions {
   platformPlugin: PlatformPluginLike;
   bridgeCoordinator: BridgeCoordinatorLike;
-  cloudSessions?: Pick<WeixinCloudSessions, 'handle' | 'isTurn'>;
+  cloudSessions?: Pick<WeixinCloudSessions, 'handle' | 'isTurn' | 'targets' | 'prepareLocalSwitch' | 'localStatusHint' | 'destinationHint'>;
   automationJobs?: any;
   agentJobs?: any;
   assistantRecords?: any;
@@ -169,7 +170,7 @@ export class WeixinBridgeRuntime {
   platformPlugin: PlatformPluginLike;
 
   bridgeCoordinator: BridgeCoordinatorLike;
-  cloudSessions?: Pick<WeixinCloudSessions, 'handle' | 'isTurn'>;
+  cloudSessions?: Pick<WeixinCloudSessions, 'handle' | 'isTurn' | 'targets' | 'prepareLocalSwitch' | 'localStatusHint' | 'destinationHint'>;
 
   automationJobs: any;
   agentJobs: any;
@@ -323,10 +324,10 @@ export class WeixinBridgeRuntime {
       });
       return undefined;
     }
-    const command = parseSlashCommand(String(event?.text ?? ''));
+    const command = parseBridgeCommand(String(event?.text ?? ''));
     if (command) {
       await this.flushPendingInboundMerge(event.externalScopeId);
-      if (shouldScheduleSlashCommand(command) || (command.name === 'cloud' && this.cloudSessions?.isTurn(event))) {
+      if ((command.name === 'review' && !command.helpRequested) || this.cloudSessions?.isTurn(event)) {
         const task = this.processInboundEventWithOptions(event, { deferPostResponseAction: true }).catch(async (error) => {
           await this.onError(error);
           throw error;
@@ -390,9 +391,11 @@ export class WeixinBridgeRuntime {
 
   scheduleInboundEvent(event: InboundTextEvent): Promise<RuntimeResponse> {
     const scopeId = String(event?.externalScopeId ?? '');
-    if (!scopeId) {
+    // Cloud serializes its own requests. A turn on one backend must not occupy the other's queue.
+    if (!scopeId || this.cloudSessions?.targets(event)) {
       return this.processInboundEvent(event);
     }
+    const localText = !parseSlashCommand(event.text);
 
     const pending = this.pendingInboundMerges.get(scopeId) ?? null;
     if (pending) {
@@ -413,7 +416,7 @@ export class WeixinBridgeRuntime {
       }
       this.pendingInboundMerges.delete(scopeId);
       this.clearPendingInboundTimer(pending);
-      const operation = this.enqueueScopeWork(scopeId, async () => this.processInboundEvent(mergedEvent));
+      const operation = this.enqueueScopeWork(scopeId, async () => this.processInboundEvent(mergedEvent, true));
       operation.then(pending.resolve, pending.reject);
       return operation;
     }
@@ -438,7 +441,7 @@ export class WeixinBridgeRuntime {
       return deferred.completion;
     }
 
-    return this.enqueueScopeWork(scopeId, async () => this.processInboundEvent(event));
+    return this.enqueueScopeWork(scopeId, async () => this.processInboundEvent(event, localText));
   }
 
   async respondWhileScopeBusy(event: InboundTextEvent): Promise<RuntimeResponse> {
@@ -500,7 +503,7 @@ export class WeixinBridgeRuntime {
       attachmentCount: Array.isArray(pending.event.attachments) ? pending.event.attachments.length : 0,
       hasText: Boolean(String(pending.event.text ?? '').trim()),
     });
-    const operation = this.enqueueScopeWork(scopeId, async () => this.processInboundEvent(pending.event));
+    const operation = this.enqueueScopeWork(scopeId, async () => this.processInboundEvent(pending.event, true));
     operation.then(pending.resolve, pending.reject);
     await operation.catch(() => {});
   }
@@ -515,19 +518,19 @@ export class WeixinBridgeRuntime {
     }));
   }
 
-  async processInboundEvent(event: InboundTextEvent): Promise<RuntimeResponse> {
-    return this.processInboundEventWithOptions(event, { deferPostResponseAction: false });
+  async processInboundEvent(event: InboundTextEvent, localText = false): Promise<RuntimeResponse> {
+    return this.processInboundEventWithOptions(event, { localText });
   }
 
   async processInboundEventWithOptions(
     event: InboundTextEvent,
     options: {
       deferPostResponseAction?: boolean;
+      localText?: boolean;
       suppressProgressDelivery?: boolean;
       suppressTyping?: boolean;
     } = {},
   ): Promise<RuntimeResponse> {
-    await this.flushPendingScopeNotice(event.externalScopeId);
     const streamState = createStreamState();
     debugRuntime('process_inbound_event_start', {
       scopeId: event.externalScopeId,
@@ -544,7 +547,14 @@ export class WeixinBridgeRuntime {
       : this.startTypingKeepalive(event.externalScopeId);
     try {
       const deliveryNotice = this.platformPlugin.deliveryCommand?.(event.externalScopeId, String(event.text ?? ''));
-      const notice = deliveryNotice ?? await this.cloudSessions?.handle(event);
+      const command = parseBridgeCommand(event.text);
+      const localSelection = command && !command.helpRequested && (command.name === 'new' || command.name === 'open');
+      const switchToLocal = localSelection ? this.cloudSessions?.prepareLocalSwitch(event) : null;
+      // Capture the destination before waiting on network I/O or delivering a queued notice.
+      const [notice] = await Promise.all([
+        deliveryNotice ?? (options.localText ? null : this.cloudSessions?.handle(event)),
+        this.flushPendingScopeNotice(event.externalScopeId),
+      ]);
       const response: RuntimeResponse = notice != null ? { type: 'message', messages: [{ text: notice }] }
         : await this.bridgeCoordinator.handleInboundEvent(event, {
         onProgress: async (progress) => {
@@ -557,6 +567,16 @@ export class WeixinBridgeRuntime {
           await this.notifyApprovalPrompt(event);
         },
       });
+      let routeHint: string | null | undefined;
+      if (response?.meta?.localSessionSelected) {
+        switchToLocal?.();
+        routeHint = this.cloudSessions?.destinationHint(event);
+      } else if (notice == null) {
+        routeHint = this.cloudSessions?.localStatusHint(event);
+      }
+      if (routeHint && response?.messages?.[0]?.text) {
+        response.messages[0] = { ...response.messages[0], text: routeHint + '\n' + response.messages[0].text };
+      }
       debugRuntime('coordinator_response', {
         scopeId: event.externalScopeId,
         type: response?.type ?? null,
@@ -2259,15 +2279,6 @@ function createPendingInboundMerge(event: InboundTextEvent): PendingInboundMerge
     resolve,
     reject,
   };
-}
-
-function shouldScheduleSlashCommand(command: { name?: string | null; args?: string[] | null } | null | undefined): boolean {
-  const name = String(command?.name ?? '').trim().toLowerCase();
-  if (!name || !['review', 'rv'].includes(name)) {
-    return false;
-  }
-  const args = Array.isArray(command?.args) ? command.args : [];
-  return !args.some((arg) => ['-h', '--help', '-help', '-helps'].includes(String(arg ?? '').trim().toLowerCase()));
 }
 
 function shouldDelayInboundEvent(event: InboundTextEvent): boolean {
