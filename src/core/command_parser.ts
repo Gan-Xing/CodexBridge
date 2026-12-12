@@ -32,6 +32,10 @@ export interface ParsedBridgeCommand extends ParsedSlashCommand {
   argumentText: string;
   action: string | null;
   bodyText: string;
+  nestedAction: string | null;
+  nestedParameters: string[];
+  /** Original text following the parsed command, positional selectors, options and optional --. */
+  tailText: string;
   target: 'cloud' | 'local' | null;
   helpRequested: boolean;
   literal: boolean;
@@ -93,15 +97,25 @@ export function parseBridgeCommand(text: string, options: { weixin?: boolean } =
       index++;
     }
   }
+  let nestedAction: string | null = null;
+  const nestedParameters: string[] = [];
   if (selectedAction?.children) {
-    for (const offset of selectedAction.childOffsets ?? [0]) {
-      // A literal separator or a help option ends the command prefix.
-      if (tokens.slice(index, index + offset).some(t => t[0] === '--' || isHelpToken(t[0]))) break;
-      const child = getCommandAction(selectedAction.children, tokens[index + offset]?.[0].toLowerCase());
+    const offsets = selectedAction.childOffsets ?? [0];
+    const lastOffset = Math.max(...offsets);
+    for (let offset = 0; offset <= lastOffset; offset++) {
+      const token = next();
+      if (!token || token === '--' || isHelpToken(token)) break;
+      const child = offsets.includes(offset) && getCommandAction(selectedAction.children, token.toLowerCase());
       if (child) {
-        prefix.push(...tokens.slice(index, index + offset).map(t => t[0]), child.name);
-        index += offset + 1;
+        nestedAction = child.name;
+        prefix.push(child.name);
+        index++;
         break;
+      }
+      if (offset < lastOffset) {
+        nestedParameters.push(token);
+        prefix.push(token);
+        index++;
       }
     }
   }
@@ -128,6 +142,6 @@ export function parseBridgeCommand(text: string, options: { weixin?: boolean } =
   return {
     name, raw, args: argumentText.match(/\S+/gu) ?? [], argumentText, action,
     bodyText: name === 'cloud' ? suffix : [...prefix.slice(action ? 1 : 0), suffix].filter(Boolean).join(' '),
-    target, helpRequested, literal, environmentId, environmentError,
+    nestedAction, nestedParameters, tailText: suffix, target, helpRequested, literal, environmentId, environmentError,
   };
 }

@@ -147,3 +147,41 @@ test('the ten new short names and dedicated Cloud shortcut match the published d
   assert.deepEqual(parseBridgeCommand('/nc sync').args, ['new', 'sync']);
   assert.ok(renderCommandShortcuts('cloud').some(line => line.includes('/nc -e <id>')));
 });
+
+test('confirmation consumes the optional target and decision before literal or multiline feedback', () => {
+  const cases = [
+    { text: '/ag -ok -- reject example', selector: [], decision: null, literal: true, reply: 'reject example' },
+    { text: '/ag -ok 2 -- decline\n  example', selector: ['2'], decision: null, literal: true, reply: 'decline\n  example' },
+    { text: '/ag -ok 2 -y first\n  second', selector: ['2'], decision: 'approve', literal: false, reply: 'first\n  second' },
+    { text: '/ag -ok -n -- reject example', selector: [], decision: 'reject', literal: true, reply: 'reject example' },
+    { text: '/agent confirm 2 驳回 first\n  second', selector: ['2'], decision: 'reject', literal: false, reply: 'first\n  second' },
+    { text: '/ag -ok 2 first\n  second', selector: ['2'], decision: null, literal: false, reply: 'first\n  second' },
+    { text: '/ag -ok 2', selector: ['2'], decision: null, literal: false, reply: '' },
+  ];
+  for (const example of cases) {
+    const parsed = parseBridgeCommand(example.text);
+    assert.equal(parsed.nestedAction, example.decision);
+    assert.deepEqual(parsed.nestedParameters, example.selector);
+    assert.equal(parsed.literal, example.literal);
+    assert.equal(parsed.tailText, example.reply);
+    assert.equal(parsed.helpRequested, false);
+    assert.deepEqual(parseBridgeCommand(parsed.raw), parsed);
+  }
+});
+
+test('a literal in nested commands suppresses result export and plugin alias actions', () => {
+  for (const [input, selector, literalText] of [
+    ['/ag -r 2 -- -f', '2', '-f'], ['/ag -r 2 -- file', '2', 'file'],
+    ['/pg -al -- clear example', '', 'clear example'], ['/pg -al -- -ok', '', '-ok'],
+  ]) {
+    const parsed = parseBridgeCommand(input);
+    assert.equal(parsed.nestedAction, null);
+    assert.deepEqual(parsed.nestedParameters, selector ? [selector] : []);
+    assert.equal(parsed.tailText, literalText);
+    assert.equal(parsed.literal, true);
+    assert.deepEqual(parseBridgeCommand(parsed.raw), parsed);
+  }
+  assert.equal(parseBridgeCommand('/ag -r 2 file').nestedAction, 'file');
+  assert.equal(parseBridgeCommand('/pg -al clear example').nestedAction, 'clear');
+  assert.equal(parseBridgeCommand('/pg -al confirm').nestedAction, 'confirm');
+});
