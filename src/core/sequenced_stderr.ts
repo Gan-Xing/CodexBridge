@@ -77,7 +77,10 @@ export function writeSequencedDebugLog(
   }
   try {
     const operational = envVar === null && process.env.CODEXBRIDGE_DEBUG_WEIXIN !== '1';
-    writeSequencedStderrLine(`[${tag}] ${event} ${JSON.stringify(operational ? operationalFields(payload) : payload)}`);
+    const serialized = JSON.stringify(operational ? operationalFields(payload) : payload, (_key, value) =>
+      typeof value === 'string' && /(?:打开 |Open )https:\/\/(?:auth\.openai\.com|chatgpt\.com)\//i.test(value)
+        ? '[Cloud device sign-in]' : value);
+    writeSequencedStderrLine(`[${tag}] ${event} ${serialized}`);
   } catch {
     writeSequencedStderrLine(`[${tag}] ${event}`);
   }

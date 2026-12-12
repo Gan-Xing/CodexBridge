@@ -1,3 +1,4 @@
+import type { WeixinCloudAccounts } from '../core/weixin_cloud_accounts.js';
 import type { WeixinCloudSessions } from '../core/weixin_cloud_sessions.js';
 import { inboundJournalKey } from '../platforms/weixin/delivery_journal.js';
 import { parseBridgeCommand, parseSlashCommand } from '../core/command_parser.js';
@@ -145,6 +146,7 @@ interface PendingScopeNotice {
 interface WeixinBridgeRuntimeOptions {
   platformPlugin: PlatformPluginLike;
   bridgeCoordinator: BridgeCoordinatorLike;
+  cloudAccounts?: Pick<WeixinCloudAccounts, 'handle'>;
   cloudSessions?: Pick<WeixinCloudSessions, 'handle' | 'isTurn' | 'targets' | 'prepareLocalSwitch' | 'localStatusHint' | 'destinationHint'>;
   automationJobs?: any;
   agentJobs?: any;
@@ -170,6 +172,7 @@ export class WeixinBridgeRuntime {
   platformPlugin: PlatformPluginLike;
 
   bridgeCoordinator: BridgeCoordinatorLike;
+  cloudAccounts?: Pick<WeixinCloudAccounts, 'handle'>;
   cloudSessions?: Pick<WeixinCloudSessions, 'handle' | 'isTurn' | 'targets' | 'prepareLocalSwitch' | 'localStatusHint' | 'destinationHint'>;
 
   automationJobs: any;
@@ -222,6 +225,7 @@ export class WeixinBridgeRuntime {
     platformPlugin,
     bridgeCoordinator,
     cloudSessions,
+    cloudAccounts,
     automationJobs = null,
     agentJobs = null,
     assistantRecords = null,
@@ -238,6 +242,7 @@ export class WeixinBridgeRuntime {
     this.platformPlugin = platformPlugin;
     this.bridgeCoordinator = bridgeCoordinator;
     this.cloudSessions = cloudSessions;
+    this.cloudAccounts = cloudAccounts;
     this.automationJobs = automationJobs;
     this.agentJobs = agentJobs;
     this.assistantRecords = assistantRecords;
@@ -552,7 +557,7 @@ export class WeixinBridgeRuntime {
       const switchToLocal = localSelection ? this.cloudSessions?.prepareLocalSwitch(event) : null;
       // Capture the destination before waiting on network I/O or delivering a queued notice.
       const [notice] = await Promise.all([
-        deliveryNotice ?? (options.localText ? null : this.cloudSessions?.handle(event)),
+        deliveryNotice ?? this.cloudAccounts?.handle(event) ?? (options.localText ? null : this.cloudSessions?.handle(event)),
         this.flushPendingScopeNotice(event.externalScopeId),
       ]);
       const response: RuntimeResponse = notice != null ? { type: 'message', messages: [{ text: notice }] }

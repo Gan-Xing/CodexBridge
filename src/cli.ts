@@ -13,7 +13,9 @@ import { createCodexBridgeRuntime } from './runtime/bootstrap.js';
 import { createFileJsonRepositories } from './store/file_json/create_file_json_repositories.js';
 import { loadCodexProfilesFromEnv } from './providers/codex/config.js';
 import { WeixinCloudSessions } from './core/weixin_cloud_sessions.js';
-import { readCodexAccountIdentity } from './providers/codex/auth_state.js';
+import { WeixinCloudAccounts } from './core/weixin_cloud_accounts.js';
+import { createCloudDirectoryList } from './providers/codex/cloud_directory_refresh.js';
+import type { InboundTextEvent } from './types/platform.js';
 import { CodexAccountManager } from './providers/codex/account_manager.js';
 import { CodexGoalManager } from './providers/codex/goal_state.js';
 import { CodexNativeApiService } from './providers/codex/native_api_service.js';
@@ -229,6 +231,12 @@ async function runWeixinServe(args: string[]) {
     beforePoll: () => health?.beforePoll(),
     onActivity: event => health?.record(event),
   });
+  const cloudAllowlist = process.env.CODEXBRIDGE_CLOUD_ALLOWED_USERS;
+  const allowedScopes = cloudAllowlist === undefined ? platformPlugin.config.allowFrom : cloudAllowlist.split(',');
+  const botId = platformPlugin.config.accountId;
+  const savedBot = botId ? accountStore.loadAccount(botId) : null;
+  const qrPeer = savedBot && savedBot.token === platformPlugin.config.token ? savedBot.user_id : null;
+  const weixinHostLoginPeer = qrPeer && qrPeer !== '*' && allowedScopes.some(s => s.trim() === qrPeer) ? qrPeer : null;
   const runtime = createCodexBridgeRuntime({
     platformPlugins: [platformPlugin],
     providerPlugins: providers,
@@ -239,6 +247,7 @@ async function runWeixinServe(args: string[]) {
     repositories,
     assistantAttachmentRoot: path.join(stateDir, 'assistant', 'attachments'),
     codexAuthManager,
+    weixinHostLoginPeer,
     codexGoalManager: createWeixinServeCodexGoalManager(stateDir),
     restartBridge: async ({ event }) => {
       await queueWeixinBridgeRestart({
@@ -247,28 +256,29 @@ async function runWeixinServe(args: string[]) {
       });
     },
   });
-  const cloudAllowlist = process.env.CODEXBRIDGE_CLOUD_ALLOWED_USERS;
+  const bin = String(codexProfiles.profiles.find(profile => profile.providerKind === 'openai-native')?.config.cliBin ?? 'codex');
+  const getLocale = (event: InboundTextEvent) => runtime.services.bridgeCoordinator.resolveScopeLocale({
+    platform: event.platform, externalScopeId: event.externalScopeId,
+  }, event);
+  const cloudAccounts = new WeixinCloudAccounts({
+    stateDir, botId, bin, getLocale,
+    hostAuthPath: codexAuthManager.authPath,
+    hostPeer: weixinHostLoginPeer,
+  });
   const cloudSessions = new WeixinCloudSessions({
-    stateDir,
+    stateDir, allowedScopes, bin, getLocale,
     locale: i18n.locale,
-    getLocale: event => runtime.services.bridgeCoordinator.resolveScopeLocale({
-      platform: event.platform, externalScopeId: event.externalScopeId,
-    }, event),
-    weixinAccountId: platformPlugin.config.accountId,
-    allowedScopes: cloudAllowlist === undefined ? platformPlugin.config.allowFrom : cloudAllowlist.split(','),
-    bin: String(codexProfiles.profiles.find(profile => profile.providerKind === 'openai-native')?.config.cliBin ?? 'codex'),
+    weixinAccountId: botId,
     cwd: defaultCwd,
     environmentId: process.env.CODEXBRIDGE_CLOUD_ENV_ID?.trim() || undefined,
-    getCodexAccountId: () => {
-      const identity = readCodexAccountIdentity(codexAuthManager.authPath);
-      const email = identity?.email?.trim().toLowerCase();
-      if (identity?.authMode !== 'chatgpt' || !identity.accountId || !email) return null;
-      return JSON.stringify([identity.accountId, email]);
-    },
+    getCodexAccountId: event => cloudAccounts.delegatedIdentity(event),
+    resolveAccount: event => cloudAccounts.resolveAccount(event),
+    accountDirectory: { list: createCloudDirectoryList(bin) },
   });
   const bridgeRuntime = new WeixinBridgeRuntime({
     platformPlugin,
     cloudSessions,
+    cloudAccounts,
     bridgeCoordinator: runtime.services.bridgeCoordinator,
     automationJobs: runtime.services.automationJobs,
     agentJobs: runtime.services.agentJobs,
@@ -338,6 +348,7 @@ async function runWeixinServe(args: string[]) {
     process.stdout.write(`${i18n.t('cli.serve.stopping', { signal })}\n`);
     try {
       cloudSessions.beginShutdown();
+      await cloudAccounts.close();
       await health.stop();
       await bridgeRuntime.stop();
       await nativeApi?.stop().catch(() => {});
@@ -366,6 +377,7 @@ async function runWeixinServe(args: string[]) {
     }
     await bridgeRuntime.start();
   } finally {
+    await cloudAccounts.close();
     cloudSessions.close();
     await health.stop();
     await nativeApi?.stop().catch(() => {});

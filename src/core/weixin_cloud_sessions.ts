@@ -6,11 +6,20 @@ import { runCloudTurn } from '../providers/codex/cloud_exec.js';
 import type { InboundTextEvent } from '../types/platform.js';
 import { parseBridgeCommand } from './command_parser.js';
 
+export interface WeixinCloudAccount { identity: string; authPath: string; codexHome: string }
+interface Account { identity: string; personal?: WeixinCloudAccount }
+interface DirectoryItem { threadId: string; title: string }
+interface DirectoryQuery { expectedIdentity: string; authPath: string; cursor?: string | null; limit: number; signal?: AbortSignal }
+interface DirectoryPage { items: readonly DirectoryItem[]; nextCursor: string | null }
+interface DirectoryPosition { cursor: string | null; back: (string | null)[]; next: string | null }
+
 interface Options {
   stateDir: string;
   weixinAccountId: string | null;
   allowedScopes: string[];
-  getCodexAccountId: () => string | null;
+  getCodexAccountId: (event: InboundTextEvent) => string | null;
+  resolveAccount?: (event: InboundTextEvent) => WeixinCloudAccount | null;
+  accountDirectory?: { list: (options: DirectoryQuery) => Promise<DirectoryPage> };
   bin: string;
   cwd: string;
   environmentId?: string | null;
@@ -24,8 +33,8 @@ interface Chat {
   thread: string | null;
   title: string;
   confirmed: number | null;
-  run: number;
-  state: 'running' | 'done' | 'failed' | 'interrupted';
+  run: number | null;
+  state: 'imported' | 'running' | 'done' | 'failed' | 'interrupted';
   error: string | null;
 }
 
@@ -49,6 +58,8 @@ export class WeixinCloudSessions {
   private db: DatabaseSync;
   private readonly authorized: Set<string>;
   private readonly controllers = new Set<AbortController>();
+  private readonly directoryPages = new Map<string, DirectoryPosition>();
+  private readonly listing = new Set<string>();
   private readonly pendingLocalSwitches = new Map<string, symbol>();
   private drainingRoutes: Set<string> | null = null;
   private closed = false;
@@ -73,6 +84,10 @@ export class WeixinCloudSessions {
         id INTEGER PRIMARY KEY, scope TEXT NOT NULL, owner TEXT NOT NULL, n INTEGER NOT NULL,
         request TEXT NOT NULL UNIQUE, state TEXT NOT NULL, reply TEXT, error TEXT
       );
+      CREATE TABLE IF NOT EXISTS directory_chats (
+        owner TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(owner,n)
+      );
+      CREATE INDEX IF NOT EXISTS cloud_thread_lookup ON chats(owner, thread COLLATE NOCASE);
       CREATE TABLE IF NOT EXISTS route_requests (request TEXT PRIMARY KEY);
       CREATE INDEX IF NOT EXISTS cloud_history ON runs(owner,n,id);
       CREATE UNIQUE INDEX IF NOT EXISTS cloud_inflight ON runs(scope) WHERE state='running';
@@ -95,11 +110,24 @@ export class WeixinCloudSessions {
     return this.db.prepare('SELECT owner,n FROM routes WHERE scope=?').get(scope) as {owner: string; n: number} | undefined;
   }
 
-  private owner(scope: string) {
+  private account(event: InboundTextEvent): Account | null {
+    if (!this.isDirect(event) || !this.options.weixinAccountId?.trim()) return null;
     try {
-      const account = this.options.getCodexAccountId()?.trim();
-      return account && this.options.weixinAccountId?.trim() ? key(scope, account) : null;
+      const personal = this.requestId(event, this.scope(event)) ? this.options.resolveAccount?.(event) : null;
+      if (personal) {
+        if (!personal.identity?.trim() || !personal.authPath?.trim() || !personal.codexHome?.trim()) return null;
+        return { identity: personal.identity, personal: { ...personal } };
+      }
+      if (!this.authorized.has(event.externalScopeId)) return null;
+      const identity = this.options.getCodexAccountId(event)?.trim();
+      return identity ? { identity } : null;
     } catch { return null; }
+  }
+
+  private sameAccount(event: InboundTextEvent, expected: Account): boolean {
+    const current = this.account(event);
+    return !!current && current.identity === expected.identity && current.personal?.authPath === expected.personal?.authPath
+      && current.personal?.codexHome === expected.personal?.codexHome;
   }
 
   private isDirect(event: InboundTextEvent): boolean {
@@ -136,7 +164,9 @@ export class WeixinCloudSessions {
     const route = this.route(scope);
     const say = this.say(event);
     if (!route) return say('当前文字发往本地会话。', 'Your next text goes to local chat.');
-    if (!this.authorized.has(event.externalScopeId) || route.owner !== this.owner(scope)) {
+    const account = this.account(event);
+    if (!account || route.owner !== key(scope, account.identity) ||
+      (!account.personal && this.db.prepare('SELECT 1 FROM directory_chats WHERE owner=? AND n=?').get(route.owner, route.n))) {
       return say('云端文字提交已暂停，请核对登录和授权。', 'Cloud text submission is paused. Check the login and access.');
     }
     if (route.n === waitingForTask) {
@@ -163,7 +193,7 @@ export class WeixinCloudSessions {
     if (!this.weixin(event)) return false;
     const command = parseBridgeCommand(event.text, {weixin: true});
     if (command?.helpRequested) return false;
-    if (command?.name === 'cloud') return command.action !== 'help' && command.args.length > 0;
+    if (command?.name === 'cloud') return !['help', 'login'].includes(command.action ?? '') && command.args.length > 0;
     if (event.text.trimStart().startsWith('/') && !(command && ['stop', 'retry'].includes(command.name) && !command.target)) return false;
     const scope = this.scope(event);
     return this.drainingRoutes ? this.drainingRoutes.has(scope) : Boolean(this.route(scope));
@@ -192,10 +222,12 @@ export class WeixinCloudSessions {
     this.db.close();
   }
 
-  private getChat(owner: string, n: number): Chat | undefined {
-    return this.db.prepare(`SELECT c.n,c.thread,c.title,c.confirmed,r.id AS run,r.state,r.error
-      FROM chats c JOIN runs r ON r.owner=c.owner AND r.n=c.n
-      WHERE c.owner=? AND c.n=? ORDER BY r.id DESC LIMIT 1`).get(owner, n) as unknown as Chat | undefined;
+  private getChat(owner: string, n: number, personal: boolean): Chat | undefined {
+    return this.db.prepare(`SELECT c.n,c.thread,c.title,c.confirmed,r.id AS run,COALESCE(r.state,'imported') AS state,r.error
+      FROM chats c LEFT JOIN runs r ON r.owner=c.owner AND r.n=c.n
+      LEFT JOIN directory_chats d ON d.owner=c.owner AND d.n=c.n
+      WHERE c.owner=? AND c.n=? AND (? OR d.n IS NULL)
+      ORDER BY r.id DESC LIMIT 1`).get(owner, n, Number(personal)) as unknown as Chat | undefined;
   }
 
   async handle(event: InboundTextEvent): Promise<string | null> {
@@ -222,17 +254,18 @@ export class WeixinCloudSessions {
       if (!this.changeRoute(scope, request, () => this.clearRoute(scope))) return duplicate;
       return say('已切回本地会话。已提交的云端任务可能仍在运行。', 'Switched to local chat. Previously submitted Cloud work may still be running.');
     }
-    if (!this.authorized.has(event.externalScopeId)) {
-      return say('此微信私聊未获云端授权。使用 /cloud local 可回到本地。', 'This direct message has no Cloud access. Use /cloud local to return to local chat.');
+    const account = this.account(event);
+    if (!account && !this.authorized.has(event.externalScopeId)) {
+      return say('发 /lg -c 登录自己的 Codex 账号，再用 /th -c 查看云端会话。', 'Use /lg -c to sign in to your Codex account, then /th -c to list your Cloud threads.');
     }
-    const owner = this.owner(scope);
-    if (!owner) return say('无法识别已登录的 Codex Cloud 账号。恢复登录后再试，或用 /cloud local 回到本地。', 'Cloud account identity is unavailable. Restore the login, or use /cloud local.');
+    if (!account) return say('无法识别已登录的 Codex Cloud 账号。请用 /lg -c 登录，然后发 /th -c。', 'Cloud account identity is unavailable. Use /lg -c to sign in, then /th -c to list threads.');
+    const owner = key(scope, account.identity);
     const route = this.route(scope);
     const waiting = route?.owner === owner && route.n === waitingForTask;
-    const selected = route?.owner === owner && !waiting ? this.getChat(owner, route.n) : undefined;
+    const selected = route?.owner === owner && !waiting ? this.getChat(owner, route.n, !!account.personal) : undefined;
     const number = arg.trim() ? positiveNumber(arg.trim()) : selected?.n;
     const noSession = say('没有找到这个云端会话。用 /cloud list 查看编号，或用 /cloud new <任务> 新建。', 'Cloud session not found. Use /cloud list or /cloud new <prompt>.');
-    const label = (s: Chat['state']) => ({ running: say('等待云端回复', 'awaiting Cloud reply'), done: say('已完成', 'completed'), failed: say('失败', 'failed'), interrupted: say('结果待核对', 'outcome unknown') })[s];
+    const label = (s: Chat['state']) => ({ imported: say('桥接器尚无回合记录', 'no turn recorded by the bridge'), running: say('等待云端回复', 'awaiting Cloud reply'), done: say('已完成', 'completed'), failed: say('失败', 'failed'), interrupted: say('结果待核对', 'outcome unknown') })[s];
     const waitingStatus = say('已切到云端，请发送第一条文字任务。', 'Switched to Cloud. Send the first text task.');
     switch (action) {
       case 'stop':
@@ -244,20 +277,14 @@ export class WeixinCloudSessions {
         return status + '\n' + say('用 /st -c 查看状态，/cl -r 查看已有答复。如需操作本地请求，请用 ' + local + '。',
           'Use /st -c for status or /cl -r for a saved reply. To act on a local request, use ' + local + '.');
       }
-      case 'list': {
-        if (arg.trim()) return say('请单独发送 /th -c 查看云端会话。', 'Send /th -c on its own to list Cloud sessions.');
-        const rows = this.db.prepare('SELECT n FROM chats WHERE owner=? ORDER BY n DESC LIMIT 30').all(owner);
-        return rows.length ? rows.map(row => {
-          const chat = this.getChat(owner, Number(row.n))!;
-          return say('云端 #', 'Cloud #') + `${chat.n}${chat.n === selected?.n ? ' *' : ''}  ${label(chat.state)}  ${chat.title}`;
-        }).join('\n') : say('此私聊暂无云端会话。用 /cloud new <任务> 开始。', 'No Cloud sessions in this chat. Use /cloud new <prompt>.');
-      }
+      case 'list':
+        return this.listSessions(event, owner, account, command!, label);
       case 'status':
       case 'result':
       case 'open': {
         if (waiting && !arg.trim() && (action === 'status' || action === 'result')) return waitingStatus;
         if (action === 'status' && !arg && !selected) return say('当前未选中此账号的云端会话。用 /cloud list 查看。', 'No Cloud session selected for this account. Use /cloud list.');
-        const chat = number && this.getChat(owner, number);
+        const chat = number && this.getChat(owner, number, !!account.personal);
         if (!chat || (action === 'open' && !arg)) return noSession;
         if (action === 'status') {
           const detail = chat.error ? '\n' + describeError(chat.error, english) : '';
@@ -298,7 +325,7 @@ export class WeixinCloudSessions {
         : noSession;
     }
     if (this.pending(scope)) return say('当前私聊有云端请求正在进行。用 /cloud status 查看。', 'A Cloud request is already in progress in this chat. Use /cloud status.');
-    if (action === 'reply' && selected.state !== 'done' && (!selected.thread || selected.confirmed !== selected.run)) {
+    if (action === 'reply' && !['done', 'imported'].includes(selected.state) && (!selected.thread || selected.confirmed !== selected.run)) {
       return say(`上一次提交未确认成功。请先在 Codex Cloud 核对；已有 UUID 时，输入 /cloud open ${selected.n} 后可继续。否则请显式新建会话。`,
         `The last submission did not complete successfully. Check Codex Cloud first. If a UUID was received, use /cloud open ${selected.n} to continue; otherwise start a new session explicitly.`);
     }
@@ -326,7 +353,7 @@ export class WeixinCloudSessions {
     const recordThread = (id: string) => {
       if (controller.signal.aborted) throw Object.assign(new Error('Bridge shutting down'), { code: 'interrupted' });
       if (!uuidPattern.test(id) || (observed && id !== observed)) throw new Error('Invalid Cloud thread identity');
-      if (!identityVerified && this.owner(scope) !== owner) {
+      if (!identityVerified && !this.sameAccount(event, account)) {
         throw Object.assign(new Error('Cloud account changed during submission'), { code: 'auth' });
       }
       identityVerified = true;
@@ -336,12 +363,13 @@ export class WeixinCloudSessions {
     try {
       const result = await (this.options.run ?? runCloudTurn)({
         bin: this.options.bin, cwd: this.options.cwd, prompt: arg, signal: controller.signal, onThreadStarted: recordThread,
+        ...(account.personal ? { authPath: account.personal.authPath, codexHome: account.personal.codexHome, expectedIdentity: account.identity } : {}),
         ...(expectedThread ? {threadId: expectedThread} : {environmentId}),
       });
       recordThread(result.threadId);
       if (!result.text?.trim()) throw new Error('No Cloud reply');
       this.db.prepare("UPDATE runs SET state='done', reply=? WHERE id=?").run(result.text, runId);
-      if (this.owner(scope) !== owner) return say('云端请求已结束。切回提交时的账号后用 /cloud result 查看。', 'The Cloud request finished. Switch back to its account and use /cloud result.');
+      if (!this.sameAccount(event, account)) return say('云端请求已结束。切回提交时的账号后用 /cloud result 查看。', 'The Cloud request finished. Switch back to its account and use /cloud result.');
       const current = action === 'new' ? this.route(scope) : null;
       const followup = current?.owner === owner && current.n === n
         ? say('。直接发文字可继续此云端会话。', '. Send plain text to continue this Cloud session.') : '';
@@ -352,6 +380,109 @@ export class WeixinCloudSessions {
         ['timeout', 'interrupted', 'protocol', 'output_limit'].includes(code) ? 'interrupted' : 'failed', safeCode(code), runId);
       return say(`云端会话 #${n}：`, `Cloud #${n}: `) + describeError(code, english) + '\n/st -c ' + n;
     } finally { this.controllers.delete(controller); }
+  }
+
+  private savedNumbers(owner: string, includeDirectory: boolean): number[] {
+    return this.db.prepare(`SELECT c.n FROM chats c LEFT JOIN directory_chats d ON d.owner=c.owner AND d.n=c.n
+      WHERE c.owner=? AND (? OR d.n IS NULL) ORDER BY c.n DESC LIMIT 30`).all(owner, Number(includeDirectory)).map(row => Number(row.n));
+  }
+
+  private importDirectoryPage(owner: string, items: readonly DirectoryItem[]): Map<number, string> {
+    const lookup = this.db.prepare('SELECT n FROM chats WHERE owner=? AND thread=? COLLATE NOCASE ORDER BY n LIMIT 1');
+    const insert = this.db.prepare('INSERT INTO chats(owner,n,thread,title) VALUES(?,?,?,?)');
+    const mark = this.db.prepare('INSERT INTO directory_chats(owner,n) VALUES(?,?)');
+    const update = this.db.prepare(`UPDATE chats SET title=? WHERE owner=? AND n=?
+      AND EXISTS(SELECT 1 FROM directory_chats WHERE owner=chats.owner AND n=chats.n)`);
+    const titles = new Map<number, string>();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      let next = Number(this.db.prepare('SELECT COALESCE(MAX(n),0)+1 AS n FROM chats WHERE owner=?').get(owner).n);
+      for (const item of items) {
+        if (!uuidPattern.test(item.threadId) || typeof item.title !== 'string') throw new Error('Invalid directory metadata');
+        const id = item.threadId.toLowerCase();
+        const title = [...item.title.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim()].slice(0, 96).join('');
+        const existing = lookup.get(owner, id);
+        const n = existing ? Number(existing.n) : next++;
+        if (existing) {
+          update.run(title, owner, n);
+        } else {
+          insert.run(owner, n, id, title);
+          mark.run(owner, n);
+        }
+        titles.set(n, title);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    return titles;
+  }
+
+  private async listSessions(event: InboundTextEvent, owner: string, account: Account, command: NonNullable<ReturnType<typeof parseBridgeCommand>>,
+    label: (state: Chat['state']) => string): Promise<string> {
+    const say = this.say(event);
+    const direction = command.nestedAction;
+    if (command.literal || command.tailText.trim() || (direction && !['next', 'prev'].includes(direction))) {
+      return say('用 /th -c 查看云端会话，翻页用 /th -c next 或 /th -c prev。', 'Use /th -c to list Cloud sessions, then /th -c next or /th -c prev.');
+    }
+    const scope = this.scope(event);
+    const render = (numbers: number[], titles?: Map<number, string>) => {
+      const route = this.route(scope);
+      return numbers.map(n => {
+        const chat = this.getChat(owner, n, !!account.personal)!;
+        const star = route?.owner === owner && route.n === n ? ' *' : '';
+        return say('云端 #', 'Cloud #') + n + star + '  ' + label(chat.state) + '  ' + ((titles?.get(n) ?? chat.title) || say('无标题', 'Untitled'));
+      }).join('\n');
+    };
+    const saved = () => render(this.savedNumbers(owner, !!account.personal)) ||
+      say('此私聊暂无云端会话。用 /nc 开始。', 'No Cloud sessions in this chat. Use /nc to start.');
+    const directory = this.options.accountDirectory;
+    if (!directory || !account.personal || !this.requestId(event, scope)) {
+      if (direction) return say('当前仅可查看此私聊登记的会话。用 /th -c 返回列表。', 'Only sessions registered in this chat are available. Use /th -c.');
+      return saved() + (directory && !account.personal ? '\n' + say('用 /cloud login 登录个人账号后可查看账号目录。', 'Use /cloud login to see your personal account directory.') : '');
+    }
+    if (this.listing.has(owner)) return say('云端目录正在加载，请等待当前列表。', 'The Cloud directory is loading.');
+    const position = this.directoryPages.get(owner);
+    if (direction && !position) return say('请先发 /th -c 打开目录首页。', 'Open the first directory page with /th -c.');
+    if (direction === 'next' && !position?.next) return say('已经是最后一页。用 /th -c 刷新。', 'Already on the last page. Use /th -c to refresh.');
+    if (direction === 'prev' && !position?.back.length) return say('已经是第一页。', 'Already on the first page.');
+    const cursor = direction === 'next' ? position!.next : direction === 'prev' ? position!.back.at(-1) ?? null : null;
+    const back = direction === 'next' ? [...position!.back, position!.cursor] : direction === 'prev' ? position!.back.slice(0, -1) : [];
+    const controller = new AbortController();
+    this.controllers.add(controller);
+    this.listing.add(owner);
+    const interrupted = () => controller.signal.aborted || this.drainingRoutes || this.scope(event) !== scope || !this.sameAccount(event, account);
+    const paused = say('云端目录未显示，请核对当前登录后重新发送 /th -c。', 'Directory withheld. Check the current login and send /th -c again.');
+    try {
+      if (interrupted()) return paused;
+      const page = await directory.list({expectedIdentity: account.identity, authPath: account.personal.authPath, limit: 20, cursor, signal: controller.signal});
+      if (interrupted()) return paused;
+      // A simultaneous local creation may already be in the directory before the runner receives its UUID.
+      const unknown = this.db.prepare(`SELECT 1 FROM chats c JOIN runs r ON r.owner=c.owner AND r.n=c.n
+        WHERE c.owner=? AND c.thread IS NULL AND r.state='running' LIMIT 1`).get(owner);
+      if (unknown) return say('本私聊正在获取新会话编号，请稍后再发 /th -c。', 'Waiting for the new Cloud thread identifier. Refresh with /th -c shortly.') + '\n' + saved();
+      const titles = this.importDirectoryPage(owner, page.items);
+      const numbers = [...titles.keys()];
+      this.directoryPages.set(owner, {cursor, back, next: page.nextCursor});
+      const lines = [say('账号云端目录', 'Account Cloud directory') + ' · ' + (back.length + 1),
+        render(numbers, titles) || say('此页暂无云端会话。', 'No Cloud sessions on this page.')];
+      if (!back.length) {
+        const local = this.savedNumbers(owner, false).filter(n => !numbers.includes(n));
+        if (local.length) lines.push(say('此私聊另有登记', 'Also registered in this chat'), render(local));
+      }
+      if (back.length) lines.push('/th -c prev');
+      if (page.nextCursor) lines.push('/th -c next');
+      if (numbers.length) lines.push(say('续聊用 /o -c 编号', 'Resume with /o -c <number>'));
+      return lines.join('\n');
+    } catch (error) {
+      if (interrupted()) return paused;
+      if ((error as {code?: unknown} | null)?.code === 'auth') {
+        return say('云端登录已失效。发 /lg -c -out 后用 /lg -c 重新登录，再发 /th -c。此私聊已有的登记如下。',
+          'Cloud sign-in needs attention. Send /lg -c -out, sign in with /lg -c, then retry /th -c. Saved sessions follow.') + '\n' + saved();
+      }
+      return say('无法读取账号云端目录。以下是此私聊已有的登记。', 'Unable to load the account Cloud directory. Showing saved sessions for this chat.') + '\n' + saved();
+    } finally {
+      this.controllers.delete(controller);
+      this.listing.delete(owner);
+    }
   }
 
   private select(scope: string, owner: string, n: number) {

@@ -292,6 +292,8 @@ interface CodexAppClientOptions {
   enabledFeatures?: string[];
   clientInfo?: CodexClientInfo;
   spawnImpl?: typeof spawn;
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
   webSocketFactory?: (url: string) => WebSocket;
   appServerTransport?: CodexAppServerTransport | string | null;
   platform?: NodeJS.Platform;
@@ -331,6 +333,8 @@ export class CodexAppClient extends EventEmitter {
   clientInfo: CodexClientInfo;
 
   spawnImpl: typeof spawn;
+
+  private readonly processOptions: { env?: NodeJS.ProcessEnv; cwd?: string };
 
   webSocketFactory: (url: string) => WebSocket;
 
@@ -386,6 +390,8 @@ export class CodexAppClient extends EventEmitter {
       version: '0.1.0',
     },
     spawnImpl = spawn,
+    env,
+    cwd,
     webSocketFactory = (url) => new WebSocket(url),
     appServerTransport = normalizeCodexAppServerTransport(process.env.CODEX_APP_SERVER_TRANSPORT),
     platform = process.platform,
@@ -403,6 +409,7 @@ export class CodexAppClient extends EventEmitter {
     this.enabledFeatures = normalizeFeatureList(enabledFeatures);
     this.clientInfo = clientInfo;
     this.spawnImpl = spawnImpl;
+    this.processOptions = { env, cwd };
     this.webSocketFactory = webSocketFactory;
     this.appServerTransport = normalizeCodexAppServerTransport(appServerTransport);
     this.platform = platform;
@@ -1131,6 +1138,7 @@ export class CodexAppClient extends EventEmitter {
   async startServer(): Promise<void> {
     if (this.autolaunch && this.launchCommand?.trim()) {
       const launcher = this.spawnImpl(this.launchCommand, {
+        ...this.processOptions,
         shell: true,
         detached: true,
         stdio: 'ignore',
@@ -1190,10 +1198,12 @@ export class CodexAppClient extends EventEmitter {
         ? this.spawnImpl(launchSpec.command, launchSpec.args, {
           stdio: transportKind === 'stdio' ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
           ...launchSpec.options,
+          ...this.processOptions,
         })
         : this.spawnImpl(launchSpec.command, {
           stdio: transportKind === 'stdio' ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
           ...launchSpec.options,
+          ...this.processOptions,
         });
     } catch (error) {
       throw createCodexLaunchError({

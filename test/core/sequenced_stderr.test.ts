@@ -22,4 +22,9 @@ test('always-on bridge diagnostics retain operational fields and hide message te
   process.env.CODEXBRIDGE_DEBUG_WEIXIN='1';
   writeSequencedDebugLog('bridge-coordinator','diagnose',data,{envVar:null});
   assert.match(log,/private message/);
+  writeSequencedDebugLog('weixin-debug', 'send_text', {
+    content: '打开 https://auth.openai.com/codex/device，在官方页面输入 TEST-CODE。',
+    messages: [{text: 'Open https://auth.openai.com/codex/device and enter TEST-CODE'}],
+  });
+  assert.doesNotMatch(log, /TEST-CODE/);
 });

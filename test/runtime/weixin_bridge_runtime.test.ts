@@ -618,6 +618,98 @@ test('WeixinBridgeRuntime delivers Cloud replies and live status to WeChat and p
   assert.equal(submissions.length, 3);
 });
 
+test('WeChat resumes the listed UUID with the signed-in user’s own identity and isolates unbound DMs', async t => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'wx-cloud-account-directory-'));
+  const aliceThread = '00000000-0000-4000-8000-000000000011';
+  const aliceOlderThread = '00000000-0000-4000-8000-000000000033';
+  const bobThread = '00000000-0000-4000-8000-000000000022';
+  const lookups: string[] = [];
+  const submissions: { prompt: string; threadId?: string | null; identity?: string }[] = [];
+  const personal = (name: string) => ({
+    identity: name + '-account', codexHome: path.join(stateDir, name), authPath: path.join(stateDir, name, 'auth.json'),
+  });
+  const sessions = new WeixinCloudSessions({
+    stateDir, weixinAccountId: 'test-bot', bin: 'codex', cwd: stateDir,
+    allowedScopes: ['shared'], getCodexAccountId: () => 'shared-host-account',
+    resolveAccount: event => ['alice', 'bob'].includes(event.externalScopeId) ? personal(event.externalScopeId) : null,
+    accountDirectory: {
+      async list({ expectedIdentity, authPath, cursor }) {
+        lookups.push(expectedIdentity + ':' + (cursor ?? 'first'));
+        const name = expectedIdentity === 'alice-account' ? 'alice' : 'bob';
+        assert.equal(expectedIdentity, personal(name).identity);
+        assert.equal(authPath, personal(name).authPath);
+        if (cursor) {
+          assert.equal(name, 'alice');
+          assert.equal(cursor, 'older-page');
+          return { items: [{ threadId: aliceOlderThread, title: 'older personal project' }], nextCursor: null };
+        }
+        return {
+          items: [{ threadId: name === 'alice' ? aliceThread : bobThread, title: name + ' personal project' }],
+          nextCursor: name === 'alice' ? 'older-page' : null,
+        };
+      },
+    },
+    async run({ prompt, threadId, expectedIdentity, codexHome, authPath, onThreadStarted }) {
+      assert.ok(threadId, 'resuming a listed session must pass its existing UUID');
+      const name = expectedIdentity === 'alice-account' ? 'alice' : 'bob';
+      assert.equal(authPath, personal(name).authPath);
+      assert.equal(codexHome, personal(name).codexHome);
+      submissions.push({ prompt, threadId, identity: expectedIdentity });
+      onThreadStarted?.(threadId);
+      return { threadId, text: 'resumed ' + prompt };
+    },
+  });
+  const sent: { externalScopeId: string; content: string; replyKey?: string }[] = [];
+  const runtime = makeRuntime({
+    cloudSessions: sessions,
+    coordinator: { async handleInboundEvent() { return completeResponse('local'); } },
+    sendText: payload => { sent.push(payload); },
+  });
+  t.after(async () => {
+    await runtime.waitForIdle();
+    sessions.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+  let count = 0;
+  const chat = async (scope: string, text: string) => {
+    const id = String(++count);
+    const replyKey = 'account-directory-' + id;
+    const outcome = await runtime.dispatchInboundEvent({
+      platform: 'weixin', locale: 'en', externalScopeId: scope, text,
+      metadata: { weixinDeliveryKey: replyKey, weixin: { chatType: 'dm', senderId: scope, messageId: id } },
+    });
+    await outcome?.completion;
+    const reply = sent.find(message => message.replyKey === replyKey);
+    assert.equal(reply?.externalScopeId, scope, 'each answer returns to its originating WeChat DM');
+    return reply.content;
+  };
+
+  const sharedList = await chat('shared', '/th -c');
+  assert.doesNotMatch(sharedList, /personal project/);
+  assert.deepEqual(lookups, []);
+  for (const [name, other] of [['alice', 'bob'], ['bob', 'alice']]) {
+    const listing = await chat(name, '/th -c');
+    assert.ok(!listing.includes(other + ' personal project'));
+    const row = listing.split('\n').find(line => line.includes(name + ' personal project'));
+    const number = row?.match(/#(\d+)/u)?.[1];
+    assert.ok(number, listing);
+    if (name === 'alice') {
+      assert.match(await chat(name, '/cl -ls -nx'), /older personal project/);
+      assert.match(await chat(name, '/th -c -pv'), /alice personal project/);
+    }
+    await chat(name, '/o -c ' + number);
+    assert.equal(await chat(name, name + ' feedback'), 'Cloud #' + number + '\nresumed ' + name + ' feedback');
+  }
+  assert.deepEqual([...new Set(lookups)], ['alice-account:first', 'alice-account:older-page', 'bob-account:first']);
+  assert.deepEqual(submissions, [
+    { prompt: 'alice feedback', threadId: aliceThread, identity: 'alice-account' },
+    { prompt: 'bob feedback', threadId: bobThread, identity: 'bob-account' },
+  ]);
+  const personalLookupCount = lookups.length;
+  await chat('shared', '/cl -ls -nx');
+  assert.equal(lookups.length, personalLookupCount);
+});
+
 test('WeixinBridgeRuntime swallows a single slash keepalive pulse without replying or forwarding to Codex', async () => {
   const seen: string[] = [];
   const sent: Array<{ externalScopeId: string; content: string }> = [];

@@ -50,6 +50,7 @@ interface CreateCodexBridgeRuntimeOptions {
   assistantAttachmentRoot?: string | null;
   restartBridge?: ((params: { event: any }) => Promise<void>) | null;
   codexAuthManager?: any;
+  weixinHostLoginPeer?: string | null;
   codexInstructionsManager?: any;
   codexExperimentalFeaturesManager?: any;
   codexGoalManager?: any;
@@ -68,6 +69,7 @@ export function createCodexBridgeRuntime({
   assistantAttachmentRoot = null,
   restartBridge = null,
   codexAuthManager = null,
+  weixinHostLoginPeer = null,
   codexInstructionsManager = null,
   codexExperimentalFeaturesManager = null,
   codexGoalManager = null,
@@ -156,6 +158,7 @@ export function createCodexBridgeRuntime({
     defaultCwd,
     restartBridge,
     codexAuthManager,
+    weixinHostLoginPeer,
     codexInstructionsManager,
     codexExperimentalFeaturesManager: codexExperimentalFeaturesManager ?? new CodexExperimentalFeaturesManager(),
     codexGoalManager: codexGoalManager ?? new CodexGoalManager(),

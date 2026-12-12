@@ -235,58 +235,45 @@ While a reply is generated, WeChat shows the typing indicator. Check the visible
 
 ### `/cloud`
 
-Open a Cloud conversation with `/nc` (full form `/new --cloud`). The bridge saves your selection and prompts for the first text. That first message creates the official thread. Plain text then continues the same thread. You can also include the task with the command. Use `/o -l` to restore your previous local conversation.
+From a WeChat DM accepted by the bot, send `/lg -c` and complete device sign-in with the Codex account you want to use. The bridge can reuse its host Codex login in the original QR scanner’s DM when the operator has explicitly granted that WeChat ID shared access. Each other user, including a scanner without this grant, signs in independently. Send `/lg -c -s` to check the active account for your DM.
+
+The bridge stores personal Codex credentials under its service user, in a separate directory for each bot and DM. If users can run local shell commands as that service user, they share its filesystem permissions. Use separate operating-system users or instances when giving local execution to mutually untrusted users.
+
+Send `/th -c` to browse that account’s Codex Cloud threads, including ones started elsewhere. To continue a thread labelled **Cloud #2**, send `/o -c 2` and then your question. The bridge opens the same Cloud thread by its UUID. Numbers are scoped to the DM and Codex identity. Browsing pages leaves your current conversation selected. Regular ChatGPT chat history stays in ChatGPT.
 
 | Full command | Shortcut | Effect |
 | --- | --- | --- |
-| `/new` | `/n` | Create a local conversation. An optional argument is a directory, including a directory named `cloud`. |
-| `/new --cloud [task]` | `/nc [task]` | Select Cloud. With a task, submit immediately. |
-| `/threads --cloud` | `/th -c` | List recent Cloud conversations in this DM and account. |
-| `/open --cloud 2` | `/o -c 2` | Resume Cloud #2. The plain `/o 2` still selects a **local** list entry. |
+| `/login --cloud` | `/lg -c` | Start device sign-in for your own Codex account. |
+| `/login --cloud status` | `/lg -c -s` | Check your Cloud login or pending device sign-in. |
+| `/login --cloud cancel` | `/lg -c -x` | Cancel an unfinished device sign-in. |
+| `/login --cloud logout` | `/lg -c -out` | Disconnect your DM’s personal Cloud login. Sign in with `/lg -c` to bind another account. |
+| `/threads --cloud` | `/th -c` | Open or refresh the first page. An asterisk marks the selected thread. |
+| `/threads --cloud next` | `/th -c -nx` | View the next Cloud page. |
+| `/threads --cloud prev` | `/th -c -pv` | Return to the preceding Cloud page. |
+| `/open --cloud 2` | `/o -c 2` | Select Cloud #2. Further text continues that thread. |
+| `/new --cloud [task]` | `/nc [task]` | Prepare a Cloud session. The first text task creates the thread. Include the task to submit immediately. |
 | `/status` | `/st` | See the destination of the next message along with local status. |
-| `/status --cloud [number]` | `/st -c [number]` | Show the latest Cloud turn state recorded by this bridge. |
-| `/cloud result [number]` | `/cl -r [number]` | Read the last successful reply. |
-| `/open --local` | `/o -l` | Return to the original local conversation. |
+| `/status --cloud [number]` | `/st -c [number]` | Show the latest state this bridge recorded. Omit the number for the selected thread. |
+| `/cloud result [number]` | `/cl -r [number]` | Read the last successful reply the bridge saved. |
+| `/open --local` | `/o -l` | Return to the previous local conversation. A previously submitted Cloud task can continue. |
 
-Cloud sessions accept text from authorized DMs. Existing WeChat history and local workspace files stay on the bridge host. Attachments prompt for a text message. You can include ordinary option names in your prompt, or use `--` before a leading option, for example `/nc -- --help 是什么意思？`.
+Local threads keep their own numbers and navigation. Use `/o 2` to open local thread 2, `/nx` and `/pv` to page through local threads, and `/n [directory]` to create a local thread. The Cloud forms `/cloud list`, `/cl -ls -nx`, `/cl -ls -pv`, `/cloud open <number>`, `/cloud reply <prompt>` and `/cloud local` remain available. Use `/cl -h` for all Cloud action shortcuts.
 
-**Host setup**
+Cloud accepts text. An attachment prompts for a text message. A prompt can contain command flags. To start a prompt with a flag, send `/nc -- --help 是什么意思？`.
 
-1. Sign the host Codex CLI into a ChatGPT account with access to the intended Codex Cloud repository or environment. Check that `codex exec --help` lists `--cloud`. The bridge uses the native Codex CLI configured for the service. [Official CLI Cloud support](https://github.com/openai/codex/pull/65586)
-2. Set `CODEXBRIDGE_CLOUD_ALLOWED_USERS` to the exact WeChat sender IDs allowed to use that account, separated by commas. The normal WeChat DM policy also applies. If the variable is unset, the bridge uses the individual IDs in `WEIXIN_ALLOWED_USERS`. An empty value disables Cloud. Groups and wildcard entries do not grant access.
-3. Optionally set `CODEXBRIDGE_CLOUD_ENV_ID` to a saved Cloud environment ID. Without an ID the CLI uses the GitHub origin of the bridge's default working directory. Restart the WeChat service after changing its environment. [Service environment example](../../config/examples/weixin.service.env.example)
+#### Host setup and shared access
 
-| Command | What it does |
-| --- | --- |
-| `/cloud` or `/cloud help` | Show the Cloud commands. |
-| `/cloud new <prompt>` | Start and select a new Cloud thread. Use `/cloud new --env <id> <prompt>` to override the default environment for this thread. |
-| `/cloud reply <prompt>` | Send a follow-up to the selected thread. Ordinary text in the same DM also goes there. |
-| `/cloud list` | List up to 30 recent sessions for this DM and the active Codex login. An asterisk marks the selected session. |
-| `/cloud open <number>` | Select a listed thread for further messages. The bridge must have recorded its Cloud UUID. |
-| `/cloud status [number]` | Show the latest turn state recorded by the bridge and the Cloud UUID if available. Omit the number for the selected session. |
-| `/cloud result [number]` | Read the most recent successful reply saved for that session, even if a later turn failed. |
-| `/cloud local` or `/cloud exit` | Return subsequent text to the original local conversation. Previously submitted Cloud work can continue. |
+1. Use a Codex CLI with `--cloud` in `codex exec --help`. Each signed-in user needs Codex Cloud access. A new task also requires access to its GitHub repository or saved Cloud environment. [Official CLI Cloud support](https://github.com/openai/codex/pull/65586)
+2. Set the bot’s normal WeChat DM policy for the users who should reach it. Personal Cloud login is available to each of those DM users. For optional sharing of the host Codex login, set `CODEXBRIDGE_CLOUD_ALLOWED_USERS` to comma-separated, exact WeChat sender IDs. When unset, it defaults to the individual IDs in `WEIXIN_ALLOWED_USERS`. A wildcard does not grant host access. An empty value disables this allowlist fallback. A DM using the fallback sees the bridge’s saved sessions for that DM and host identity. Personal login enables that user’s account directory.
+3. Optionally set `CODEXBRIDGE_CLOUD_ENV_ID` to a saved Cloud environment. Without it, the CLI uses the GitHub origin of the bridge’s default working directory. A user can choose an accessible environment for a new thread with `/nc -e <id> <task>`. Restart the service after changing its environment. [Service environment example](../../config/examples/weixin.service.env.example)
 
-Only one Cloud request can run at a time in each DM. If the bridge times out or restarts mid-request, `/cloud status` can show an unknown outcome. Check the task in Codex Cloud before submitting more work. The bridge does not automatically retry. After checking a failed or interrupted turn, use `/cloud open <number>` to resume if its UUID was saved. If Cloud asks for approval or input, handle it there. While Cloud is selected, `/sp` and `/rt` report its status. Use `/sp -l` or `/rt -l` to explicitly interrupt or retry a local turn.
+If the directory is temporarily unavailable, the bridge can show its saved entries. Refresh with `/th -c`. If a task times out or the service restarts during execution, check `/st -c` and the task in Codex Cloud before submitting it again. After checking a failed or interrupted turn, use `/o -c <number>` to resume the saved UUID. If Cloud requests approval or input, handle it there. While Cloud is selected, `/sp` and `/rt` describe the Cloud state. Use `/sp -l` or `/rt -l` for a local execution.
 
 ### `/login` and `/lg`
 
-Manage the host Codex login account pool.
+When the scanner’s WeChat ID is explicitly authorized for the host account, `/lg` in that DM manages the host Codex account pool. Use `/login list` to view the saved accounts, `/login <index>` to switch, and `/login cancel` to cancel an unfinished host login.
 
-- `/login` starts or refreshes a pending device login flow
-- `/login list` shows the locally saved account pool
-- `/login <index>` switches the active host Codex login
-- `/login cancel` cancels the pending device login flow
-
-Examples:
-
-```text
-/login
-/lg
-/login list
-/login 1
-/login cancel
-```
+In other DMs, `/lg` opens personal Cloud sign-in. Any DM user, including the QR scanner, can use the explicit `/lg -c` commands above. Personal logout affects the binding for that WeChat user. The Codex login on the host stays available to its operator.
 
 ### `/stop` and `/sp`
 

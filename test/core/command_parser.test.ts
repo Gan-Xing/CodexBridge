@@ -88,6 +88,41 @@ test('cloud target options spare ordinary paths, text, unqualified numbers, and 
   assert.equal(renderCommandShortcuts('new', { weixin: false }).length, 1);
 });
 
+test('personal device login is distinct from host login across spellings and subcommands', () => {
+  for (const [long, short] of [['', ''], ['status', '-s'], ['cancel', '-x'], ['logout', '-out']]) {
+    const canonical = parseBridgeCommand(('/cloud login ' + long).trim());
+    assert.equal(canonical.name, 'cloud');
+    assert.equal(canonical.action, 'login');
+    assert.equal(canonical.nestedAction, long || null);
+    assert.equal(canonical.tailText, '');
+    for (const prefix of ['/login --cloud ', '/lg -c ', '/cl -lg ']) {
+      assert.deepEqual(parseBridgeCommand((prefix + short).trim()), canonical);
+      assert.deepEqual(parseBridgeCommand((prefix + long).trim()), canonical);
+    }
+  }
+  assert.ok(renderCommandShortcuts('login').includes('/login --cloud logout → /lg -c -out'));
+  assert.equal(parseBridgeCommand('/lg').name, 'login');
+  assert.equal(parseBridgeCommand('/lg -x').action, 'cancel');
+  assert.equal(parseBridgeCommand('/lg -c', { weixin: false }).name, 'login');
+  assert.equal(parseBridgeCommand('/lg -c -- logout').nestedAction, null);
+});
+
+test('Cloud directory pagination belongs to the Cloud list action', () => {
+  for (const [direction, shortcut] of [['next', '-nx'], ['prev', '-pv']]) {
+    const canonical = parseBridgeCommand('/cloud list ' + direction);
+    assert.ok(renderCommandShortcuts('threads').includes('/threads --cloud ' + direction + ' → /th -c ' + shortcut));
+    assert.equal(canonical.nestedAction, direction);
+    assert.equal(canonical.tailText, '');
+    for (const command of ['/th -c ' + shortcut, '/th -c ' + direction, '/cl -ls ' + shortcut]) {
+      assert.deepEqual(parseBridgeCommand(command), canonical);
+    }
+    assert.equal(parseBridgeCommand('/' + shortcut.slice(1)).name, direction);
+    assert.equal(parseBridgeCommand('/' + shortcut.slice(1)).target, null);
+    assert.equal(parseBridgeCommand('/th -c -- ' + direction).nestedAction, null);
+    assert.equal(parseBridgeCommand('/th -c ' + shortcut + ' extra').tailText, 'extra');
+  }
+});
+
 test('option parsing ends at the first task word and preserves multiline and indented input', () => {
   const body = 'Explain --help and -c\n    保留   空格\n--env other\n';
   const options = parseBridgeCommand('/nc -e env1 ' + body);

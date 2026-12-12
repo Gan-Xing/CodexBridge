@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import { formatPlatformScopeKey } from './contracts.js';
+import { weixinDirectMessageSender } from '../platforms/weixin/direct_message.js';
 import { isAgentCommandEnabled } from './command_availability.js';
 import { parseBridgeCommand } from './command_parser.js';
 import { commandRegistry, getCommandDefinition, renderCommandShortcuts } from './command_registry.js';
@@ -926,6 +927,7 @@ export class BridgeCoordinator {
   weiboHotSearch: WeiboHotSearchServiceLike | null;
 
   codexAuthManager: CodexAuthManagerLike | null;
+  private readonly weixinHostLoginPeer: string | null;
   codexInstructionsManager: CodexInstructionsManagerLike;
   codexExperimentalFeaturesManager: CodexExperimentalFeaturesManagerLike;
   codexGoalManager: CodexGoalManagerLike;
@@ -961,6 +963,7 @@ export class BridgeCoordinator {
     defaultCwd = null,
     restartBridge = null,
     codexAuthManager = null,
+    weixinHostLoginPeer = null,
     codexInstructionsManager = null,
     codexExperimentalFeaturesManager = null,
     codexGoalManager = null,
@@ -983,6 +986,7 @@ export class BridgeCoordinator {
     this.restartBridge = restartBridge;
     this.weiboHotSearch = weiboHotSearch;
     this.codexAuthManager = codexAuthManager;
+    this.weixinHostLoginPeer = weixinHostLoginPeer;
     this.codexInstructionsManager = codexInstructionsManager ?? new CodexInstructionsManager();
     this.codexExperimentalFeaturesManager = codexExperimentalFeaturesManager ?? new CodexExperimentalFeaturesManager();
     this.codexGoalManager = codexGoalManager ?? new CodexGoalManager();
@@ -1427,7 +1431,7 @@ export class BridgeCoordinator {
     const platformAvailable = !['cloud', 'delivery'].includes(requested) || event.platform === 'weixin';
     const enabled = requested !== 'agent' || isAgentCommandEnabled();
     const spec = platformAvailable && enabled && getCommandDefinition(requested)?.name === requested
-      ? getCommandHelpSpecs(this.currentI18n)[requested] : null;
+      ? getCommandHelpSpecs(this.currentI18n, event.platform === 'weixin')[requested] : null;
     if (!spec) {
       return messageResponse([
         this.t('coordinator.command.unknown', { name: requested }),
@@ -1539,6 +1543,9 @@ export class BridgeCoordinator {
   }
 
   async handleLoginCommand(event, args = []) {
+    if (event.platform === 'weixin' && (!this.weixinHostLoginPeer || weixinDirectMessageSender(event) !== this.weixinHostLoginPeer)) {
+      return messageResponse([this.t('coordinator.login.personalDm')], this.buildScopedSessionMeta(event));
+    }
     if (!this.codexAuthManager) {
       return messageResponse([
         this.t('coordinator.login.unsupported'),
@@ -17519,7 +17526,7 @@ function normalizeHelpTarget(value, platform) {
 }
 
 function renderCommandCatalog(i18n: Translator, { showGoal, weixin }: { showGoal: boolean; weixin: boolean }) {
-  const specs = getCommandHelpSpecs(i18n);
+  const specs = getCommandHelpSpecs(i18n, weixin);
   const lines = [
     i18n.t('coordinator.help.catalogTitle'),
     '',
@@ -17560,17 +17567,14 @@ function renderCommandHelp(spec: CommandHelpSpec, i18n: Translator, weixin: bool
   for (const example of spec.examples) {
     lines.push(example);
   }
-  if (spec.notes.length > 0) {
-    lines.push('');
-    lines.push(i18n.t('coordinator.help.notesLabel'));
-    for (const note of spec.notes) {
-      lines.push(note);
-    }
-  }
+  const notes = [...spec.notes];
+  if (weixin && ['threads', 'cloud', 'open'].includes(spec.name)) notes.push(i18n.t('weixin.cloud.directoryNote'));
+  if (weixin && ['login', 'cloud'].includes(spec.name)) notes.push(i18n.t('weixin.cloud.personalLoginNote'));
+  if (notes.length) lines.push('', i18n.t('coordinator.help.notesLabel'), ...notes);
   return lines.join('\n');
 }
 
-function getCommandHelpSpecs(i18n: Translator) {
+function getCommandHelpSpecs(i18n: Translator, weixin: boolean) {
   return Object.freeze({
   helps: freezeCommandHelp({
     name: 'helps',
@@ -17625,7 +17629,7 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   login: freezeCommandHelp({
     name: 'login',
-    summary: i18n.t('coordinator.help.summary.login'),
+    summary: i18n.t(weixin ? 'weixin.cloud.loginSummary' : 'coordinator.help.summary.login'),
     usage: [
       '/login',
       '/login list',
@@ -17640,7 +17644,7 @@ function getCommandHelpSpecs(i18n: Translator) {
       '/login cancel',
     ],
     notes: [
-      i18n.t('coordinator.help.note.login'),
+      i18n.t(weixin ? 'weixin.cloud.hostLoginNote' : 'coordinator.help.note.login'),
     ],
   }),
   stop: freezeCommandHelp({
@@ -17878,7 +17882,7 @@ function getCommandHelpSpecs(i18n: Translator) {
   cloud: freezeCommandHelp({
     name: 'cloud',
     summary: i18n.t('weixin.cloud.helpSummary'),
-    usage: ['/cloud new <prompt>', '/cloud new --env <id> <prompt>', '/cloud list', '/cloud status',
+    usage: ['/login --cloud', '/cloud new <prompt>', '/cloud new --env <id> <prompt>', '/cloud list', '/cloud status',
       '/cloud result', '/cloud open <number>', '/cloud reply <prompt>', '/cloud local'],
     examples: [i18n.t('weixin.cloud.helpExample'), '/cloud open 1', '/cloud local'],
     notes: [i18n.t('weixin.cloud.helpNote')],
