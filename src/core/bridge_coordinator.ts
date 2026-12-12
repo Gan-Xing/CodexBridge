@@ -5386,11 +5386,17 @@ export class BridgeCoordinator {
 
     let modelInfo: ProviderModelInfo | null = null;
     let modelSource: 'session' | 'profile_default' | 'provider_default' | 'provider_first' | 'unset' = 'unset';
-    if (explicitModel) {
-      modelInfo = this.findModelByToken(models, explicitModel) ?? this.buildSyntheticModelInfo(explicitModel);
+    const allowUnlisted = !models.length || !providerPlugin?.usesAccountModelCatalog?.();
+    const resolveConfigured = (token: string | null) => token
+      ? this.findModelByToken(models, token) ?? (allowUnlisted ? this.buildSyntheticModelInfo(token) : null)
+      : null;
+    const explicitInfo = resolveConfigured(explicitModel);
+    const profileInfo = resolveConfigured(profileDefaultModel);
+    if (explicitInfo) {
+      modelInfo = explicitInfo;
       modelSource = 'session';
-    } else if (profileDefaultModel) {
-      modelInfo = this.findModelByToken(models, profileDefaultModel) ?? this.buildSyntheticModelInfo(profileDefaultModel);
+    } else if (profileInfo) {
+      modelInfo = profileInfo;
       modelSource = 'profile_default';
     } else if (providerDefaultModel?.isDefault) {
       modelInfo = providerDefaultModel;

@@ -52,7 +52,7 @@ function makeSessionSettings(overrides = {}) {
 }
 
 function makePlugin(clientFactory: any, overrides: Record<string, unknown> = {}) {
-  return new CodexProviderPlugin({ clientFactory: clientFactory as any, ...overrides });
+  return new CodexProviderPlugin({ clientFactory, readAuthState: () => null, ...overrides } as any);
 }
 
 function makePluginWithReviewRunner(clientFactory: any, reviewRunner: any) {
@@ -1134,344 +1134,55 @@ test('CodexProviderPlugin resolves default model metadata from listModels when p
   ]);
 });
 
-test('CodexProviderPlugin ignores unsupported ChatGPT-only model overrides and falls back to gpt-5.5', async () => {
-  const calls = [];
+test('ChatGPT conversations and automations use the account catalog for explicit and default models', async () => {
+  const models = [
+    { id: 'first', model: 'first', isDefault: false },
+    { id: 'current', model: 'current', isDefault: true },
+  ];
+  const selected: string[] = [];
   const plugin = makePlugin(() => ({
     async start() {},
-    async startThread(params: any) {
-      calls.push(['startThread', params.model]);
-      return {
-        threadId: 'thread-chatgpt-default-1',
-        cwd: params.cwd ?? null,
-        title: params.title ?? null,
-      };
+    async listModels() { return models; },
+    async startThread({ model }) {
+      selected.push(model);
+      return { threadId: 'thread-1' };
     },
-    async readThread(threadId: string) {
-      return { threadId, title: null, cwd: null };
+    async startTurn({ model, threadId }) {
+      selected.push(model);
+      return { outputText: 'ok', threadId };
     },
-    async listThreads() {
-      return { items: [], nextCursor: null };
-    },
-    async startTurn(params: any) {
-      calls.push(['startTurn', params.model]);
-      return {
-        outputText: 'done',
-        threadId: params.threadId,
-        title: null,
-      };
-    },
-    async interruptTurn() {},
-    async listModels() {
-      return [
-        {
-          id: 'gpt-5.5',
-          model: 'gpt-5.5',
-          displayName: 'GPT-5.5',
-          description: '',
-          isDefault: true,
-          supportedReasoningEfforts: ['medium'],
-          defaultReasoningEffort: 'medium',
-        },
-        {
-          id: 'gpt-5.4',
-          model: 'gpt-5.4',
-          displayName: 'GPT-5.4',
-          description: '',
-          isDefault: false,
-          supportedReasoningEfforts: ['medium'],
-          defaultReasoningEffort: 'medium',
-        },
-      ];
-    },
-  }), {
-    readAuthState: () => ({
-      authPath: '/tmp/auth.json',
-      identity: {
-        authMode: 'chatgpt',
-        accountId: 'acc_chatgpt',
-        email: 'chatgpt@example.com',
-      },
-      tokens: {
-        refreshToken: 'refresh-token',
-        accountId: 'acc_chatgpt',
-      },
-    }),
-  });
-  const profile = makeProfile({ defaultModel: 'gpt-5.3-codex' });
+  }), { readAuthState: () => ({ identity: { authMode: 'chatgpt' } }) });
 
-  const started = await plugin.startThread({
-    providerProfile: profile,
-    cwd: '/tmp/work',
-  });
-  await plugin.startTurn({
-    providerProfile: profile,
-    bridgeSession: makeBridgeSession({
-      codexThreadId: started.threadId,
-    }),
-    sessionSettings: makeSessionSettings({
-      model: 'gpt-5.3-codex',
-    }),
-    event: {
-      platform: 'weixin',
-      externalScopeId: 'wxid_1',
-      text: 'hello',
-    },
-    inputText: 'hello',
-  });
-
-  assert.deepEqual(calls, [
-    ['startThread', 'gpt-5.5'],
-    ['startTurn', 'gpt-5.5'],
-  ]);
+  for (const [configured, requested, expected] of [
+    [null, null, 'current'],
+    ['first', null, 'first'],
+    ['current', 'first', 'first'],
+    ['first', 'retired', 'first'],
+    ['retired', null, 'current'],
+  ]) {
+    const sessionSettings = makeSessionSettings({ model: requested });
+    const providerProfile = makeProfile({ defaultModel: configured });
+    const thread = await plugin.startThread({ providerProfile, metadata: { sessionSettings } });
+    await plugin.startTurn({
+      providerProfile,
+      bridgeSession: makeBridgeSession({ codexThreadId: thread.threadId }),
+      sessionSettings,
+      event: {
+        platform: 'weixin',
+        externalScopeId: 'test-account',
+        text: 'hello',
+        metadata: { codexbridge: { automationJobId: 'job-1' } },
+      },
+      inputText: 'hello',
+    });
+    assert.deepEqual(selected.splice(0), [expected, expected]);
+  }
 });
 
-test('CodexProviderPlugin ignores unsupported gpt-5.4 entries from model/list for ChatGPT auth and falls back to the first supported model', async () => {
-  const calls = [];
-  const plugin = makePlugin(() => ({
-    async start() {},
-    async startThread(params: any) {
-      calls.push(['startThread', params.model]);
-      return {
-        threadId: 'thread-chatgpt-list-fallback-1',
-        cwd: params.cwd ?? null,
-        title: params.title ?? null,
-      };
-    },
-    async readThread(threadId: string) {
-      return { threadId, title: null, cwd: null };
-    },
-    async listThreads() {
-      return { items: [], nextCursor: null };
-    },
-    async startTurn(params: any) {
-      calls.push(['startTurn', params.model]);
-      return {
-        outputText: 'done',
-        threadId: params.threadId,
-        title: null,
-      };
-    },
-    async interruptTurn() {},
-    async listModels() {
-      return [
-        {
-          id: 'gpt-5.4',
-          model: 'gpt-5.4',
-          displayName: 'GPT-5.4',
-          description: '',
-          isDefault: true,
-          supportedReasoningEfforts: ['medium'],
-          defaultReasoningEffort: 'medium',
-        },
-        {
-          id: 'gpt-5.5',
-          model: 'gpt-5.5',
-          displayName: 'GPT-5.5',
-          description: '',
-          isDefault: false,
-          supportedReasoningEfforts: ['medium'],
-          defaultReasoningEffort: 'medium',
-        },
-      ];
-    },
-  }), {
-    readAuthState: () => ({
-      authPath: '/tmp/auth.json',
-      identity: {
-        authMode: 'chatgpt',
-        accountId: 'acc_chatgpt',
-        email: 'chatgpt@example.com',
-      },
-      tokens: {
-        refreshToken: 'refresh-token',
-        accountId: 'acc_chatgpt',
-      },
-    }),
-  });
-
-  const started = await plugin.startThread({
-    providerProfile: makeProfile(),
-    cwd: '/tmp/work',
-  });
-  await plugin.startTurn({
-    providerProfile: makeProfile(),
-    bridgeSession: makeBridgeSession({
-      codexThreadId: started.threadId,
-    }),
-    sessionSettings: makeSessionSettings(),
-    event: {
-      platform: 'weixin',
-      externalScopeId: 'wxid_1',
-      text: 'hello',
-    },
-    inputText: 'hello',
-  });
-
-  assert.deepEqual(calls, [
-    ['startThread', 'gpt-5.5'],
-    ['startTurn', 'gpt-5.5'],
-  ]);
-});
-
-test('CodexProviderPlugin prefers gpt-5.5 over other supported ChatGPT models when no explicit model is selected', async () => {
-  const calls = [];
-  const plugin = makePlugin(() => ({
-    async start() {},
-    async startThread(params: any) {
-      calls.push(['startThread', params.model]);
-      return {
-        threadId: 'thread-chatgpt-preferred-1',
-        cwd: params.cwd ?? null,
-        title: params.title ?? null,
-      };
-    },
-    async readThread(threadId: string) {
-      return { threadId, title: null, cwd: null };
-    },
-    async listThreads() {
-      return { items: [], nextCursor: null };
-    },
-    async startTurn(params: any) {
-      calls.push(['startTurn', params.model]);
-      return {
-        outputText: 'done',
-        threadId: params.threadId,
-        title: null,
-      };
-    },
-    async interruptTurn() {},
-    async listModels() {
-      return [
-        {
-          id: 'gpt-5.4-mini',
-          model: 'gpt-5.4-mini',
-          displayName: 'GPT-5.4-Mini',
-          description: '',
-          isDefault: true,
-          supportedReasoningEfforts: ['medium'],
-          defaultReasoningEffort: 'medium',
-        },
-        {
-          id: 'gpt-5.5',
-          model: 'gpt-5.5',
-          displayName: 'GPT-5.5',
-          description: '',
-          isDefault: false,
-          supportedReasoningEfforts: ['medium'],
-          defaultReasoningEffort: 'medium',
-        },
-      ];
-    },
-  }), {
-    readAuthState: () => ({
-      authPath: '/tmp/auth.json',
-      identity: {
-        authMode: 'chatgpt',
-        accountId: 'acc_chatgpt',
-        email: 'chatgpt@example.com',
-      },
-      tokens: {
-        refreshToken: 'refresh-token',
-        accountId: 'acc_chatgpt',
-      },
-    }),
-  });
-
-  const started = await plugin.startThread({
-    providerProfile: makeProfile(),
-    cwd: '/tmp/work',
-  });
-  await plugin.startTurn({
-    providerProfile: makeProfile(),
-    bridgeSession: makeBridgeSession({
-      codexThreadId: started.threadId,
-    }),
-    sessionSettings: makeSessionSettings(),
-    event: {
-      platform: 'weixin',
-      externalScopeId: 'wxid_1',
-      text: 'hello',
-    },
-    inputText: 'hello',
-  });
-
-  assert.deepEqual(calls, [
-    ['startThread', 'gpt-5.5'],
-    ['startTurn', 'gpt-5.5'],
-  ]);
-});
-
-test('CodexProviderPlugin prefers gpt-5.4-mini for automation jobs under ChatGPT auth when no explicit model is selected', async () => {
-  const calls = [];
-  const plugin = makePlugin(() => ({
-    async start() {},
-    async startTurn(params: any) {
-      calls.push(['startTurn', params.model]);
-      return {
-        outputText: 'done',
-        threadId: params.threadId,
-        title: null,
-      };
-    },
-    async listModels() {
-      return [
-        {
-          id: 'gpt-5.5',
-          model: 'gpt-5.5',
-          displayName: 'GPT-5.5',
-          description: '',
-          isDefault: true,
-          supportedReasoningEfforts: ['medium'],
-          defaultReasoningEffort: 'medium',
-        },
-        {
-          id: 'gpt-5.4-mini',
-          model: 'gpt-5.4-mini',
-          displayName: 'GPT-5.4-Mini',
-          description: '',
-          isDefault: false,
-          supportedReasoningEfforts: ['medium'],
-          defaultReasoningEffort: 'medium',
-        },
-      ];
-    },
-  }), {
-    readAuthState: () => ({
-      authPath: '/tmp/auth.json',
-      identity: {
-        authMode: 'chatgpt',
-        accountId: 'acc_chatgpt',
-        email: 'chatgpt@example.com',
-      },
-      tokens: {
-        refreshToken: 'refresh-token',
-        accountId: 'acc_chatgpt',
-      },
-    }),
-  });
-
-  await plugin.startTurn({
-    providerProfile: makeProfile(),
-    bridgeSession: makeBridgeSession({
-      codexThreadId: 'thread-automation-1',
-    }),
-    sessionSettings: makeSessionSettings(),
-    event: {
-      platform: 'weixin',
-      externalScopeId: 'wxid_1',
-      text: 'hello',
-      metadata: {
-        codexbridge: {
-          automationJobId: 'job-1',
-        },
-      },
-    },
-    inputText: 'hello',
-  });
-
-  assert.deepEqual(calls, [
-    ['startTurn', 'gpt-5.4-mini'],
-  ]);
+test('API-key model overrides can select unlisted private models', async () => {
+  const plugin = makePlugin(() => ({}), { readAuthState: () => ({ identity: { authMode: 'api' } }) });
+  const result = await plugin.resolveModelInfo(makeProfile(), {}, 'private-deployment');
+  assert.equal(result?.model, 'private-deployment');
 });
 
 test('CodexProviderPlugin forwards onTurnStarted to the app client and returns the turn id', async () => {
