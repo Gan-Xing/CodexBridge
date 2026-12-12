@@ -6,7 +6,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import { formatPlatformScopeKey } from './contracts.js';
 import { isAgentCommandEnabled } from './command_availability.js';
-import { parseSlashCommand } from './command_parser.js';
+import { parseBridgeCommand } from './command_parser.js';
+import { commandRegistry, getCommandDefinition, renderCommandShortcuts } from './command_registry.js';
 import { NotFoundError } from './errors.js';
 import {
   buildLegacyReadOnlyCustomSettingsUpdate,
@@ -202,6 +203,8 @@ export const THREAD_COMMAND_SKILL_ACTIONS = new Set([
   'local_only',
 ] as const);
 
+type ParsedBridgeCommand = NonNullable<ReturnType<typeof parseBridgeCommand>>;
+
 type CoordinatorResponse = {
   type: 'message';
   messages: Array<{
@@ -211,7 +214,7 @@ type CoordinatorResponse = {
     caption?: string | null;
   }>;
   session: any;
-  meta?: Record<string, any>;
+  meta?: Record<string, any> & { localSessionSelected?: true };
 };
 
 type StartTurnOptions = {
@@ -1055,10 +1058,10 @@ export class BridgeCoordinator {
   }
 
   async handleInboundEventWithLocale(event, options = {}) {
-    if (!parseSlashCommand(event.text) && this.hasPendingInstructionsCapture(event)) {
+    const command = parseBridgeCommand(event.text, { weixin: event.platform === 'weixin' });
+    if (!command && this.hasPendingInstructionsCapture(event)) {
       return this.handlePendingInstructionsCapture(event);
     }
-    const command = parseSlashCommand(event.text);
     if (command) {
       return this.handleCommand(event, command, options);
     }
@@ -1287,41 +1290,50 @@ export class BridgeCoordinator {
     return { event, response: null };
   }
 
-  async handleCommand(event, command, options = {}) {
-    const commandName = normalizeCommandName(command.name);
-    if (commandName !== 'helps' && command.args.some((arg) => isHelpFlag(arg))) {
+  async handleCommand(event, command: ParsedBridgeCommand, options = {}) {
+    const commandName = command.name;
+    const invalidTurnControl = ['stop', 'retry'].includes(commandName) && (command.args.length > 0 || command.literal);
+    const unexpectedLiteral = command.literal && !command.action && getCommandDefinition(commandName)?.fixedArgs;
+    if (commandName !== 'helps' && (command.helpRequested || invalidTurnControl || unexpectedLiteral)) {
       return this.handleHelpsCommand(event, [commandName]);
     }
+    // Older handlers read subcommands from the message. Use normalized command words
+    // while retaining the original spacing and line breaks inside the argument text.
+    event = { ...event, text: '/' + commandName + (command.argumentText ? ' ' + command.argumentText : '') };
     switch (commandName) {
-      case 'help':
+      case 'cloud':
+        if (event.platform === 'weixin' && (!command.action || command.action === 'help')) {
+          return this.handleHelpsCommand(event, ['cloud']);
+        }
+        return messageResponse([this.t('coordinator.command.unavailable', { name: commandName })], this.buildScopedSessionMeta(event));
+      case 'delivery':
+        return messageResponse([this.t('coordinator.command.unavailable', { name: commandName })], this.buildScopedSessionMeta(event));
       case 'helps':
         return this.handleHelpsCommand(event, command.args);
       case 'status':
-      case 'where':
         return this.handleStatusCommand(event, command.args);
       case 'usage':
         return this.handleUsageCommand(event);
       case 'login':
         return this.handleLoginCommand(event, command.args);
       case 'new':
-        return this.handleNewCommand(event, command.args);
+        return this.handleNewCommand(event, command.argumentText);
       case 'uploads':
         return this.handleUploadsCommand(event, command.args);
       case 'assistant':
-        return this.handleAssistantCommand(event, command.args, null);
+        return this.handleAssistantCommand(event, command.args, null, command);
       case 'log':
-        return this.handleAssistantCommand(event, command.args, 'log');
+        return this.handleAssistantCommand(event, command.args, 'log', command);
       case 'todo':
-        return this.handleAssistantCommand(event, command.args, 'todo');
+        return this.handleAssistantCommand(event, command.args, 'todo', command);
       case 'remind':
-        return this.handleAssistantCommand(event, command.args, 'reminder');
+        return this.handleAssistantCommand(event, command.args, 'reminder', command);
       case 'note':
-        return this.handleAssistantCommand(event, command.args, 'note');
+        return this.handleAssistantCommand(event, command.args, 'note', command);
       case 'stop':
-      case 'interrupt':
         return this.handleStopCommand(event);
       case 'review':
-        return this.handleReviewCommand(event, command.args, options);
+        return this.handleReviewCommand(event, command, options);
       case 'agent':
         if (!isAgentCommandEnabled()) {
           return messageResponse([
@@ -1329,25 +1341,25 @@ export class BridgeCoordinator {
             this.t('coordinator.command.useHelps'),
           ], this.buildScopedSessionMeta(event));
         }
-        return this.handleAgentCommand(event, command.args);
+        return this.handleAgentCommand(event, command);
       case 'skills':
         return this.handleSkillsCommand(event, command.args);
       case 'apps':
         return this.handleAppsCommand(event, command.args);
       case 'plugins':
-        return this.handlePluginsCommand(event, command.args);
+        return this.handlePluginsCommand(event, command);
       case 'mcp':
         return this.handleMcpCommand(event, command.args);
       case 'use':
-        return this.handleUseCommand(event, command.args, options);
+        return this.handleUseCommand(event, command, options);
       case 'automation':
-        return this.handleAutomationCommand(event, command.args);
+        return this.handleAutomationCommand(event, command);
       case 'weibo':
         return this.handleWeiboCommand(event, command.args);
       case 'threads':
-        return this.handleThreadsCommand(event, command.args);
+        return this.handleThreadsCommand(event, command);
       case 'search':
-        return this.handleSearchCommand(event, command.args);
+        return this.handleSearchCommand(event, command.argumentText);
       case 'next':
         return this.handleNextThreadsCommand(event);
       case 'prev':
@@ -1385,11 +1397,11 @@ export class BridgeCoordinator {
       case 'compact':
         return this.handleCompactCommand(event, command.args);
       case 'goal':
-        return this.handleGoalCommand(event, command.args);
+        return this.handleGoalCommand(event, command);
       case 'personality':
         return this.handlePersonalityCommand(event, command.args);
       case 'instructions':
-        return this.handleInstructionsCommand(event, command.args);
+        return this.handleInstructionsCommand(event, command);
       case 'fast':
         return this.handleFastCommand(event, command.args);
       default:
@@ -1401,10 +1413,10 @@ export class BridgeCoordinator {
   }
 
   async handleHelpsCommand(event, args) {
-    const requested = normalizeHelpTarget(args[0]);
+    const requested = normalizeHelpTarget(args[0], event.platform);
     if (!requested) {
       const showGoal = await this.isCodexGoalCommandAvailable();
-      return textResponse(renderCommandCatalog(this.currentI18n, { showGoal, showCloud: event.platform === 'weixin' }), this.buildScopedSessionMeta(event));
+      return textResponse(renderCommandCatalog(this.currentI18n, { showGoal, weixin: event.platform === 'weixin' }), this.buildScopedSessionMeta(event));
     }
     if (requested === 'goal' && !(await this.isCodexGoalCommandAvailable())) {
       return messageResponse([
@@ -1412,14 +1424,17 @@ export class BridgeCoordinator {
         this.t('coordinator.goal.enableHint'),
       ], this.buildScopedSessionMeta(event));
     }
-    const spec = resolveCommandHelpSpec(requested, this.currentI18n);
+    const platformAvailable = !['cloud', 'delivery'].includes(requested) || event.platform === 'weixin';
+    const enabled = requested !== 'agent' || isAgentCommandEnabled();
+    const spec = platformAvailable && enabled && getCommandDefinition(requested)?.name === requested
+      ? getCommandHelpSpecs(this.currentI18n)[requested] : null;
     if (!spec) {
       return messageResponse([
         this.t('coordinator.command.unknown', { name: requested }),
         this.t('coordinator.command.useHelps'),
       ], this.buildScopedSessionMeta(event));
     }
-    return textResponse(renderCommandHelp(spec, this.currentI18n), this.buildScopedSessionMeta(event));
+    return textResponse(renderCommandHelp(spec, this.currentI18n, event.platform === 'weixin'), this.buildScopedSessionMeta(event));
   }
 
   async handleStatusCommand(event, args = []) {
@@ -1889,7 +1904,7 @@ export class BridgeCoordinator {
       rawInput: String(content ?? ''),
       summary: this.t('coordinator.instructions.defaultSummary.replace'),
       changes: [this.t('coordinator.instructions.defaultChange.replace')],
-      proposedContent: normalizeInstructionsDocumentContent(content),
+      proposedContent: content,
       baseContent: snapshot.content,
       normalizedBy: 'local',
     });
@@ -2073,7 +2088,7 @@ export class BridgeCoordinator {
     return renderPlatformStatusLines(event.platform, status?.data ?? null, this.currentI18n, { details });
   }
 
-  async handleNewCommand(event, args) {
+  async handleNewCommand(event, requestedCwd: string) {
     const activeResponse = await this.rejectIfActiveTurnForCommand(event, 'new');
     if (activeResponse) {
       return activeResponse;
@@ -2085,7 +2100,7 @@ export class BridgeCoordinator {
     try {
       const nextSession = await this.bridgeSessions.createDetachedSession({
         providerProfileId,
-        cwd: args.join(' ').trim() || existing?.cwd || this.resolveEventCwd(event),
+        cwd: requestedCwd || existing?.cwd || this.resolveEventCwd(event),
         initialSettings: this.buildReboundSessionSettings(existingSettings, {
           locale: this.resolveScopeLocale(scopeRef, event),
         }),
@@ -2095,11 +2110,13 @@ export class BridgeCoordinator {
         },
       });
       this.bridgeSessions.bindScopeToExistingSession(scopeRef, nextSession.id);
-      return messageResponse([
+      const response = messageResponse([
         this.t('coordinator.new.created'),
         this.t('coordinator.status.providerProfile', { id: nextSession.providerProfileId }),
         this.t('coordinator.status.codexThread', { id: nextSession.codexThreadId }),
       ], buildSessionMeta(nextSession));
+      response.meta = { localSessionSelected: true };
+      return response;
     } catch (error) {
       const detail = formatUserError(error);
       writeSequencedDebugLog('bridge-coordinator', 'new_session_failed', {
@@ -2169,20 +2186,20 @@ export class BridgeCoordinator {
     ], buildSessionMeta(session));
   }
 
-  async handleAssistantCommand(event, args, forcedType: AssistantRecordType | null = null) {
+  async handleAssistantCommand(event, args, forcedType: AssistantRecordType | null = null, command?: ParsedBridgeCommand) {
     if (!this.assistantRecords) {
       return messageResponse([this.t('coordinator.assistant.unsupported')], this.buildScopedSessionMeta(event));
     }
     const scopeRef = toScopeRef(event);
     const commandName = assistantCommandNameForType(forcedType);
-    const action = String(args[0] ?? '').trim().toLowerCase();
+    const action = command ? command.action : String(args[0] ?? '').trim().toLowerCase();
     const typeFilter = forcedType ?? null;
     const localTypeFilter = forcedType ?? 'todo';
     if (['list', 'ls', 'status'].includes(action)) {
       return this.renderAssistantList(event, localTypeFilter);
     }
     if (action === 'search') {
-      const query = args.slice(1).join(' ').trim();
+      const query = command?.bodyText ?? args.slice(1).join(' ').trim();
       if (!query) {
         return messageResponse([
           this.t('coordinator.assistant.searchUsage', { command: commandName }),
@@ -2209,18 +2226,19 @@ export class BridgeCoordinator {
       return this.handleAssistantCancelPendingCommand(event, typeFilter);
     }
     if (action === 'edit') {
-      return this.handleAssistantEditPendingCommand(event, args.slice(1), forcedType);
+      return this.handleAssistantEditPendingCommand(event, command ? [command.bodyText] : args.slice(1), forcedType);
     }
-    const rawInput = args.join(' ').trim();
+    const rawInput = command?.argumentText ?? args.join(' ').trim();
     if (!rawInput) {
       return this.renderAssistantList(event, localTypeFilter);
     }
-    const localQuery = resolveAssistantRecordLocalQueryIntent(rawInput, forcedType);
+    const literalRecord = command?.literal && !command.action;
+    const localQuery = literalRecord ? null : resolveAssistantRecordLocalQueryIntent(rawInput, forcedType);
     if (localQuery?.kind === 'list') {
       return this.renderAssistantList(event, localQuery.typeFilter);
     }
     const uploadContext = this.resolveActiveUploadContext(scopeRef);
-    if (!uploadContext.state?.active) {
+    if (!literalRecord && !uploadContext.state?.active) {
       const updateDraft = await this.buildAssistantRecordUpdateDraft(event, scopeRef, rawInput, forcedType);
       if (updateDraft) {
         this.setPendingAssistantUpdateDraft(scopeRef, updateDraft);
@@ -3305,8 +3323,9 @@ export class BridgeCoordinator {
     });
   }
 
-  async handleThreadsCommand(event, args = []) {
-    const action = String(args[0] ?? '').trim().toLowerCase();
+  async handleThreadsCommand(event, command: ParsedBridgeCommand) {
+    const args = command.args;
+    const action = command.action;
     if (action === 'confirm' || action === 'ok') {
       return this.handleThreadsConfirmCommand(event);
     }
@@ -3319,29 +3338,17 @@ export class BridgeCoordinator {
     if (action === 'pinned') {
       return this.renderThreadsHomePage(event, { includeArchived: false, onlyPinned: true });
     }
-    if (action === 'del') {
-      if (this.areExplicitThreadTargets(event, args.slice(1))) {
-        return this.handleThreadsArchiveCommand(event, args.slice(1));
-      }
-      return this.handleThreadNaturalManagementCommand(event, 'archive', args.slice(1));
-    }
-    if (action === 'delete') {
-      if (this.areExplicitThreadTargets(event, args.slice(1))) {
-        return this.handleThreadsArchiveCommand(event, args.slice(1));
-      }
-      return this.handleThreadNaturalManagementCommand(event, 'archive', args.slice(1));
-    }
     if (action === 'archive') {
       if (this.areExplicitThreadTargets(event, args.slice(1))) {
         return this.handleThreadsArchiveCommand(event, args.slice(1));
       }
-      return this.handleThreadNaturalManagementCommand(event, 'archive', args.slice(1));
+      return this.handleThreadNaturalManagementCommand(event, 'archive', command.bodyText);
     }
     if (action === 'restore') {
       if (this.areExplicitThreadTargets(event, args.slice(1))) {
         return this.handleThreadsRestoreCommand(event, args.slice(1));
       }
-      return this.handleThreadNaturalManagementCommand(event, 'restore', args.slice(1));
+      return this.handleThreadNaturalManagementCommand(event, 'restore', command.bodyText);
     }
     if (action === 'pin') {
       if (args.length === 1) {
@@ -3350,22 +3357,22 @@ export class BridgeCoordinator {
       if (this.areExplicitThreadTargets(event, args.slice(1))) {
         return this.handleThreadsPinCommand(event, args.slice(1));
       }
-      return this.handleThreadNaturalManagementCommand(event, 'pin', args.slice(1));
+      return this.handleThreadNaturalManagementCommand(event, 'pin', command.bodyText);
     }
     if (action === 'unpin') {
       if (this.areExplicitThreadTargets(event, args.slice(1))) {
         return this.handleThreadsUnpinCommand(event, args.slice(1));
       }
-      return this.handleThreadNaturalManagementCommand(event, 'unpin', args.slice(1));
+      return this.handleThreadNaturalManagementCommand(event, 'unpin', command.bodyText);
     }
-    if (action) {
-      return this.handleThreadsNaturalCommand(event, args);
+    if (command.literal && command.bodyText) return this.handleSearchCommand(event, command.bodyText);
+    if (command.argumentText) {
+      return this.handleThreadsNaturalCommand(event, command.argumentText);
     }
     return this.renderThreadsHomePage(event, { includeArchived: false, onlyPinned: false });
   }
 
-  async handleSearchCommand(event, args) {
-    const searchTerm = args.join(' ').trim();
+  async handleSearchCommand(event, searchTerm: string) {
     if (!searchTerm) {
       return messageResponse([
         this.t('coordinator.search.usage'),
@@ -3464,8 +3471,7 @@ export class BridgeCoordinator {
     ], this.buildScopedSessionMeta(event));
   }
 
-  async handleThreadsNaturalCommand(event, args: unknown[]) {
-    const userInput = compactWhitespace(args.map((value) => String(value ?? '')).join(' '));
+  async handleThreadsNaturalCommand(event, userInput: string) {
     if (!userInput) {
       return messageResponse([
         this.t('coordinator.threads.usage'),
@@ -3552,8 +3558,7 @@ export class BridgeCoordinator {
     return this.handleResolvedThreadManagementResult(event, scopeRef, providerProfile, inventory, kind, commandResult);
   }
 
-  async handleThreadNaturalManagementCommand(event, kind: ThreadCommandOperationKind, args: unknown[]) {
-    const userInput = compactWhitespace(args.map((value) => String(value ?? '')).join(' '));
+  async handleThreadNaturalManagementCommand(event, kind: ThreadCommandOperationKind, userInput: string) {
     if (!userInput) {
       const usageKey = kind === 'archive'
         ? 'coordinator.threads.delUsage'
@@ -4318,7 +4323,9 @@ export class BridgeCoordinator {
     } catch {
       // Keep /open usable even if the provider thread cannot be reopened for preview.
     }
-    return messageResponse(messages, buildSessionMeta(session));
+    const response = messageResponse(messages, buildSessionMeta(session));
+    response.meta = { localSessionSelected: true };
+    return response;
   }
 
   async handleModelsCommand(event) {
@@ -4803,18 +4810,15 @@ export class BridgeCoordinator {
     }
   }
 
-  async handleGoalCommand(event, args) {
+  async handleGoalCommand(event, command: ParsedBridgeCommand) {
     if (!(await this.isCodexGoalCommandAvailable())) {
       return messageResponse([
         this.t('coordinator.goal.unavailable'),
         this.t('coordinator.goal.enableHint'),
       ], this.buildScopedSessionMeta(event));
     }
-    const normalizedArgs = args.map((arg) => String(arg ?? '').trim()).filter(Boolean);
-    if (normalizedArgs.length === 0) {
-      return this.renderGoalStatus(event);
-    }
-    const action = normalizedArgs[0]?.toLowerCase() ?? '';
+    if (!command.argumentText) return this.renderGoalStatus(event);
+    const action = command.action;
     if (action === 'pause') {
       return this.pauseThreadGoal(event);
     }
@@ -4827,7 +4831,7 @@ export class BridgeCoordinator {
     if (action === 'show' || action === 'status') {
       return this.renderGoalStatus(event);
     }
-    return this.setThreadGoal(event, normalizedArgs.join(' '));
+    return this.setThreadGoal(event, command.bodyText);
   }
 
   async renderGoalStatus(event) {
@@ -5092,16 +5096,11 @@ export class BridgeCoordinator {
     ], buildSessionMeta(session));
   }
 
-  async handleInstructionsCommand(event, args) {
+  async handleInstructionsCommand(event, command: ParsedBridgeCommand) {
     const scopeRef = toScopeRef(event);
-    const normalizedArgs = Array.isArray(args) ? args.map((value) => String(value ?? '').trim()) : [];
-    const action = String(normalizedArgs[0] ?? '').trim().toLowerCase();
-    if (!action) {
-      return this.renderInstructionsStatus(event);
-    }
-    if (HELP_FLAG_SET.has(action)) {
-      return this.handleHelpsCommand(event, ['instructions']);
-    }
+    if (!command.argumentText) return this.renderInstructionsStatus(event);
+    const action = command.action;
+    if (command.literal && !action) return this.proposeInstructionsLiteralReplace(event, scopeRef, command.bodyText, 'set');
     if (action === 'cancel') {
       return this.cancelInstructionsEdit(event);
     }
@@ -5115,13 +5114,13 @@ export class BridgeCoordinator {
       return this.applyPendingInstructionsOperation(event, scopeRef, operation);
     }
     if (action === 'clear') {
-      if (normalizedArgs.length > 1) {
+      if (command.bodyText) {
         return this.handleHelpsCommand(event, ['instructions']);
       }
       return this.proposeInstructionsClear(event, scopeRef);
     }
     if (action === 'edit') {
-      const editInstruction = extractInstructionsEditBody(event.text);
+      const editInstruction = command.bodyText;
       if (!editInstruction) {
         this.setPendingInstructionsCapture(event);
         return messageResponse([
@@ -5135,8 +5134,8 @@ export class BridgeCoordinator {
       });
     }
     if (action === 'set') {
-      const inlineContent = extractInstructionsInlineContent(event.text);
-      if (!inlineContent) {
+      const inlineContent = command.bodyText;
+      if (!inlineContent.trim()) {
         this.setPendingInstructionsCapture(event);
         return messageResponse([
           this.t('coordinator.instructions.editArmed'),
@@ -5145,13 +5144,9 @@ export class BridgeCoordinator {
       }
       return this.proposeInstructionsLiteralReplace(event, scopeRef, inlineContent, 'set');
     }
-    const rawInput = compactWhitespace(normalizedArgs.join(' '));
-    if (!rawInput) {
-      return this.handleHelpsCommand(event, ['instructions']);
-    }
     return this.handleInstructionsNaturalCommand(event, scopeRef, {
       subcommand: 'natural',
-      userInput: rawInput,
+      userInput: command.bodyText,
     });
   }
 
@@ -6017,20 +6012,20 @@ export class BridgeCoordinator {
     return messageResponse(lines, buildActiveTurnMeta(active) ?? buildSessionMeta(session));
   }
 
-  async handleReviewCommand(event, args = [], options: StartTurnOptions = {}) {
+  async handleReviewCommand(event, command: ParsedBridgeCommand, options: StartTurnOptions = {}) {
     const activeResponse = await this.rejectIfActiveTurnForCommand(event, 'review');
     if (activeResponse) {
       return activeResponse;
     }
     const scopeRef = toScopeRef(event);
-    const parsed = parseReviewTargetArgs(args);
+    const parsed = parseReviewTargetArgs(command);
     let target: ProviderReviewTarget;
     if (parsed.status === 'ok') {
       target = parsed.target;
     } else if (parsed.status === 'missing_args') {
       return this.handleHelpsCommand(event, ['review']);
     } else {
-      const rawInput = compactWhitespace(args.join(' '));
+      const rawInput = command.bodyText;
       if (!rawInput) {
         return this.handleHelpsCommand(event, ['review']);
       }
@@ -6381,16 +6376,16 @@ export class BridgeCoordinator {
     return outputText || null;
   }
 
-  async handleAgentCommand(event, args = []) {
+  async handleAgentCommand(event, command: ParsedBridgeCommand) {
     if (!this.agentJobs) {
       return messageResponse([
         this.t('coordinator.agent.unsupported'),
       ], this.buildScopedSessionMeta(event));
     }
     const scopeRef = toScopeRef(event);
-    const normalizedArgs = Array.isArray(args) ? args.map((value) => String(value ?? '').trim()).filter(Boolean) : [];
-    const subcommand = String(normalizedArgs[0] ?? '').trim().toLowerCase();
-    if (!subcommand) {
+    const normalizedArgs = command.args;
+    const subcommand = command.action;
+    if (!command.argumentText) {
       const pendingOperation = this.getPendingAgentOperation(scopeRef);
       if (pendingOperation) {
         return this.renderAgentPendingOperationResponse(event, pendingOperation);
@@ -6398,7 +6393,7 @@ export class BridgeCoordinator {
       return this.handleAgentListCommand(event);
     }
     if (['confirm', 'c'].includes(subcommand)) {
-      return this.handleAgentConfirmCommand(event, normalizedArgs.slice(1).join(' '));
+      return this.handleAgentConfirmCommand(event, command);
     }
     if (['edit'].includes(subcommand)) {
       return this.handleAgentEditCommand(event);
@@ -6413,7 +6408,11 @@ export class BridgeCoordinator {
       return this.handleAgentShowCommand(event, normalizedArgs[1] ?? '');
     }
     if (['result', 'res'].includes(subcommand)) {
-      return this.handleAgentResultCommand(event, normalizedArgs[1] ?? '', normalizedArgs[2] ?? '');
+      const parameter = command.tailText.trim();
+      if (parameter && (command.nestedAction || !/^\d+$/u.test(parameter))) {
+        return this.handleHelpsCommand(event, ['agent']);
+      }
+      return this.handleAgentResultCommand(event, command.nestedParameters[0] ?? '', command.nestedAction ?? parameter);
     }
     if (['send', 'resend'].includes(subcommand)) {
       return this.handleAgentSendCommand(event, normalizedArgs[1] ?? '');
@@ -6431,9 +6430,9 @@ export class BridgeCoordinator {
       return this.handleAgentRenameCommand(event, normalizedArgs[1] ?? '', extractAgentRenameTitle(event.text));
     }
     if (['add'].includes(subcommand)) {
-      return this.handleAgentAddCommand(event, extractAgentAddBody(event.text), 'add');
+      return this.handleAgentAddCommand(event, command.bodyText, 'add');
     }
-    return this.handleAgentAddCommand(event, extractAgentBody(event.text), 'natural');
+    return this.handleAgentAddCommand(event, command.bodyText, command.literal ? 'add' : 'natural');
   }
 
   async handleAgentAddCommand(event, rawInput, subcommand: 'add' | 'natural' = 'natural') {
@@ -6442,7 +6441,7 @@ export class BridgeCoordinator {
       return activeResponse;
     }
     const scopeRef = toScopeRef(event);
-    const body = compactWhitespace(rawInput);
+    const body = rawInput.trim();
     if (!body) {
       return this.handleHelpsCommand(event, ['agent']);
     }
@@ -6478,7 +6477,7 @@ export class BridgeCoordinator {
     return this.renderAgentDraftResponse(event, draft);
   }
 
-  async handleAgentConfirmCommand(event, confirmSpec = '') {
+  async handleAgentConfirmCommand(event, command: ParsedBridgeCommand) {
     const activeResponse = await this.rejectIfActiveTurnForCommand(event, 'agent');
     if (activeResponse) {
       return activeResponse;
@@ -6486,8 +6485,7 @@ export class BridgeCoordinator {
     const scopeRef = toScopeRef(event);
     const operation = this.getPendingAgentOperation(scopeRef);
     if (!operation) {
-      const confirmDirective = parseAgentConfirmDirective(confirmSpec);
-      const resolved = this.resolveAgentStartConfirmation(event, confirmDirective.targetToken);
+      const resolved = this.resolveAgentStartConfirmation(event, command.nestedParameters[0]);
       if (resolved.status === 'none_pending') {
         return messageResponse([
           this.t('coordinator.agent.noStartConfirmation'),
@@ -6513,8 +6511,8 @@ export class BridgeCoordinator {
         event,
         resolved.job,
         resolved.index,
-        confirmDirective.decision,
-        confirmDirective.responseText,
+        command.nestedAction === 'reject' || command.nestedAction === 'approve' ? command.nestedAction : null,
+        command.tailText,
       );
     }
     if (operation.kind !== 'draft') {
@@ -7692,7 +7690,7 @@ export class BridgeCoordinator {
         decision === 'reject' ? 'reject' : 'approve',
       );
     } else if (isAgentMissionPausedStatus(detail.mission.status)) {
-      const normalizedResponseText = compactWhitespace(responseText);
+      const normalizedResponseText = responseText.trim() ? responseText : '';
       if (detail.pendingApproval || decision !== null) {
         updated = this.agentJobs.submitApproval(
           job.id,
@@ -7777,7 +7775,7 @@ export class BridgeCoordinator {
         this.t('coordinator.agent.notFound', { value: String(index) }),
       ], this.buildScopedSessionMeta(event));
     }
-    const normalizedResponseText = compactWhitespace(responseText);
+    const normalizedResponseText = responseText.trim() ? responseText : '';
     const lines = [
       this.t('coordinator.agent.resumeQueued'),
       this.t('coordinator.agent.title', { value: detail.mission.title }),
@@ -7812,7 +7810,7 @@ export class BridgeCoordinator {
         this.t('coordinator.agent.notFound', { value: String(index) }),
       ], this.buildScopedSessionMeta(event));
     }
-    const normalizedResponseText = compactWhitespace(responseText);
+    const normalizedResponseText = responseText.trim() ? responseText : '';
     const lines = [
       decision === 'reject'
         ? this.t('coordinator.agent.approvalRejectedQueued')
@@ -8428,9 +8426,9 @@ export class BridgeCoordinator {
     ], this.buildScopedSessionMeta(event));
   }
 
-  async handleUseCommand(event, args = [], options = {}) {
+  async handleUseCommand(event, command: ParsedBridgeCommand, options = {}) {
     const scopeRef = toScopeRef(event);
-    const normalizedArgs = Array.isArray(args) ? args.map((value) => String(value ?? '').trim()).filter(Boolean) : [];
+    const normalizedArgs = command.args;
     if (normalizedArgs.length < 2) {
       return this.handleHelpsCommand(event, ['use']);
     }
@@ -8440,6 +8438,10 @@ export class BridgeCoordinator {
     const targets: ExplicitPluginTargetHint[] = [];
     let splitIndex = 0;
     for (; splitIndex < normalizedArgs.length; splitIndex += 1) {
+      if (normalizedArgs[splitIndex] === '--') {
+        splitIndex += 1;
+        break;
+      }
       const hint = resolvePluginTargetHintFromCatalog({
         token: normalizedArgs[splitIndex],
         allPlugins: catalog.allPlugins,
@@ -8452,7 +8454,8 @@ export class BridgeCoordinator {
       }
       pushUniqueExplicitPluginTarget(targets, hint);
     }
-    const taskText = normalizedArgs.slice(splitIndex).join(' ').trim();
+    const firstTaskWord = [...command.argumentText.matchAll(/\S+/gu)][splitIndex];
+    const taskText = firstTaskWord ? command.argumentText.slice(firstTaskWord.index) : '';
     if (targets.length === 0) {
       return messageResponse([
         this.t('coordinator.plugins.notFound', { value: String(normalizedArgs[0] ?? '').trim() || '?' }),
@@ -8468,9 +8471,9 @@ export class BridgeCoordinator {
     return this.handleConversationTurn(targetedEvent, options);
   }
 
-  async handlePluginsCommand(event, args = []) {
+  async handlePluginsCommand(event, command: ParsedBridgeCommand) {
     const scopeRef = toScopeRef(event);
-    const normalizedArgs = Array.isArray(args) ? args.map((value) => String(value ?? '').trim()).filter(Boolean) : [];
+    const normalizedArgs = command.args;
     const session = this.resolveSessionForEvent(scopeRef, event);
     const providerProfile = session
       ? this.requireProviderProfile(session.providerProfileId)
@@ -8483,15 +8486,15 @@ export class BridgeCoordinator {
         ], session ? buildSessionMeta(session) : this.buildScopedSessionMeta(event));
       }
 
-      const subcommand = String(normalizedArgs[0] ?? '').trim().toLowerCase();
-      if (!subcommand || subcommand === 'default' || subcommand === 'featured') {
+      const subcommand = command.action;
+      if (!command.argumentText || subcommand === 'featured') {
         return await this.handlePluginsFeaturedCommand(event, providerProfile);
       }
       if (subcommand === 'reload') {
         return await this.handlePluginsReloadCommand(event, providerProfile);
       }
       if (subcommand === 'alias' || subcommand === 'aliases') {
-        return await this.handlePluginsAliasCommand(event, providerProfile, normalizedArgs.slice(1));
+        return await this.handlePluginsAliasCommand(event, providerProfile, command);
       }
       if (subcommand === 'list') {
         const categoryToken = String(normalizedArgs[1] ?? '').trim();
@@ -8520,15 +8523,15 @@ export class BridgeCoordinator {
     }
   }
 
-  async handlePluginsAliasCommand(event, providerProfile, args = []) {
+  async handlePluginsAliasCommand(event, providerProfile, command: ParsedBridgeCommand) {
     if (!this.pluginAliases) {
       return messageResponse([
         this.t('coordinator.plugins.aliasUnsupported'),
       ], this.buildScopedSessionMeta(event));
     }
-    const normalizedArgs = Array.isArray(args) ? args.map((value) => String(value ?? '').trim()).filter(Boolean) : [];
-    const subcommand = String(normalizedArgs[0] ?? '').trim().toLowerCase();
-    if (!subcommand) {
+    const normalizedArgs = command.tailText.match(/\S+/gu) ?? [];
+    const subcommand = command.nestedAction;
+    if (!subcommand && !normalizedArgs.length) {
       const aliases = this.listPluginAliases(event, providerProfile);
       return messageResponse(
         renderPluginAliasListLines({
@@ -8541,8 +8544,8 @@ export class BridgeCoordinator {
     if (subcommand === 'confirm') {
       return await this.handlePluginsAliasConfirmCommand(event, providerProfile);
     }
-    if (subcommand === 'clear' || subcommand === 'del' || subcommand === 'rm') {
-      const token = normalizedArgs.slice(1).join(' ');
+    if (subcommand === 'clear') {
+      const token = command.tailText.trim();
       const resolved = await this.resolvePluginSelection(event, providerProfile, token);
       if (!resolved) {
         return messageResponse([
@@ -9944,16 +9947,16 @@ export class BridgeCoordinator {
     return this.bridgeSessions.resolveScopeSession(scopeRef);
   }
 
-  async handleAutomationCommand(event, args = []) {
+  async handleAutomationCommand(event, command: ParsedBridgeCommand) {
     if (!this.automationJobs) {
       return messageResponse([
         this.t('coordinator.auto.unsupported'),
       ], this.buildScopedSessionMeta(event));
     }
     const scopeRef = toScopeRef(event);
-    const normalizedArgs = Array.isArray(args) ? args.map((value) => String(value ?? '').trim()) : [];
-    const subcommand = String(normalizedArgs[0] ?? '').trim().toLowerCase();
-    if (!subcommand) {
+    const normalizedArgs = command.args;
+    const subcommand = command.action;
+    if (!command.argumentText) {
       const pendingOperation = this.getPendingAutomationOperation(scopeRef);
       if (pendingOperation) {
         return this.renderAutomationPendingOperationResponse(event, pendingOperation);
@@ -9990,6 +9993,7 @@ export class BridgeCoordinator {
     if (['add'].includes(subcommand)) {
       return this.handleAutomationAddCommand(event);
     }
+    if (command.literal) return this.handleAutomationAddCommand(event, command.bodyText);
     return this.handleAutomationNaturalCommand(event);
   }
 
@@ -10163,17 +10167,17 @@ export class BridgeCoordinator {
     ], this.buildScopedSessionMeta(event));
   }
 
-  async handleAutomationAddCommand(event) {
+  async handleAutomationAddCommand(event, literalText?: string) {
     const activeResponse = await this.rejectIfActiveTurnForCommand(event, 'automation');
     if (activeResponse) {
       return activeResponse;
     }
     const scopeRef = toScopeRef(event);
-    const rawInput = extractAutomationAddBody(event.text);
+    const rawInput = literalText ?? extractAutomationAddBody(event.text);
     if (!rawInput) {
       return this.handleHelpsCommand(event, ['automation']);
     }
-    const parsed = parseAutomationAddSpec(event.text);
+    const parsed = literalText === undefined ? parseAutomationAddSpec(event.text) : null;
     let draft = parsed ? this.buildPendingAutomationDraft(event, scopeRef, parsed, rawInput, 'explicit') : null;
     if (!draft) {
       draft = await this.normalizeAutomationDraftFromNaturalLanguage(event, scopeRef, rawInput);
@@ -12743,28 +12747,25 @@ type ReviewTargetParseResult =
   | { status: 'missing_args' }
   | { status: 'unknown' };
 
-function parseReviewTargetArgs(args: readonly string[]): ReviewTargetParseResult {
-  if (!Array.isArray(args) || args.length === 0) {
+function parseReviewTargetArgs(command: ParsedBridgeCommand): ReviewTargetParseResult {
+  if (!command.argumentText) {
     return { status: 'ok', target: { type: 'uncommittedChanges' } };
   }
-  const action = String(args[0] ?? '').trim().toLowerCase();
-  if (!action) {
-    return { status: 'ok', target: { type: 'uncommittedChanges' } };
-  }
+  const action = command.action;
   if (action === 'base') {
-    const branch = args.slice(1).join(' ').trim();
+    const branch = command.bodyText;
     return branch
       ? { status: 'ok', target: { type: 'baseBranch', branch } }
       : { status: 'missing_args' };
   }
   if (action === 'commit') {
-    const sha = String(args[1] ?? '').trim();
+    const sha = command.args[1];
     return sha
       ? { status: 'ok', target: { type: 'commit', sha } }
       : { status: 'missing_args' };
   }
   if (action === 'custom') {
-    const instructions = compactWhitespace(args.slice(1).join(' '));
+    const instructions = command.bodyText;
     return instructions
       ? { status: 'ok', target: { type: 'custom', instructions } }
       : { status: 'missing_args' };
@@ -13019,7 +13020,8 @@ function parseReviewTargetFromSkill(value: unknown): ProviderReviewTarget | null
 }
 
 function normalizeInstructionsDocumentContent(value: unknown): string {
-  return String(value ?? '').replace(/\r\n/g, '\n').trim();
+  const content = String(value ?? '').replace(/\r\n/g, '\n');
+  return content.trim() ? content : '';
 }
 
 function normalizeInstructionsProposalKind(value: unknown): InstructionsProposalKind | null {
@@ -15228,21 +15230,10 @@ function formatAgentArtifactLine(
   return `${index + 1}. ${name}（${artifact.kind}${size}）\n${artifact.path}`;
 }
 
-function extractAgentBody(text: string): string {
-  const normalized = String(text ?? '').trim();
-  return compactWhitespace(normalized.replace(/^\/\S+\s*/u, ''));
-}
-
-function extractAgentAddBody(text: string): string {
-  const normalized = String(text ?? '').trim();
-  const match = normalized.match(/^\/\S+\s+add\s+([\s\S]+)$/iu);
-  return compactWhitespace(match?.[1] ?? '');
-}
-
 function extractAgentEditBody(text: string): string {
   const normalized = String(text ?? '').trim();
   const match = normalized.match(/^\/\S+\s+edit\s+([\s\S]+)$/iu);
-  return compactWhitespace(match?.[1] ?? '');
+  return match?.[1] ?? '';
 }
 
 function extractAgentRenameTitle(text: string): string {
@@ -15312,62 +15303,6 @@ function isAgentMissionConfirmableStatus(status: string): boolean {
     || isAgentMissionPausedStatus(status);
 }
 
-function parseAgentConfirmDirective(value: string): {
-  targetToken: string;
-  decision: 'approve' | 'reject' | null;
-  responseText: string;
-} {
-  const parts = String(value ?? '').trim().split(/\s+/u).filter(Boolean);
-  if (parts.length === 0) {
-    return {
-      targetToken: '',
-      decision: null,
-      responseText: '',
-    };
-  }
-  const first = parts[0]?.toLowerCase() ?? '';
-  if (isAgentRejectDecisionToken(first) || isAgentApproveDecisionToken(first)) {
-    return {
-      targetToken: '',
-      decision: isAgentRejectDecisionToken(first) ? 'reject' : 'approve',
-      responseText: parts.slice(1).join(' ').trim(),
-    };
-  }
-  if (parts.length === 1) {
-    return {
-      targetToken: parts[0] ?? '',
-      decision: null,
-      responseText: '',
-    };
-  }
-  const targetToken = parts.shift() ?? '';
-  let decision: 'approve' | 'reject' | null = null;
-  const next = parts[0]?.toLowerCase() ?? '';
-  if (isAgentRejectDecisionToken(next) || isAgentApproveDecisionToken(next)) {
-    decision = isAgentRejectDecisionToken(next) ? 'reject' : 'approve';
-    parts.shift();
-  }
-  return {
-    targetToken,
-    decision,
-    responseText: parts.join(' ').trim(),
-  };
-}
-
-function isAgentApproveDecisionToken(value: string): boolean {
-  return value === 'approve' || value === 'approved' || value === 'accept' || value === '确认';
-}
-
-function isAgentRejectDecisionToken(value: string): boolean {
-  return value === 'reject'
-    || value === 'rejected'
-    || value === 'decline'
-    || value === 'deny'
-    || value === '拒绝'
-    || value === '驳回'
-    || value === '不同意';
-}
-
 function resolveLatestProposedPlanChange(detail) {
   if (!Array.isArray(detail?.planChangeRequests)) {
     return null;
@@ -15417,7 +15352,7 @@ function sanitizeReviewCommandReason(reason: string, i18n: Translator): string {
 
 function parseAutomationAddSpec(text: string) {
   const input = String(text ?? '').trim();
-  const match = input.match(/^\/\S+\s+add\s+(.+)$/iu);
+  const match = input.match(/^\/\S+\s+add\s+([\s\S]+)$/iu);
   if (!match) {
     return null;
   }
@@ -15511,12 +15446,12 @@ function parseAutomationAddSpec(text: string) {
 function extractAutomationAddBody(text: string): string {
   const normalized = String(text ?? '').trim();
   const match = normalized.match(/^\/\S+\s+add\s+([\s\S]+)$/iu);
-  return compactWhitespace(match?.[1] ?? '');
+  return match?.[1] ?? '';
 }
 
 function extractAutomationNaturalBody(text: string): string {
   const normalized = String(text ?? '').trim();
-  return compactWhitespace(normalized.replace(/^\/\S+\s*/u, ''));
+  return normalized.replace(/^\/\S+\s*/u, '');
 }
 
 function buildAutomationDraftKey(scopeRef: PlatformScopeRef): string {
@@ -16699,7 +16634,7 @@ function extractAutomationRenameTitle(text: string): string {
 function extractAutomationEditBody(text: string): string {
   const normalized = String(text ?? '').trim();
   const match = normalized.match(/^\/\S+\s+edit\s+([\s\S]+)$/iu);
-  return compactWhitespace(match?.[1] ?? '');
+  return match?.[1] ?? '';
 }
 
 function resolveOverrideBridgeSessionId(event: InboundTextEvent | null | undefined): string | null {
@@ -17221,11 +17156,6 @@ function parseExplicitLocale(value) {
   return normalized;
 }
 
-function normalizeCommandName(value) {
-  const normalized = String(value ?? '').trim().toLowerCase();
-  return COMMAND_CANONICAL_NAME_MAP.get(normalized) ?? normalized;
-}
-
 function assistantCommandNameForType(type: AssistantRecordType | null): string {
   switch (type) {
     case 'log':
@@ -17579,38 +17509,24 @@ function extractEventTimezone(event: any): string | null {
   return null;
 }
 
-function normalizeHelpTarget(value) {
-  const normalized = normalizeCommandName(String(value ?? '').replace(/^\//u, ''));
-  if (!normalized) {
-    return '';
-  }
-  return isHelpFlag(normalized) ? 'helps' : normalized;
+function normalizeHelpTarget(value, platform) {
+  const token = String(value ?? '').trim().replace(/^\//u, '').toLowerCase();
+  if (isHelpFlag(token)) return 'helps';
+  const definition = getCommandDefinition(token);
+  const variant = definition?.targets.find(target => target.variant === token);
+  if (variant) return platform === 'weixin' ? variant.command : token;
+  return definition?.name ?? token;
 }
 
-function resolveCommandHelpSpec(name, i18n: Translator) {
-  const normalized = normalizeHelpTarget(name);
-  if (!normalized) {
-    return null;
-  }
-  const specs = getCommandHelpSpecs(i18n);
-  const canonical = buildCommandCanonicalNameMap(specs, HIDDEN_COMMAND_ALIASES).get(normalized) ?? null;
-  return canonical ? specs[canonical] ?? null : null;
-}
-
-function renderCommandCatalog(i18n: Translator, {
-  showGoal = true,
-  showCloud = false,
-}: {
-  showGoal?: boolean;
-  showCloud?: boolean;
-} = {}) {
+function renderCommandCatalog(i18n: Translator, { showGoal, weixin }: { showGoal: boolean; weixin: boolean }) {
   const specs = getCommandHelpSpecs(i18n);
   const lines = [
     i18n.t('coordinator.help.catalogTitle'),
     '',
   ];
-  for (const commandName of COMMAND_HELP_ORDER) {
-    if ((!showGoal && commandName === 'goal') || (!showCloud && commandName === 'cloud')) {
+  for (const { name: commandName } of commandRegistry) {
+    if ((!showGoal && commandName === 'goal') || (!weixin && ['cloud', 'delivery'].includes(commandName))
+      || (commandName === 'agent' && !isAgentCommandEnabled())) {
       continue;
     }
     const spec = specs[commandName];
@@ -17625,7 +17541,7 @@ function renderCommandCatalog(i18n: Translator, {
   return lines.join('\n');
 }
 
-function renderCommandHelp(spec, i18n: Translator) {
+function renderCommandHelp(spec: CommandHelpSpec, i18n: Translator, weixin: boolean) {
   const lines = [
     i18n.t('coordinator.help.commandLabel', { name: spec.name }),
     i18n.t('coordinator.help.summaryLabel', { summary: spec.summary }),
@@ -17638,6 +17554,7 @@ function renderCommandHelp(spec, i18n: Translator) {
   for (const usage of spec.usage) {
     lines.push(usage);
   }
+  lines.push('', i18n.t('coordinator.help.shortcutsLabel'), ...renderCommandShortcuts(spec.name, { weixin }));
   lines.push('');
   lines.push(i18n.t('coordinator.help.examplesLabel'));
   for (const example of spec.examples) {
@@ -17657,7 +17574,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   return Object.freeze({
   helps: freezeCommandHelp({
     name: 'helps',
-    aliases: ['help', 'h'],
     summary: i18n.t('coordinator.help.summary.helps'),
     usage: [
       '/helps',
@@ -17675,7 +17591,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   status: freezeCommandHelp({
     name: 'status',
-    aliases: ['where', 'st'],
     summary: i18n.t('coordinator.help.summary.status'),
     usage: [
       '/status',
@@ -17694,7 +17609,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   usage: freezeCommandHelp({
     name: 'usage',
-    aliases: ['us'],
     summary: i18n.t('coordinator.help.summary.usage'),
     usage: [
       '/usage',
@@ -17711,7 +17625,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   login: freezeCommandHelp({
     name: 'login',
-    aliases: ['lg'],
     summary: i18n.t('coordinator.help.summary.login'),
     usage: [
       '/login',
@@ -17732,7 +17645,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   stop: freezeCommandHelp({
     name: 'stop',
-    aliases: ['sp'],
     summary: i18n.t('coordinator.help.summary.stop'),
     usage: [
       '/stop',
@@ -17749,7 +17661,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   review: freezeCommandHelp({
     name: 'review',
-    aliases: ['rv'],
     summary: i18n.t('coordinator.help.summary.review'),
     usage: [
       '/review',
@@ -17769,9 +17680,22 @@ function getCommandHelpSpecs(i18n: Translator) {
       i18n.t('coordinator.help.note.review'),
     ],
   }),
+  agent: freezeCommandHelp({
+    name: 'agent',
+    summary: i18n.t('coordinator.help.summary.agent'),
+    usage: ['/agent <task>', '/agent add <task>', '/agent list', '/agent show <id>', '/agent confirm'],
+    examples: ['/ag -ls', '/ag -r 1 -f'],
+    notes: [i18n.t('coordinator.help.note.agent')],
+  }),
+  delivery: freezeCommandHelp({
+    name: 'delivery',
+    summary: i18n.t('coordinator.help.summary.delivery'),
+    usage: ['/delivery', '/delivery confirm <id>', '/delivery resend <id>', '/delivery dismiss <id>'],
+    examples: ['/dl', '/dl -r 15'],
+    notes: [i18n.t('weixin.delivery.usage')],
+  }),
   skills: freezeCommandHelp({
     name: 'skills',
-    aliases: ['sk'],
     summary: i18n.t('coordinator.help.summary.skills'),
     usage: [
       '/skills',
@@ -17796,7 +17720,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   plugins: freezeCommandHelp({
     name: 'plugins',
-    aliases: ['pg'],
     summary: i18n.t('coordinator.help.summary.plugins'),
     usage: [
       '/plugins',
@@ -17833,7 +17756,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   apps: freezeCommandHelp({
     name: 'apps',
-    aliases: ['ap'],
     summary: i18n.t('coordinator.help.summary.apps'),
     usage: [
       '/apps',
@@ -17862,7 +17784,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   mcp: freezeCommandHelp({
     name: 'mcp',
-    aliases: [],
     summary: i18n.t('coordinator.help.summary.mcp'),
     usage: [
       '/mcp',
@@ -17885,7 +17806,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   use: freezeCommandHelp({
     name: 'use',
-    aliases: [],
     summary: i18n.t('coordinator.help.summary.use'),
     usage: [
       i18n.t('coordinator.use.usage'),
@@ -17905,7 +17825,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   automation: freezeCommandHelp({
     name: 'automation',
-    aliases: ['auto'],
     summary: i18n.t('coordinator.help.summary.automation'),
     usage: [
       '/auto',
@@ -17939,7 +17858,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   weibo: freezeCommandHelp({
     name: 'weibo',
-    aliases: ['wb'],
     summary: i18n.t('coordinator.help.summary.weibo'),
     usage: [
       '/weibo',
@@ -17959,7 +17877,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   cloud: freezeCommandHelp({
     name: 'cloud',
-    aliases: [],
     summary: i18n.t('weixin.cloud.helpSummary'),
     usage: ['/cloud new <prompt>', '/cloud new --env <id> <prompt>', '/cloud list', '/cloud status',
       '/cloud result', '/cloud open <number>', '/cloud reply <prompt>', '/cloud local'],
@@ -17968,7 +17885,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   new: freezeCommandHelp({
     name: 'new',
-    aliases: ['n'],
     summary: i18n.t('coordinator.help.summary.new'),
     usage: [
       '/new',
@@ -17985,7 +17901,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   uploads: freezeCommandHelp({
     name: 'uploads',
-    aliases: ['up', 'ul'],
     summary: i18n.t('coordinator.help.summary.uploads'),
     usage: [
       '/uploads',
@@ -18003,8 +17918,7 @@ function getCommandHelpSpecs(i18n: Translator) {
     ],
   }),
   assistant: freezeCommandHelp({
-    name: 'as',
-    aliases: ['assistant'],
+    name: 'assistant',
     summary: i18n.t('coordinator.help.summary.assistant'),
     usage: [
       '/as <自然语言>',
@@ -18032,7 +17946,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   log: freezeCommandHelp({
     name: 'log',
-    aliases: [],
     summary: i18n.t('coordinator.help.summary.log'),
     usage: [
       '/log <自然语言>',
@@ -18051,7 +17964,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   todo: freezeCommandHelp({
     name: 'todo',
-    aliases: ['td'],
     summary: i18n.t('coordinator.help.summary.todo'),
     usage: [
       '/todo <自然语言>',
@@ -18071,7 +17983,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   remind: freezeCommandHelp({
     name: 'remind',
-    aliases: ['rmd'],
     summary: i18n.t('coordinator.help.summary.remind'),
     usage: [
       '/remind <自然语言>',
@@ -18094,7 +18005,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   note: freezeCommandHelp({
     name: 'note',
-    aliases: ['nt'],
     summary: i18n.t('coordinator.help.summary.note'),
     usage: [
       '/note <自然语言>',
@@ -18113,7 +18023,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   provider: freezeCommandHelp({
     name: 'provider',
-    aliases: ['pd'],
     summary: i18n.t('coordinator.help.summary.provider'),
     usage: [
       '/provider',
@@ -18130,7 +18039,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   models: freezeCommandHelp({
     name: 'models',
-    aliases: ['ms'],
     summary: i18n.t('coordinator.help.summary.models'),
     usage: [
       '/models',
@@ -18146,7 +18054,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   model: freezeCommandHelp({
     name: 'model',
-    aliases: ['m'],
     summary: i18n.t('coordinator.help.summary.model'),
     usage: [
       '/model',
@@ -18169,7 +18076,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   plan: freezeCommandHelp({
     name: 'plan',
-    aliases: ['pl'],
     summary: i18n.t('coordinator.help.summary.plan'),
     usage: [
       '/plan',
@@ -18188,7 +18094,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   experimental: freezeCommandHelp({
     name: 'experimental',
-    aliases: ['experiment', 'experiments', 'exp'],
     summary: i18n.t('coordinator.help.summary.experimental'),
     usage: [
       '/experimental',
@@ -18211,7 +18116,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   compact: freezeCommandHelp({
     name: 'compact',
-    aliases: [],
     summary: i18n.t('coordinator.help.summary.compact'),
     usage: [
       '/compact',
@@ -18226,7 +18130,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   goal: freezeCommandHelp({
     name: 'goal',
-    aliases: [],
     summary: i18n.t('coordinator.help.summary.goal'),
     usage: [
       '/goal',
@@ -18249,7 +18152,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   personality: freezeCommandHelp({
     name: 'personality',
-    aliases: ['psn'],
     summary: i18n.t('coordinator.help.summary.personality'),
     usage: [
       '/personality',
@@ -18267,7 +18169,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   instructions: freezeCommandHelp({
     name: 'instructions',
-    aliases: ['ins'],
     summary: i18n.t('coordinator.help.summary.instructions'),
     usage: [
       '/instructions',
@@ -18294,7 +18195,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   fast: freezeCommandHelp({
     name: 'fast',
-    aliases: [],
     summary: i18n.t('coordinator.help.summary.fast'),
     usage: [
       '/fast',
@@ -18311,7 +18211,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   threads: freezeCommandHelp({
     name: 'threads',
-    aliases: ['th'],
     summary: i18n.t('coordinator.help.summary.threads'),
     usage: [
       '/threads',
@@ -18354,7 +18253,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   search: freezeCommandHelp({
     name: 'search',
-    aliases: ['se'],
     summary: i18n.t('coordinator.help.summary.search'),
     usage: [
       i18n.t('coordinator.help.usage.search'),
@@ -18371,7 +18269,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   next: freezeCommandHelp({
     name: 'next',
-    aliases: ['nx'],
     summary: i18n.t('coordinator.help.summary.next'),
     usage: [
       '/next',
@@ -18387,7 +18284,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   prev: freezeCommandHelp({
     name: 'prev',
-    aliases: ['pv'],
     summary: i18n.t('coordinator.help.summary.prev'),
     usage: [
       '/prev',
@@ -18404,7 +18300,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   open: freezeCommandHelp({
     name: 'open',
-    aliases: ['o'],
     summary: i18n.t('coordinator.help.summary.open'),
     usage: [
       i18n.t('coordinator.help.usage.open'),
@@ -18420,7 +18315,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   peek: freezeCommandHelp({
     name: 'peek',
-    aliases: ['pk'],
     summary: i18n.t('coordinator.help.summary.peek'),
     usage: [
       i18n.t('coordinator.help.usage.peek'),
@@ -18436,7 +18330,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   rename: freezeCommandHelp({
     name: 'rename',
-    aliases: ['rn'],
     summary: i18n.t('coordinator.help.summary.rename'),
     usage: [
       i18n.t('coordinator.help.usage.rename'),
@@ -18452,7 +18345,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   permissions: freezeCommandHelp({
     name: 'permissions',
-    aliases: ['perm'],
     summary: i18n.t('coordinator.help.summary.permissions'),
     usage: [
       '/permissions',
@@ -18470,7 +18362,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   allow: freezeCommandHelp({
     name: 'allow',
-    aliases: ['al'],
     summary: i18n.t('coordinator.help.summary.allow'),
     usage: [
       '/allow',
@@ -18490,7 +18381,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   deny: freezeCommandHelp({
     name: 'deny',
-    aliases: ['dn'],
     summary: i18n.t('coordinator.help.summary.deny'),
     usage: [
       '/deny',
@@ -18508,7 +18398,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   reconnect: freezeCommandHelp({
     name: 'reconnect',
-    aliases: ['rc'],
     summary: i18n.t('coordinator.help.summary.reconnect'),
     usage: [
       '/reconnect',
@@ -18523,7 +18412,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   retry: freezeCommandHelp({
     name: 'retry',
-    aliases: ['rt'],
     summary: i18n.t('coordinator.help.summary.retry'),
     usage: [
       '/retry',
@@ -18540,7 +18428,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   restart: freezeCommandHelp({
     name: 'restart',
-    aliases: ['rs'],
     summary: i18n.t('coordinator.help.summary.restart'),
     usage: [
       '/restart',
@@ -18555,7 +18442,6 @@ function getCommandHelpSpecs(i18n: Translator) {
   }),
   lang: freezeCommandHelp({
     name: 'lang',
-    aliases: [],
     summary: i18n.t('coordinator.help.summary.lang'),
     usage: [
       '/lang',
@@ -18574,108 +18460,9 @@ function getCommandHelpSpecs(i18n: Translator) {
   });
 }
 
-const COMMAND_HELP_ORDER = Object.freeze([
-  'helps',
-  'status',
-  'usage',
-  'login',
-  'stop',
-  'review',
-  'skills',
-  'plugins',
-  'apps',
-  'mcp',
-  'use',
-  'automation',
-  'weibo',
-  'cloud',
-  'new',
-  'uploads',
-  'assistant',
-  'log',
-  'todo',
-  'remind',
-  'note',
-  'provider',
-  'models',
-  'model',
-  'plan',
-  'experimental',
-  'compact',
-  'goal',
-  'personality',
-  'instructions',
-  'fast',
-  'threads',
-  'search',
-  'next',
-  'prev',
-  'open',
-  'peek',
-  'rename',
-  'permissions',
-  'allow',
-  'deny',
-  'reconnect',
-  'retry',
-  'restart',
-  'lang',
-]);
-
-const HIDDEN_COMMAND_ALIASES = Object.freeze({
-  interrupt: 'stop',
-});
-
-const COMMAND_ALIAS_DEFINITIONS = Object.freeze({
-  helps: ['help', 'h'],
-  status: ['where', 'st'],
-  usage: ['us'],
-  login: ['lg'],
-  stop: ['sp'],
-  review: ['rv'],
-  skills: ['sk'],
-  plugins: ['pg'],
-  apps: ['ap'],
-  mcp: [],
-  use: [],
-  automation: ['auto'],
-  weibo: ['wb'],
-  new: ['n'],
-  uploads: ['up', 'ul'],
-  assistant: ['as'],
-  log: [],
-  todo: ['td'],
-  remind: ['rmd'],
-  note: ['nt'],
-  provider: ['pd'],
-  models: ['ms'],
-  model: ['m'],
-  plan: ['pl'],
-  experimental: ['experiment', 'experiments', 'exp'],
-  compact: [],
-  goal: [],
-  personality: ['psn'],
-  instructions: ['ins'],
-  fast: [],
-  threads: ['th'],
-  search: ['se'],
-  next: ['nx'],
-  prev: ['pv'],
-  open: ['o'],
-  peek: ['pk'],
-  rename: ['rn'],
-  permissions: ['perm'],
-  allow: ['al'],
-  deny: ['dn'],
-  reconnect: ['rc'],
-  retry: ['rt'],
-  restart: ['rs'],
-  lang: [],
-});
-
-const COMMAND_CANONICAL_NAME_MAP = buildCommandCanonicalNameMapFromAliases(COMMAND_ALIAS_DEFINITIONS, HIDDEN_COMMAND_ALIASES);
 const PLUGIN_ALIAS_RESERVED_TOKENS = new Set([
-  ...COMMAND_CANONICAL_NAME_MAP.keys(),
+  ...commandRegistry.flatMap(command => [command.name, ...command.aliases,
+    ...command.targets.flatMap(target => target.variant ? [target.variant] : [])]),
   'add',
   'alias',
   'aliases',
@@ -20347,7 +20134,7 @@ function buildResolvedPluginAliases({
   userAliases: PluginAlias[];
 }): ResolvedPluginAlias[] {
   const resolved = [] as ResolvedPluginAlias[];
-  const reserved = new Set(PLUGIN_ALIAS_RESERVED_TOKENS);
+  const reserved = new Set<string>();
   const byPluginId = new Map(plugins.map((plugin) => [plugin.id, plugin] as const));
 
   for (const alias of userAliases) {
@@ -20368,6 +20155,9 @@ function buildResolvedPluginAliases({
     });
     reserved.add(normalizedAlias);
   }
+
+  // Saved plugin targets have their own namespace (/use and @), even after a new system shortcut ships.
+  for (const token of PLUGIN_ALIAS_RESERVED_TOKENS) reserved.add(token);
 
   for (const plugin of plugins) {
     if (resolved.some((entry) => entry.pluginId === plugin.id)) {
@@ -20673,44 +20463,10 @@ async function readFileSize(filePath: string | null): Promise<number | null> {
   }
 }
 
-function buildCommandCanonicalNameMap(
-  specs: Record<string, CommandHelpSpec>,
-  hiddenAliases: Record<string, string> = {},
-) {
-  const map = new Map();
-  for (const spec of Object.values(specs)) {
-    map.set(spec.name, spec.name);
-    for (const alias of spec.aliases) {
-      map.set(alias, spec.name);
-    }
-  }
-  for (const [alias, canonical] of Object.entries(hiddenAliases)) {
-    map.set(alias, canonical);
-  }
-  return map;
-}
-
-function buildCommandCanonicalNameMapFromAliases(
-  aliases: Record<string, readonly string[]>,
-  hiddenAliases: Record<string, string> = {},
-) {
-  const map = new Map();
-  for (const [canonical, aliasList] of Object.entries(aliases)) {
-    map.set(canonical, canonical);
-    for (const alias of aliasList) {
-      map.set(alias, canonical);
-    }
-  }
-  for (const [alias, canonical] of Object.entries(hiddenAliases)) {
-    map.set(alias, canonical);
-  }
-  return map;
-}
-
-function freezeCommandHelp(spec: CommandHelpSpec): CommandHelpSpec {
+function freezeCommandHelp(spec: Omit<CommandHelpSpec, 'aliases'>): CommandHelpSpec {
   return Object.freeze({
     ...spec,
-    aliases: Object.freeze([...(spec.aliases ?? [])]),
+    aliases: getCommandDefinition(spec.name)?.aliases.filter(alias => alias !== 'interrupt') ?? [],
     usage: Object.freeze([...(spec.usage ?? [])]),
     examples: Object.freeze([...(spec.examples ?? [])]),
     notes: Object.freeze([...(spec.notes ?? [])]),
@@ -21177,23 +20933,7 @@ function buildInstructionsEditKey(event) {
   return buildInstructionsOperationKey(toScopeRef(event));
 }
 
-function extractInstructionsInlineContent(text: string) {
-  const raw = String(text ?? '');
-  const match = raw.match(/^\/(?:instructions|ins)\s+set(?:\s+|$)([\s\S]*)$/iu);
-  if (!match) {
-    return '';
-  }
-  return match[1] ?? '';
-}
 
-function extractInstructionsEditBody(text: string) {
-  const raw = String(text ?? '');
-  const match = raw.match(/^\/(?:instructions|ins)\s+edit(?:\s+|$)([\s\S]*)$/iu);
-  if (!match) {
-    return '';
-  }
-  return compactWhitespace(match[1] ?? '');
-}
 
 function renderPermissionsLines(settings, i18n: Translator) {
   const state = resolvePermissionsState(settings);

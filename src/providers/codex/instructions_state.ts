@@ -39,14 +39,14 @@ export class CodexInstructionsManager {
   }
 
   async writeInstructions(content: string): Promise<CodexInstructionsSnapshot> {
-    const normalized = String(content ?? '').trim();
-    if (!normalized) {
+    if (!content?.trim()) {
       return this.clearInstructions();
     }
-    await writeTextAtomic(this.filePath, `${normalized}\n`);
+    const text = content.endsWith('\n') ? content : content + '\n';
+    await writeTextAtomic(this.filePath, text);
     return {
       path: this.filePath,
-      content: `${normalized}\n`,
+      content: text,
       exists: true,
     };
   }
