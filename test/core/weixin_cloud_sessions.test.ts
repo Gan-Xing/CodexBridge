@@ -184,3 +184,164 @@ test('a login switch during a Cloud request cannot deliver or attribute a reply 
   setAccount('login-A');
   assert.match(await service.handle(dm('/cloud result 2')), /No successful reply/);
 });
+
+test('bare Cloud new waits across restarts and claims exactly one first text for its original login', async t => {
+  const calls: CloudTurnOptions[] = [];
+  const { service, options, setAccount } = setup(t, async o => {
+    calls.push(o);
+    return { threadId: uuid, text: 'answer' };
+  });
+  const arm = dm('/nc');
+  assert.match(service.localStatusHint(dm('/st')), /local chat/);
+  assert.equal(service.isTurn(arm), false);
+  assert.match(await service.handle(arm), /first text task/);
+  assert.match(service.localStatusHint(dm('/status details')), /first Cloud task/);
+  assert.match(await service.handle(dm('/st -c')), /first text task/);
+  assert.match(await service.handle(dm('/th -c')), /No Cloud sessions/);
+  assert.equal(await service.handle(dm('/')), null);
+  const file = dm('attachment');
+  file.metadata.weixin = { chatType: 'dm', senderId: 'alice', messageId: 'media', attachmentCount: 1 };
+  assert.match(await service.handle(file), /Attachments were not submitted/);
+  assert.equal(calls.length, 0);
+  service.close();
+  const reopened = new WeixinCloudSessions(options);
+  try {
+    setAccount('login-B');
+    assert.match(await reopened.handle(dm('sensitive first task')), /account changed/);
+    assert.match(reopened.localStatusHint(dm('/st')), /Check the login/);
+    assert.doesNotMatch(reopened.localStatusHint(dm('/st')), /#0|#1/);
+    setAccount('login-A');
+    assert.equal(await reopened.handle(dm('local text', 'bob')), null);
+    const first = dm('--env literal-env\n  first task');
+    assert.equal(reopened.isTurn(first), true);
+    assert.match(await reopened.handle(first), /Cloud #1/);
+    assert.equal(calls[0].environmentId, 'default-environment');
+    assert.equal(calls[0].prompt, first.text);
+    assert.equal(calls[0].threadId, undefined);
+    assert.match(await reopened.handle(first), /already handled/);
+    assert.match(await reopened.handle(arm), /already handled/);
+    assert.match(reopened.localStatusHint(dm('/st -d')), /Cloud #1/);
+    assert.match(await reopened.handle(dm('continue')), /Cloud #1/);
+    assert.equal(calls[1].threadId, uuid);
+    assert.match(await reopened.handle(dm('/o -l extra')), /on its own/);
+    assert.match(await reopened.handle(dm('/o -l')), /local chat/);
+    assert.match(await reopened.handle(arm), /already handled/);
+    assert.equal(await reopened.handle(dm('back here')), null);
+    assert.equal(calls.length, 2);
+  } finally { reopened.close(); }
+});
+
+test('cloud guards local stop and retry while waiting or selected, including in-flight requests', async t => {
+  let reply!: (r: {threadId: string; text: string}) => void;
+  let starts = 0;
+  let signal: AbortSignal;
+  const {service} = setup(t, o => {
+    starts++;
+    signal = o.signal!;
+    return new Promise(done => { reply = done; });
+  });
+  assert.equal(await service.handle(dm('/sp')), null);
+  assert.match(await service.handle(dm('/n -c')), /first text task/);
+  assert.match(await service.handle(dm('/sp')), /first text task.*\n.*\/sp -l/);
+  assert.match(await service.handle(dm('/retry')), /first text task.*\n.*\/rt -l/);
+  assert.equal(await service.handle(dm('/sp -l')), null);
+  assert.equal(await service.handle(dm('/retry --local')), null);
+  const running = service.handle(dm('execute first task'));
+  assert.match(await service.handle(dm('/nc')), /already in progress/);
+  assert.match(await service.handle(dm('/sp')), /awaiting Cloud reply/);
+  assert.match(await service.handle(dm('/rt')), /awaiting Cloud reply/);
+  assert.equal(signal!.aborted, false);
+  assert.equal(starts, 1);
+  reply({ threadId: uuid, text: 'finished' });
+  await running;
+  assert.match(await service.handle(dm('/rt')), /completed/);
+  assert.equal(starts, 1);
+});
+
+test('long and short Cloud verbs preserve option boundaries and leave local selection independent', async t => {
+  const calls: CloudTurnOptions[] = [];
+  const {service} = setup(t, async o => {
+    calls.push(o);
+    return {threadId: uuid, text: 'ok'};
+  });
+  assert.equal(service.prepareLocalSwitch(dm('/n')), null);
+  await service.handle(dm('/new --cloud -- --env env words\n  --help'));
+  await service.handle(dm('/cl -n -e env2 -- --help\n  -c'));
+  assert.deepEqual(calls.map(o => [o.prompt, o.environmentId]), [
+    ['--env env words\n  --help', 'default-environment'], ['--help\n  -c', 'env2'],
+  ]);
+  assert.match(await service.handle(dm('/th -c')), /Cloud #2/);
+  assert.equal(await service.handle(dm('/o 2')), null);
+  assert.equal(service.localStatusHint(dm('/st -h')), null);
+  assert.equal(service.localStatusHint(dm('/st -c')), null);
+  const oldChoice = service.prepareLocalSwitch(dm('/o 2'));
+  assert.ok(oldChoice);
+  assert.match(await service.handle(dm('/o -c 2')), /Selected Cloud #2/);
+  assert.equal(oldChoice(), false);
+  const nextChoice = service.prepareLocalSwitch(dm('/n'));
+  assert.match(await service.handle(dm('/nc')), /first text task/);
+  assert.equal(nextChoice?.(), false);
+  assert.match(await service.handle(dm('/o -c 99')), /not found/);
+  assert.match(service.localStatusHint(dm('/st')), /first Cloud task/);
+  const finalChoice = service.prepareLocalSwitch(dm('/o 2'));
+  assert.equal(finalChoice?.(), true);
+  assert.equal(finalChoice?.(), false);
+  assert.match(service.localStatusHint(dm('/st')), /local chat/);
+});
+
+test('revoked waiting access and internal events cannot start a Cloud thread or reveal its binding', async t => {
+  let starts = 0;
+  const {service, options} = setup(t, async () => {starts++;return {threadId: uuid, text:'ok'};});
+  await service.handle(dm('/nc'));
+  service.close();
+  const revoked = new WeixinCloudSessions({...options, allowedScopes: ['bob']});
+  try {
+    assert.match(await revoked.handle(dm('private')), /no Cloud access/);
+    assert.match(revoked.localStatusHint(dm('/st')), /Check the login and access/);
+    const internal = dm('scheduler input');
+    internal.metadata.codexbridge = {automationJobId: 'job'};
+    assert.equal(await revoked.handle(internal), null);
+    assert.equal(revoked.prepareLocalSwitch(internal), null);
+    assert.equal(revoked.localStatusHint({...internal, text: '/st'}), null);
+    assert.match(await revoked.handle(dm('/o -l')), /local chat/);
+    assert.equal(await revoked.handle(dm('local text')), null);
+    assert.equal(starts, 0);
+  } finally { revoked.close(); }
+});
+
+test('redelivered open and exit messages cannot override a later selection, including after restart', async t => {
+  const {service, options} = setup(t, async () => ({threadId: uuid, text: 'ready'}));
+  await service.handle(dm('/nc first task'));
+  const open = dm('/o -c 1');
+  assert.match(await service.handle(open), /Selected Cloud/);
+  const exit = dm('/open --local');
+  assert.match(await service.handle(exit), /Switched to local/);
+  assert.match(await service.handle(open), /already handled/);
+  assert.match(service.destinationHint(dm('/o 1')), /local chat/);
+  await service.handle(dm('/nc'));
+  service.close();
+  const restarted = new WeixinCloudSessions(options);
+  try {
+    assert.match(await restarted.handle(exit), /already handled/);
+    assert.match(restarted.destinationHint(dm('/n')), /first Cloud task/);
+    const localCommand = dm('/o 2');
+    assert.equal(restarted.prepareLocalSwitch(localCommand)?.(), true);
+    await restarted.handle(dm('/o -c 1'));
+    assert.equal(restarted.prepareLocalSwitch(localCommand), null);
+    assert.match(restarted.destinationHint(localCommand), /Cloud #1/);
+  } finally { restarted.close(); }
+});
+
+test('Cloud routing and error text use the current coordinator locale', async t => {
+  const {service, options} = setup(t, async () => { throw Object.assign(new Error(), {code:'timeout'}); });
+  service.close();
+  let locale: string | null = 'zh-CN';
+  const localized = new WeixinCloudSessions({...options, locale:'zh-CN', getLocale: () => locale});
+  try {
+    assert.match(localized.localStatusHint(dm('/st')), /当前文字发往本地/);
+    assert.match(await localized.handle(dm('/nc 测试')), /等待云端回复超时/);
+    assert.match(await localized.handle(dm('/st -c')), /等待云端回复超时/);
+    locale = null;
+    assert.match(localized.localStatusHint(dm('/st')), /Your next text goes to Cloud/);
+  } finally { localized.close(); }
+});
