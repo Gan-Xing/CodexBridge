@@ -729,7 +729,7 @@ function makeRuntime({
   codexInstructionsManager = null,
   codexExperimentalFeaturesManager = null,
   codexGoalManager = null,
-  codexNativeSideTaskRouter = null,
+  codexNativeSideTaskRouter = new CodexNativeApiSideTaskRouter(),
   weiboHotSearch = null,
 } = {}) {
   const openai = new FakeProviderPlugin('openai-native', { replyPrefix: 'openai' });
@@ -8088,14 +8088,20 @@ test('/review natural language can reject execution requests and avoids starting
     return originalStartTurn(params);
   };
 
-  const result = await runtime.services.bridgeCoordinator.handleInboundEvent({
-    platform: 'weixin',
-    externalScopeId: 'wx-user-review-reject-1',
-    text: '/review 顺手把发现的问题也修了',
-  });
-
+  for (const [enabled, expectedHint] of [
+    ['1', /应该使用 \/agent/],
+    ['0', /请直接用普通消息/],
+  ] as const) {
+    await withEnvOverride('CODEXBRIDGE_ENABLE_AGENT_COMMAND', enabled, async () => {
+      const result = await runtime.services.bridgeCoordinator.handleInboundEvent({
+        platform: 'weixin',
+        externalScopeId: 'wx-user-review-reject-1',
+        text: '/review 顺手把发现的问题也修了',
+      });
+      assert.match(result.messages[0]?.text ?? '', expectedHint);
+    });
+  }
   assert.equal(openai.startReviewCalls.length, 0);
-  assert.match(result.messages[0]?.text ?? '', /应该使用 \/agent/);
 });
 
 // /agent is frozen and hidden in production. Keep legacy integration tests
