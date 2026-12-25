@@ -627,16 +627,19 @@ export class CodexAppClient extends EventEmitter {
         await this.request('thread/settings/update', {
           threadId, approvalsReviewer: expected,
         }, { timeoutMs: 15_000 });
-        if (this.threadReviewers.get(threadId) !== expected) {
-          // New threads have no resumable rollout until their first turn.
-          await this.waitForReviewerNotification(threadId, expected);
-        }
-        if (this.threadReviewers.get(threadId) !== expected) await this.resumeThread({ threadId });
+        const needsConfirmation = () => this.threadReviewers.has(threadId)
+          && this.threadReviewers.get(threadId) !== expected;
+        // New threads have no resumable rollout until their first turn.
+        if (needsConfirmation()) await this.waitForReviewerNotification(threadId, expected);
+        // A close, archive or disconnect invalidates the pending check. Do not
+        // reopen a thread the user has just closed to read its settings back.
+        if (needsConfirmation()) await this.resumeThread({ threadId });
         if (this.threadReviewers.get(threadId) === expected) return;
       } catch {
-        this.threadReviewers.delete(threadId);
+        // Transport and policy errors can contain private data. Fail closed below.
       }
     }
+    this.threadReviewers.delete(threadId);
     throw Object.assign(new Error('Codex could not confirm the requested approval reviewer. No prompt was sent.'), {
       code: 'CODEX_REVIEWER_UNCONFIRMED',
     });
@@ -650,7 +653,7 @@ export class CodexAppClient extends EventEmitter {
         resolve();
       };
       const onNotification = () => {
-        if (this.threadReviewers.get(threadId) === expected) finish();
+        if (!this.threadReviewers.has(threadId) || this.threadReviewers.get(threadId) === expected) finish();
       };
       const timer = setTimeout(finish, 250);
       this.on('notification', onNotification);
@@ -2999,7 +3002,7 @@ function mapThreadGoal(raw: any): ProviderThreadGoal | null {
   return {
     threadId: String(raw.threadId ?? raw.thread_id ?? ''),
     objective,
-    status: normalizeNullableString(raw.status) ?? 'unknown',
+    status: typeof raw.status === 'string' && raw.status.trim() ? raw.status.trim() : 'unknown',
     tokenBudget: Number.isFinite(raw.tokenBudget) ? Number(raw.tokenBudget) : null,
     tokensUsed: Number.isFinite(raw.tokensUsed) ? Number(raw.tokensUsed) : null,
     timeUsedSeconds: Number.isFinite(raw.timeUsedSeconds) ? Number(raw.timeUsedSeconds) : null,

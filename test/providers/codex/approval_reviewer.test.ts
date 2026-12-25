@@ -118,3 +118,32 @@ test('turns without an explicit reviewer do not override or probe reviewer setti
   assert.deepEqual(calls.map(c => c.method), ['turn/start']);
   assert.equal('approvalsReviewer' in submitted()[0], false);
 });
+
+test('closing a thread or disconnecting during verification never resumes it to submit the prompt', async () => {
+  for (const scenario of ['disconnect', 'thread/closed', 'thread/archived']) {
+    const { client, server, reviewers, turn, calls, submitted } = reviewerFixture();
+    await client.startThread({ approvalsReviewer: 'auto_review' });
+    server.update = async (threadId, reviewer) => {
+      reviewers.set(threadId, reviewer);
+      if (scenario === 'disconnect') await client.stop();
+      else client.handleMessage(JSON.stringify({ method: scenario, params: { threadId } }));
+    };
+    await assert.rejects(turn('user'), { code: 'CODEX_REVIEWER_UNCONFIRMED' });
+    assert.deepEqual(calls.map(call => call.method), ['thread/start', 'thread/settings/update']);
+    assert.equal(submitted().length, 0);
+  }
+});
+
+test('a subsequent explicit request can recover from missing or malformed reviewer evidence', async () => {
+  const { client, reviewers, turn, submitted } = reviewerFixture();
+  await client.startThread({ approvalsReviewer: 'user' });
+  client.handleMessage(JSON.stringify({
+    method: 'thread/settings/updated',
+    params: { threadId: 't', threadSettings: { approvalsReviewer: ['user'] } },
+  }));
+  await assert.rejects(turn('user'), { code: 'CODEX_REVIEWER_UNCONFIRMED' });
+  assert.equal(submitted().length, 0);
+  reviewers.set('t', 'user');
+  await turn('user');
+  assert.equal(submitted().length, 1);
+});

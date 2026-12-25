@@ -13226,10 +13226,10 @@ test('/permissions shows official four-mode access settings and updates the mode
     text: '/permissions',
   });
 
-  assert.equal(statusBefore.messages[0]?.text ?? '', '当前权限模式：请求批准');
+  assert.equal(statusBefore.messages[0]?.text ?? '', '已选权限模式：请求批准');
   assert.equal(statusBefore.messages[1]?.text ?? '', '审批策略：on-request');
   assert.equal(statusBefore.messages[2]?.text ?? '', '沙箱模式：workspace-write');
-  assert.equal(statusBefore.messages[3]?.text ?? '', '审查人：user');
+  assert.equal(statusBefore.messages[3]?.text ?? '', '审查人设置：user');
   assert.equal(statusBefore.messages[5]?.text ?? '', '可选命令：');
   assert.equal(statusBefore.messages[6]?.text ?? '', '- /permissions default-permissions');
   assert.equal(statusBefore.messages[7]?.text ?? '', '- /permissions auto-review');
@@ -13239,7 +13239,7 @@ test('/permissions shows official four-mode access settings and updates the mode
   assert.equal(statusBefore.messages[12]?.text ?? '', '- default-permissions：工作区可写，越界时请求批准');
   assert.equal(statusBefore.messages[13]?.text ?? '', '- auto-review：工作区可写，由审查代理处理合格审批');
   assert.equal(statusBefore.messages[14]?.text ?? '', '- full-access：不审批 + 完全访问');
-  assert.equal(statusBefore.messages[15]?.text ?? '', '- custom：使用本地 config.toml 配置');
+  assert.equal(statusBefore.messages[15]?.text ?? '', '- custom：沿用 Codex 线程或本地配置');
 
   const updated = await runtime.services.bridgeCoordinator.handleInboundEvent({
     platform: 'weixin',
@@ -13247,10 +13247,10 @@ test('/permissions shows official four-mode access settings and updates the mode
     text: '/permissions full-access',
   });
 
-  assert.equal(updated.messages[0]?.text ?? '', '已切换权限模式：完全访问权限');
+  assert.equal(updated.messages[0]?.text ?? '', '已保存权限模式：完全访问权限');
   assert.equal(updated.messages[1]?.text ?? '', '审批策略：never');
   assert.equal(updated.messages[2]?.text ?? '', '沙箱模式：danger-full-access');
-  assert.equal(updated.messages[3]?.text ?? '', '审查人：不适用');
+  assert.equal(updated.messages[3]?.text ?? '', '审查人设置：不适用');
   assert.equal(updated.messages[4]?.text ?? '', '下一轮生效。');
 
   await runtime.services.bridgeCoordinator.handleInboundEvent({
@@ -13298,8 +13298,8 @@ test('/permissions supports auto-review and custom official modes', async () => 
     externalScopeId: 'wx-user-1',
     text: '/permissions auto-review',
   });
-  assert.equal(autoReview.messages[0]?.text ?? '', '已切换权限模式：替我审批');
-  assert.equal(autoReview.messages[3]?.text ?? '', '审查人：auto_review');
+  assert.equal(autoReview.messages[0]?.text ?? '', '已保存权限模式：替我审批');
+  assert.equal(autoReview.messages[3]?.text ?? '', '审查人设置：auto_review');
   assert.match(autoReview.messages[4]?.text ?? '', /待确认/);
 
   await runtime.services.bridgeCoordinator.handleInboundEvent({
@@ -13316,10 +13316,10 @@ test('/permissions supports auto-review and custom official modes', async () => 
     externalScopeId: 'wx-user-1',
     text: '/permissions custom',
   });
-  assert.equal(custom.messages[0]?.text ?? '', '已切换权限模式：自定义 (config.toml)');
-  assert.equal(custom.messages[1]?.text ?? '', '审批策略：由配置文件决定');
-  assert.equal(custom.messages[2]?.text ?? '', '沙箱模式：由配置文件决定');
-  assert.equal(custom.messages[3]?.text ?? '', '审查人：由配置文件决定');
+  assert.equal(custom.messages[0]?.text ?? '', '已保存权限模式：自定义 (config.toml)');
+  assert.equal(custom.messages[1]?.text ?? '', '审批策略：沿用 Codex 线程或配置');
+  assert.equal(custom.messages[2]?.text ?? '', '沙箱模式：沿用 Codex 线程或配置');
+  assert.equal(custom.messages[3]?.text ?? '', '审查人设置：沿用 Codex 线程或配置');
 });
 
 test('/new preserves explicit reviewer intent while a fresh scope starts with manual review', async () => {

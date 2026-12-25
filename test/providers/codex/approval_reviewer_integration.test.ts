@@ -5,7 +5,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { buildCodexPermissionRuntimeOverrides, buildPermissionsSettingsUpdate } from '../../../src/core/permissions_mode.js';
+import { createCodexBridgeRuntime } from '../../../src/runtime/bootstrap.js';
+import { OpenAINativeProviderPlugin } from '../../../src/providers/openai_native/plugin.js';
 import { CodexAppClient } from '../../../src/providers/codex/app_client.js';
 import { directCodexCommand } from '../../../src/providers/codex/cli_command.js';
 
@@ -70,26 +71,38 @@ for (const transport of ['stdio', 'websocket'] as const) {
     try {
       await client.start();
       t.diagnostic('app-server ' + client.runningVersion);
-      const manual = buildCodexPermissionRuntimeOverrides(buildPermissionsSettingsUpdate('default-permissions'));
-      const automatic = buildCodexPermissionRuntimeOverrides(buildPermissionsSettingsUpdate('auto-review'));
+      const provider = new OpenAINativeProviderPlugin({ clientFactory: () => client, readAuthState: () => null });
+      const runtime = createCodexBridgeRuntime({
+        defaultCwd: home, locale: 'en', defaultProviderProfileId: 'openai-default', providerPlugins: [provider],
+        providerProfiles: [{
+          id: 'openai-default', providerKind: 'openai-native', displayName: 'Test',
+          config: { cliBin: command.bin, defaultModel: 'gpt-5.4' }, createdAt: 0, updatedAt: 0,
+        }],
+      });
+      const dispatch = (text: string) => runtime.services.bridgeCoordinator.handleInboundEvent({
+        platform: 'weixin', externalScopeId: 'test-dm', text, cwd: home,
+      });
+      const manual = 'default-permissions', automatic = 'auto-review';
       for (const [first, second] of [[manual, automatic], [automatic, manual]]) {
-        const { threadId } = await client.startThread({ cwd: home, ...first });
-        const send = async (expected: typeof manual) => {
-          const result = await client.startTurn({
-            threadId, cwd: home, model: 'gpt-5.4', inputText: 'Reply with fixture-ok', ...expected, timeoutMs: 8000,
-          });
-          assert.equal(result.outputText, 'fixture-ok');
+        if (first === automatic) await dispatch('/perm auto-review');
+        const { session } = await dispatch('/new');
+        const threadId = session.codexThreadId;
+        const send = async (mode: string, change = true) => {
+          if (change) await dispatch('/perm ' + mode);
+          const result = await dispatch('Reply with fixture-ok');
+          assert.equal(result.messages[0]?.text, 'fixture-ok', result.meta?.codexTurn?.errorMessage);
+          assert.equal(result.session.codexThreadId, threadId);
           const state = await client.resumeThread({ threadId }) as {
             approvalsReviewer: string; approvalPolicy: string; sandbox: { type: string };
           };
-          assert.equal(state.approvalsReviewer, expected.approvalsReviewer);
+          assert.equal(state.approvalsReviewer, mode === manual ? 'user' : 'auto_review');
           assert.equal(state.approvalPolicy, 'on-request');
           assert.equal(state.sandbox.type, 'workspaceWrite');
         };
         await send(second); // No history yet
         await send(first);
         await send(second);
-        await send(second); // Unchanged
+        await send(second, false); // Unchanged
         await client.stop();
         await client.start();
         await send(first); // Cold resume

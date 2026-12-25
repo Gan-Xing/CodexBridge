@@ -9,9 +9,11 @@ import type { CodexTurnInput } from '../../../src/providers/codex/app_client.js'
 
 test('CodexAppClient does not invent an active state for an incomplete thread goal', async () => {
   const client = new CodexAppClient({ codexCliBin: 'codex' });
-  client.request = async () => ({ goal: { threadId: 'thread-1', objective: 'test' } });
-  assert.equal((await client.getThreadGoal('thread-1'))?.status, 'unknown');
-  assert.equal((await client.setThreadGoal({ threadId: 'thread-1', status: 'active' }))?.status, 'unknown');
+  for (const status of [undefined, null, '  ', ['active']]) {
+    client.request = async () => ({ goal: { threadId: 'thread-1', objective: 'test', status } });
+    assert.equal((await client.getThreadGoal('thread-1'))?.status, 'unknown');
+    assert.equal((await client.setThreadGoal({ threadId: 'thread-1', status: 'active' }))?.status, 'unknown');
+  }
 });
 
 function expectedProviderNativeImageArtifact(imagePath: string, sizeBytes: number) {
