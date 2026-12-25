@@ -206,7 +206,14 @@ Anyone who can message the bot privately can sign in to their own Codex account.
 | `/th -c -nx` or `/th -c -pv` | Shows the next or previous page of the Cloud directory. |
 | `/o -c 2` | Opens the thread labelled **Cloud #2**. Send a message to continue that thread from WeChat. |
 | `/nc` or `/nc Summarize this repository` | Starts a new Cloud conversation with your next message or with the supplied task. |
+| `/nc -i` or `/cl -q -i` | Prepares a new or resumed task with screenshots. Send the images and a prompt, check the destination, then send `/cl -ok <code>` within five minutes. |
+| `/st -c` or `/cl -x` | Reviews or cancels the pending screenshot submission. |
+| `/ms -c` or `/m -c` | Lists available Cloud models or reads the selected thread's saved settings. |
+| `/nc -m <model> -r <effort> <task>` | Starts a new Cloud thread with the chosen model and reasoning effort. |
+| `/cl -q -r <effort> <task>` | Updates reasoning effort on a follow-up. Cloud retains the setting for that thread. |
 | `/st` or `/o -l` | Shows where your next message will go, or switches it back to the local conversation. |
+
+[Cloud screenshots](docs/usage/weixin-slash-commands.md#send-screenshots-to-cloud) support up to four static PNG or JPEG images. Remove sensitive details before sending them. For [Cloud model selection](docs/usage/weixin-slash-commands.md#choose-a-cloud-model-and-reasoning-effort), choose a model from your own account's catalog. Changing models requires a new Cloud thread.
 
 After changing Codex versions, run the check under the same account and environment as the service.
 
@@ -215,7 +222,7 @@ After changing Codex versions, run the check under the same account and environm
 | `npm run codex:check -- --local` | Local app-server, explicit approval reviewer selection, readback and switching |
 | `npm run codex:check` | All local checks plus device login and Cloud execution, resume and environment selection |
 
-The check reads version and help output and exports the installed CLI’s app-server schema to a temporary directory. It cleans up the export without starting a thread. The optional `protocol.goals` field reports RPC availability. Use `/experimental list` in WeChat to check whether goals are enabled.
+The check reads version and help output and exports the installed CLI’s app-server schema to a temporary directory. It cleans up the export without starting a thread. The optional `cloudImages`, `cloudResumeImages`, `cloudModel`, `cloudEffort` and `cloudResumeEffort` fields report the available CLI flags. The optional `protocol.goals` field reports RPC availability. Use `/experimental list` in WeChat to check whether goals are enabled.
 
 A nonzero exit lists the capabilities that could not be verified. Check `CODEX_REAL_BIN` and restart the bridge if you changed the executable path. The service keeps the running local backend during an idle upgrade if the candidate fails reviewer, version or model checks. Account login, policy and repository access still need separate verification.
 

@@ -5,7 +5,7 @@ import http2 from 'node:http2';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { CloudDirectoryError, listCloudThreads } from '../../../src/providers/codex/cloud_directory.js';
+import { CloudDirectoryError, listCloudThreads, listCloudModels, readCloudThreadSettings } from '../../../src/providers/codex/cloud_directory.js';
 
 const id = 'c4091211-025b-4e43-9b4e-39381ca4911e';
 const account = 'account-for-tests';
@@ -169,4 +169,76 @@ test('an abort interrupts a pending request and releases its HTTP/2 session', as
   const conn = mockConnection(t, () => controller.abort());
   await assert.rejects(listCloudThreads({ ...opts, signal: controller.signal }), errorCode('interrupted'));
   assert.equal(conn.closes(), 1);
+});
+
+test('reads only the exact stored UUID, model and effort without attaching or returning a transcript', async t => {
+  const opts = login(t);
+  const result = mockConnection(t, ({ stream, headers, payload }, call) => {
+    assert.equal(headers[':method'], 'POST');
+    assert.equal(headers[':path'], '/oaiproto.codex_app_server_backend.ThreadService/ReadThread');
+    assert.equal(headers['chatgpt-account-id'], account);
+    assert.deepEqual(payload, frame(bytes(1, id)));
+    finish(stream, frame(bytes(1, Buffer.concat([
+      bytes(14, call === 2 ? '00000000-0000-4000-8000-000000000001' : id),
+      bytes(15, 'test-model'), bytes(17, 'private title'), bytes(21, 'private preview'),
+      bytes(23, call === 3 ? 'high\n/unsafe' : 'high'),
+    ]))));
+  });
+  const read = () => readCloudThreadSettings({ ...opts, threadId: id });
+  assert.deepEqual(await read(), { model: 'test-model', effort: 'high' });
+  await assert.rejects(read(), errorCode('protocol'));
+  await assert.rejects(read(), errorCode('protocol'));
+  await assert.rejects(readCloudThreadSettings({ ...opts, threadId: '../unknown' }), errorCode('input'));
+  assert.equal(result.calls(), 3);
+});
+
+const model = {
+  model: 'model-test', id: 'opaque', hidden: false, isDefault: true,
+  defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+  inputModalities: ['text', 'image'], description: 'never display this',
+};
+function jsonPage(stream: EventEmitter, body: unknown) {
+  stream.emit('response', { ':status': 200, 'content-type': 'application/json; charset=utf-8' });
+  stream.emit('data', Buffer.from(JSON.stringify(body)));
+  stream.emit('end');
+}
+test('Cloud model discovery follows bounded opaque cursors on the login origin and omits hidden models', async t => {
+  const opts = login(t);
+  const result = mockConnection(t, ({ stream, headers, payload }, call) => {
+    assert.equal(headers[':method'], 'GET');
+    assert.equal(headers['chatgpt-account-id'], account);
+    assert.equal(headers.authorization, 'Bearer fixture-access');
+    assert.equal(payload, undefined);
+    const url = new URL(headers[':path'], origin);
+    assert.equal(url.origin, origin);
+    assert.equal(url.pathname, '/v2/models');
+    assert.equal(url.searchParams.get('includeHidden'), 'false');
+    assert.equal(url.searchParams.get('cursor'), call === 1 ? null : 'x&y?#');
+    if (call === 1) jsonPage(stream, { data: [model, { ...model, model: 'private', hidden: true }], nextCursor: 'x&y?#' });
+    else jsonPage(stream, { data: [{ ...model, model: 'text-only', isDefault: false, inputModalities: ['text'] }] });
+  });
+  assert.deepEqual(await listCloudModels(opts), [
+    { model: 'model-test', isDefault: true, efforts: ['medium', 'high'], images: true },
+    { model: 'text-only', isDefault: false, efforts: ['medium', 'high'], images: false },
+  ]);
+  assert.equal(result.calls(), 2);
+  assert.equal(result.closes(), 2);
+});
+
+test('catalog refuses redirects, repeated cursors, malformed IDs, oversized data and changed identities', async t => {
+  const opts = login(t);
+  const result = mockConnection(t, ({ stream }, call) => {
+    if (call === 1) stream.emit('response', { ':status': 302, location: 'https://invalid.example' });
+    if (call === 2 || call === 3) jsonPage(stream, { data: [], nextCursor: 'duplicate' });
+    if (call === 4) jsonPage(stream, { data: [{ ...model, model: 'wrong\n/cl -ok 12345678' }] });
+    if (call === 5) jsonPage(stream, { data: [], private: 'x'.repeat(1024 * 1024) });
+    if (call === 6) {
+      opts.save('next-token', account, 'another@example.invalid');
+      jsonPage(stream, { data: [model] });
+    }
+  });
+  for (const code of ['network', 'protocol', 'protocol', 'protocol', 'auth']) {
+    await assert.rejects(listCloudModels(opts), errorCode(code));
+  }
+  assert.equal(result.calls(), 6);
 });

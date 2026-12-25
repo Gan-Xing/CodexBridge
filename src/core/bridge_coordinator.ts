@@ -17684,6 +17684,8 @@ function renderCommandHelp(spec: CommandHelpSpec, i18n: Translator, weixin: bool
     lines.push(example);
   }
   const notes = [...spec.notes];
+  if (weixin && ['cloud', 'model', 'models'].includes(spec.name)) notes.push(i18n.t('weixin.cloud.modelNote'));
+  if (weixin && ['cloud', 'new'].includes(spec.name)) notes.push(i18n.t('weixin.cloud.imageNote'));
   if (weixin && ['threads', 'cloud', 'open'].includes(spec.name)) notes.push(i18n.t('weixin.cloud.directoryNote'));
   if (weixin && ['login', 'cloud'].includes(spec.name)) notes.push(i18n.t('weixin.cloud.personalLoginNote'));
   if (notes.length) lines.push('', i18n.t('coordinator.help.notesLabel'), ...notes);
@@ -18014,7 +18016,9 @@ function getCommandHelpSpecs(i18n: Translator, weixin: boolean) {
     name: 'cloud',
     summary: i18n.t('weixin.cloud.helpSummary'),
     usage: ['/login --cloud', '/cloud new <prompt>', '/cloud new --env <id> <prompt>', '/cloud list', '/cloud status',
-      '/cloud result', '/cloud open <number>', '/cloud reply <prompt>', '/cloud local'],
+      '/cloud result', '/cloud open <number>', '/cloud reply <prompt>', '/cloud local',
+      '/nc -i [prompt]', '/cloud confirm <code>', '/cloud cancel', '/ms -c', '/m -c',
+      '/nc -m <model> [-r <effort>] <task>', '/cl -q -r <effort> <task>'],
     examples: [i18n.t('weixin.cloud.helpExample'), '/cloud open 1', '/cloud local'],
     notes: [i18n.t('weixin.cloud.helpNote')],
   }),

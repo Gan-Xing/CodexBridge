@@ -71,7 +71,11 @@ const records = [
   action('archive', '-d', 'delete', 'del'), confirm, edit, cancel,
 ];
 export const cloudEnvironmentOption: BridgeCommandOption = { name: '--env', shortcut: '-e', parameter: '<id>' };
-const cloudNew = { ...textAction('new', '-n'), options: [cloudEnvironmentOption] };
+const cloudImageOption: BridgeCommandOption = { name: '--image', shortcut: '-i', parameter: '' };
+const cloudModelOption: BridgeCommandOption = { name: '--model', shortcut: '-m', parameter: '<model>' };
+const cloudEffortOption: BridgeCommandOption = { name: '--effort', shortcut: '-r', parameter: '<level>' };
+const cloudNew = { ...textAction('new', '-n'), options: [cloudEnvironmentOption, cloudModelOption, cloudEffortOption, cloudImageOption] };
+const cloudReply = { ...textAction('reply', '-q'), options: [cloudEffortOption, cloudImageOption] };
 const cloudList = { ...list, children: [action('next', '-nx'), action('prev', '-pv')] };
 const cloudLogin = { ...action('login', '-lg'), children: [action('status', '-s'), cancel, action('logout', '-out')] };
 const agentConfirm: BridgeCommandAction = {
@@ -97,7 +101,7 @@ export const commandRegistry: readonly BridgeCommandDefinition[] = [
   fixedCommand('open', 'o', [], [], [cloud('open'), local('cloud', 'local')]),
   fixedCommand('status', 'st', [action('details', '-d', 'detail', 'full', '--details')], ['where'], [cloud('status')]),
   command('cloud', 'cl', [action('help', '-h'), cloudLogin, cloudNew, cloudList, action('open', '-o'), action('status', '-s'),
-    action('result', '-r'), textAction('reply', '-q'), action('local', '-b', 'exit')]),
+    action('result', '-r'), cloudReply, action('models', '-ms'), action('model', '-m'), confirm, cancel, action('local', '-b', 'exit')]),
   fixedCommand('stop', 'sp', [], ['interrupt'], [local('stop')]),
   command('steer', 'su', [], ['补充']),
   command('answer', 'an', [], ['回答']),
@@ -115,8 +119,8 @@ export const commandRegistry: readonly BridgeCommandDefinition[] = [
   fixedCommand('reconnect', 'rc'),
   fixedCommand('restart', 'rs'),
   fixedCommand('provider', 'pd'),
-  fixedCommand('models', 'ms'),
-  fixedCommand('model', 'm', [action('default', '-d', 'reset')]),
+  fixedCommand('models', 'ms', [], [], [cloud('models')]),
+  fixedCommand('model', 'm', [action('default', '-d', 'reset')], [], [cloud('model')]),
   fixedCommand('personality', 'psn'),
   command('instructions', 'ins', [textAction('set', '-s'), edit, action('clear', '-d'), confirm, cancel]),
   fixedCommand('fast', 'f', toggle),
@@ -228,7 +232,8 @@ export function renderCommandShortcuts(nameOrAlias: string, options: { weixin?: 
       const variant = commandRegistry.flatMap(owner => owner.targets)
         .find(target => target.command === item.name && target.action === sub.name && target.variant)?.variant;
       const short = variant ? '/' + variant : `/${item.shortcut} ${sub.shortcut}`;
-      lines.push(`/${item.name} ${sub.name} ${option.name} ${option.parameter} → ${short} ${option.shortcut} ${option.parameter}`);
+      const parameter = option.parameter ? ' ' + option.parameter : '';
+      lines.push(`/${item.name} ${sub.name} ${option.name}${parameter} → ${short} ${option.shortcut}${parameter}`);
     }
   }
   return lines;
