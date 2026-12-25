@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { cloudLoginEnv, readCloudIdentity } from '../../../src/providers/codex/cloud_identity.js';
-import { CloudTurnError, runCloudTurn } from '../../../src/providers/codex/cloud_exec.js';
+import { checkCodexCli, CloudTurnError, runCloudTurn } from '../../../src/providers/codex/cloud_exec.js';
 
 const threadId = '12345678-1234-1234-1234-123456789012';
 
@@ -57,6 +57,8 @@ test('never accepts a partial or failed Cloud turn as a successful reply', async
     ['missing completion', "log({type:'thread.started',thread_id:threadId});log({type:'item.completed',item:{type:'agent_message',text:'partial'}})", 'protocol'],
     ['approval', "console.error('Cloud thread is waiting for approval or user input. secret-value');process.exitCode=1", 'needs_input'],
     ['authentication', "log({type:'turn.failed',error:{message:'401 Unauthorized: secret-value'}})", 'auth'],
+    ['old CLI', `console.error("error: unexpected argument '--cloud' found secret-value");process.exitCode=2`, 'unsupported_cli'],
+    ['missing env option', "console.error('unknown option --env secret-value');process.exitCode=2", 'unsupported_cli'],
     ['wrong environment', "console.error('Cloud environment not found: secret-value');process.exitCode=1", 'environment'],
     ['bounded event', "process.stdout.write('x'.repeat(4*1024*1024+1))", 'output_limit'],
   ] as const;
@@ -172,4 +174,27 @@ test('members without email require a stable user claim in addition to the works
   assert.ok(member);
   writeLogin({'https://api.openai.com/auth': {chatgpt_user_id:'member-2'}});
   assert.notEqual(readCloudIdentity(opts.authPath), member);
+});
+
+test('CLI check uses only help and version flags and detects missing Cloud support independently', async t => {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), 'codex cli check '));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const bin = path.join(cwd, 'mock.cjs');
+  for (const cloud of [true, false]) {
+    writeFileSync(bin, `
+      const help = {
+        '--version': 'codex-cli 0.180.0',
+        'app-server --help': '--listen',
+        'login --help': '--device-auth',
+        'exec --help': 'resume --json --environment ${cloud ? '--cloud --env' : ''}',
+      };
+      const key = process.argv.slice(2).join(' ');
+      if (!(key in help)) process.exit(1);
+      console.log(help[key]);
+    `);
+    assert.deepEqual(await checkCodexCli(bin), {
+      version: '0.180.0', appServer: true, deviceLogin: true, cloud, cloudEnvironment: cloud,
+    });
+  }
+  assert.equal((await checkCodexCli(path.join(cwd, 'missing'))).version, null);
 });

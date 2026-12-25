@@ -81,6 +81,8 @@ test('sends only authenticated ListThreads to the fixed TLS origin, with all ori
   const record = Buffer.concat([
     bytes(14, id), bytes(17, 'Welcome\n back'), bytes(18, 'desktop-or-mobile'),
     bytes(12, Buffer.from([255])), bytes(22, Buffer.from([255])), bytes(99, 'unrelated snapshot data'),
+    // 0.180.0 includes an optional section and its timestamp. Neither belongs in the directory.
+    bytes(25, bytes(1, 'private section')), Buffer.from([...length(26 * 8), ...length(123456)]),
   ]);
   const conn = mockConnection(t, ({ stream, headers, payload }, call) => {
     assert.equal(headers.authorization, 'Bearer fixture-access');
