@@ -4,6 +4,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
+import { runOutbox } from './platforms/weixin/outbox.js';
 import { WeixinAccountStore } from './platforms/weixin/account_store.js';
 import { WEIXIN_DEFAULT_BASE_URL, defaultCodexBridgeStateDir, loadWeixinConfig } from './platforms/weixin/config.js';
 import { WeixinPlatformPlugin } from './platforms/weixin/plugin.js';
@@ -94,6 +95,15 @@ const DEFAULT_CODEX_NATIVE_API_PORT = 43182;
 async function main(argv: string[] = process.argv.slice(2)) {
   loadRepoEnvDefaults();
   const [group, command, ...args] = argv;
+  if (group === 'weixin' && (command === 'notify' || command === 'outbox')) {
+    try {
+      process.stdout.write(JSON.stringify(runOutbox(command, args), null, 2) + '\n');
+    } catch (error) {
+      process.stderr.write((error instanceof Error ? error.message : 'Notification command failed') + '\n');
+      process.exitCode = 1;
+    }
+    return;
+  }
   if (group === 'weixin' && command === 'login') {
     return runWeixinLogin(args);
   }
@@ -1039,6 +1049,8 @@ function printUsage() {
     createI18n().t('cli.usage.title'),
     createI18n().t('cli.usage.login'),
     createI18n().t('cli.usage.status'),
+    '  npm run weixin:notify -- (--text TEXT | --file FILE) [--title TITLE] [--scope DM] [--account BOT] [--state-dir DIR]',
+    '  npm run weixin:outbox -- [--scope DM] [--account BOT] [--state-dir DIR]',
     createI18n().t('cli.usage.clearContext'),
     createI18n().t('cli.usage.serve'),
     createI18n().t('cli.usage.cleanupInternalThreads'),

@@ -175,6 +175,8 @@ Recommended entrypoints:
 
 List available models for the current provider profile. ChatGPT conversations and automations follow the default advertised by the active account. A supported session model or profile override takes precedence.
 
+Local tools can queue a message for a known WeChat DM with `npm run weixin:notify -- --scope <DM> --text "Build complete"`. See [outbox setup, recipient selection and retries](docs/usage/weixin-slash-commands.md#local-notifications).
+
 If a text reply is interrupted, use `/delivery` in the same WeChat conversation to check its delivery status. [WeChat command guide](docs/usage/weixin-slash-commands.md#delivery)
 
 Examples:
@@ -406,7 +408,7 @@ After login or any service restart, use the non-sensitive health check:
 npm run weixin:status
 ```
 
-Check `health.account` and `health.connection` for the running service. The separate `account` section describes the local CLI configuration, which may use a different environment. If the service reports `reauthorization_required`, run `npm run weixin:login` with the same state directory, confirm the QR code, then restart the service.
+Check the account fingerprint in `health.account` and the state in `health.connection` for the running service. The separate `account` section describes the local CLI configuration, which may use a different environment. If the service reports `reauthorization_required`, run `npm run weixin:login` with the same state directory, confirm the QR code, then restart the service.
 
 ### Linux
 
