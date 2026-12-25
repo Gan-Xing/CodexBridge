@@ -233,7 +233,7 @@ export class WeixinCloudSessions {
     const command = parseBridgeCommand(event.text, {weixin: true});
     if (command?.helpRequested) return false;
     if (command?.name === 'cloud') return !['help', 'login'].includes(command.action ?? '') && command.args.length > 0;
-    if (event.text.trimStart().startsWith('/') && !(command && ['stop', 'retry', 'steer', 'answer'].includes(command.name) && !command.target)) return false;
+    if (event.text.trimStart().startsWith('/') && !(command && ['stop', 'retry', 'steer', 'answer', 'goal', 'usage'].includes(command.name) && !command.target)) return false;
     const scope = this.scope(event);
     return this.drainingRoutes ? this.drainingRoutes.has(scope) : Boolean(this.route(scope));
   }
@@ -293,6 +293,10 @@ export class WeixinCloudSessions {
     if (voiceKind(event) && voiceKind(event) !== 'transcript') {
       return say('云端仅接收微信转写文字。原音未发送，请补发文字，或用 /o -l 回本地再发语音。',
         'Cloud accepts WeChat transcripts only. No recording sent. Type the message or use /o -l and resend the voice note locally.');
+    }
+    if (command?.name === 'goal' || command?.name === 'usage') {
+      return say('当前在云端。/goal 和 /usage 只操作本地线程，请先用 /o -l 回本地。',
+        'This chat is routed to Cloud. Use /o -l to return to a local thread before /goal or /usage.');
     }
     if (command?.name === 'steer' || command?.name === 'answer') {
       return say('云端任务暂不支持中途补充或回答。请在 Codex 客户端处理，或用 /o -l 切回本地。',

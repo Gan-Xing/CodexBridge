@@ -522,34 +522,24 @@ Notes:
 
 ### `/goal`
 
-Available when the current Codex CLI enables `goals`. Some releases enable it by default. Check `/experimental list` before changing the global setting.
+Check `/experimental list` for `goals`. Select a local persistent thread first with `/n` or `/open`. If the chat is routed to Cloud, return with `/o -l`.
 
-- `/goal` shows the native goal on the current bound Codex thread
-- `/goal <text>` sets the native thread goal directly
-- `/goal pause` pauses the thread goal without clearing it
-- `/goal resume` resumes a paused thread goal
-- `/goal clear` removes the thread goal
+| Send in the DM | Effect |
+| --- | --- |
+| `/goal` | Read the current objective, native status and reported token budget. |
+| `/goal Review failing tests` | Save the objective paused. Use `/goal -- start here` for text beginning with a command word. |
+| `/goal start -b 5000` | Let Codex work on the saved goal with a total budget of 5,000 tokens. |
+| `/gl -go -b 5000 Review failing tests` | Set the objective and start in one message. |
+| `/goal pause` | Stop further work and keep the objective. A running turn may finish. |
+| `/goal budget 8000` | Change the total token budget. Use `off` to remove the limit. This does not request a restart. |
+| `/goal resume` | Explicitly continue the saved goal. Use `/goal resume -b 8000` to set a new total at the same time. |
+| `/goal stop` or `/goal clear` | Remove the goal. Completed actions cannot be undone. |
 
-Examples:
+A budget applies to the whole goal. One turn can exceed the remaining tokens before the native service stops. Check the actual count with `/goal`. Omitting the budget can leave a goal unlimited. `budgetLimited` refers to the goal, while `usageLimited` refers to an upstream usage limit. For a blocked goal with a pending approval, inspect the request with `/allow`.
 
-```text
-/goal
-/goal 持续把 CodexBridge 的微信体验打磨到更稳定
-/goal pause
-/goal resume
-/goal clear
-```
+An active goal can be idle. After a restart the saved goal may have no loaded thread. Reading its status never starts a turn. Check `/perm` before resuming. When an update is unconfirmed, read `/goal` before trying again.
 
-Notes:
-
-- `/goal` now talks to the native Codex thread goal RPC instead of injecting bridge-only goal text
-- it operates on the current bound persistent Codex thread, so run `/new` or send a normal message first if no thread is bound yet
-- an active goal can be idle. Check `/st` for the current turn. A running turn may finish its current work after a pause
-- Codex can start work immediately when you set or resume a goal. The bridge requests an interruption and reads back the goal. Work already performed can persist
-- `blocked` means the goal cannot proceed. When this thread has a pending approval, send `/allow` without a number to inspect it
-- `usageLimited` indicates a usage limit, while `budgetLimited` means the goal reached its own budget
-- unknown or missing states appear as unconfirmed. If a change is unconfirmed, check `/goal` before retrying
-
+The bridge checks goals started from WeChat every ten seconds. A completion, pause from outside the chat, block, usage limit or unloaded thread produces a short update for the originating DM. It omits the objective. A result already reported in the start reply is not queued again. The delivery journal retains pending notices across restarts. Use `/delivery` to inspect uncertain deliveries.
 ### `/skills` and `/sk`
 
 Use `/skills` as the management and inspection surface for skills visible to Codex under the active session cwd. The normal way to use a skill is still to tell Codex in natural language which skill to use for which task.

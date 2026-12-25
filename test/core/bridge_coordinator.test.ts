@@ -398,7 +398,7 @@ class FakeProviderPlugin {
     return current ? { ...current } : null;
   }
 
-  async setThreadGoal({ threadId, objective = null, status = null }) {
+  async setThreadGoal({ threadId, objective = null, status = null, tokenBudget = undefined }) {
     if (!this.threads.has(threadId)) {
       throw new Error(`thread not found: ${threadId}`);
     }
@@ -412,9 +412,9 @@ class FakeProviderPlugin {
     const next = {
       threadId,
       objective: nextObjective,
-      status: typeof status === 'string' && status.trim() ? status.trim() : 'active',
-      tokenBudget: null,
-      tokensUsed: 0,
+      status: typeof status === 'string' && status.trim() ? status.trim() : current?.status ?? 'active',
+      tokenBudget: tokenBudget === undefined ? current?.tokenBudget ?? null : tokenBudget,
+      tokensUsed: current?.tokensUsed ?? 0,
       timeUsedSeconds: 0,
       createdAt: current?.createdAt ?? new Date(this.nextUpdatedAt()).toISOString(),
       updatedAt: new Date(this.nextUpdatedAt()).toISOString(),
@@ -5357,7 +5357,7 @@ test('/goal stays hidden until goals is enabled and then manages the native goal
     openai.threadGoals.get(session?.codexThreadId ?? '')?.objective,
     '持续把 CodexBridge 的微信体验打磨到更稳定',
   );
-  assert.equal(openai.threadGoals.get(session?.codexThreadId ?? '')?.status, 'active');
+  assert.equal(openai.threadGoals.get(session?.codexThreadId ?? '')?.status, 'paused');
 
   await runtime.services.bridgeCoordinator.handleInboundEvent({
     platform: 'weixin',
@@ -13664,4 +13664,43 @@ test('THREAD_COMMAND_SKILL_ACTIONS matches actions declared in docs/command-skil
     [],
     `Actions in THREAD_COMMAND_SKILL_ACTIONS but missing from threads.md: ${missingInDoc.join(', ')}`,
   );
+});
+
+test('explicit goal lifecycle confirms the saved budget, never restarts on status, and rejects malformed mutations', async () => {
+  const { runtime, openai } = makeRuntime({
+    locale: 'en', codexExperimentalFeaturesManager: makeFakeCodexExperimentalFeaturesManager([
+      { name: 'goals', maturity: 'stable', enabled: true },
+    ]),
+  });
+  const commands: any[] = [];
+  const original = openai.setThreadGoal.bind(openai);
+  openai.setThreadGoal = async params => { commands.push(params); return original(params); };
+  const send = async (text: string) => (await runtime.services.bridgeCoordinator.handleInboundEvent({
+    platform: 'weixin', externalScopeId:'goal-dm', text,
+    metadata:{ weixin:{ accountId:'bot', senderId:'goal-dm', messageId:String(++seq), chatType:'dm' } },
+  })).messages.map(m=>m.text).join('\n');
+  let seq = 0;
+  await send('/n');
+  assert.match(await send('/goal review the changes'), /paused/i);
+  assert.match(await send('/gl -b 2000'), /2000/);
+  assert.match(await send('/goal start'), /active/i);
+  assert.deepEqual(commands.map(c=>c.status), ['paused',undefined,'active']);
+  assert.equal(commands[2].tokenBudget, undefined);
+  assert.equal(commands[2].origin, 'user');
+  assert.match(await send('/goal'), /2000/);
+  await send('/goal start -b 0');
+  await send('/goal clear extra');
+  await send('/goal pause extra');
+  assert.equal(commands.length,3);
+  assert.match(await send('/gl -p'), /paused/i);
+  assert.match(await send('/goal resume -b 4000'), /active.*4000/is);
+  const goal = [...openai.threadGoals.values()][0];
+  Object.assign(goal, { status:'budgetLimited', tokensUsed:4100 });
+  assert.match(await send('/goal resume'), /budget/i);
+  assert.equal(commands.length,5);
+  assert.match(await send('/goal budget 8000'), /budget limited.*8000/is);
+  assert.match(await send('/goal resume'), /active/i);
+  assert.match(await send('/goal stop'), /cleared/i);
+  assert.equal(openai.threadGoals.size,0);
+  assert.equal(openai.startTurnCalls.length,0);
 });

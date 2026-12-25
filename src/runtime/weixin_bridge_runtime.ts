@@ -1,6 +1,6 @@
 import type { WeixinCloudAccounts } from '../core/weixin_cloud_accounts.js';
 import type { WeixinCloudSessions } from '../core/weixin_cloud_sessions.js';
-import { inboundJournalKey } from '../platforms/weixin/delivery_journal.js';
+import { inboundJournalKey, type WeixinDeliveryJournal } from '../platforms/weixin/delivery_journal.js';
 import { restoreVoiceText, voiceKind } from '../core/weixin_voice.js';
 import { parseBridgeCommand, parseSlashCommand } from '../core/command_parser.js';
 import { isAgentCommandEnabled } from '../core/command_availability.js';
@@ -73,6 +73,7 @@ interface PlatformPluginLike {
 }
 
 interface BridgeCoordinatorLike {
+  attachGoalJournal?(journal: WeixinDeliveryJournal): { start(): void; close(): Promise<void> };
   isTurnAnswer?(event: InboundTextEvent): boolean;
   invalidateVoice?(event: InboundTextEvent): void;
   handleInboundEvent(
@@ -293,7 +294,10 @@ export class WeixinBridgeRuntime {
         await this.onError(error);
       },
     } as any);
-    return this.poller.start();
+    const serving = this.poller.start();
+    const monitor = this.poller.journal && this.bridgeCoordinator.attachGoalJournal?.(this.poller.journal);
+    monitor?.start();
+    try { await serving; } finally { await monitor?.close(); }
   }
 
   async stop() {

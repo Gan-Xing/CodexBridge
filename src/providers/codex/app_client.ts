@@ -376,10 +376,13 @@ export class CodexAppClient extends EventEmitter {
 
   // Only observations from the current app-server connection, never a requested value.
   private readonly threadReviewers = new Map<string, ApprovalsReviewer | null>();
+  // Before its first turn a thread may not have a resumable rollout.
+  private readonly freshPermissions = new Map<string, { approvalPolicy: unknown; sandbox: unknown }>();
   private readonly turnControls = new Set<CodexTurnControl>();
 
   private invalidateConnection() {
     this.threadReviewers.clear();
+    this.freshPermissions.clear();
     this.discardApprovals();
     for (const control of this.turnControls) control.disconnect();
     this.turnControls.clear();
@@ -601,6 +604,7 @@ export class CodexAppClient extends EventEmitter {
     if (approvalsReviewer) requestPayload.approvalsReviewer = approvalsReviewer;
     const result: any = await this.request('thread/start', requestPayload, { timeoutMs: 30_000 });
     this.recordReviewer(result.thread.id, result.approvalsReviewer);
+    this.freshPermissions.set(result.thread.id, { approvalPolicy: result.approvalPolicy, sandbox: result.sandbox?.type });
     return {
       threadId: String(result.thread.id),
       cwd: result.cwd ? String(result.cwd) : null,
@@ -608,16 +612,20 @@ export class CodexAppClient extends EventEmitter {
     };
   }
 
-  async resumeThread({ threadId }: { threadId: string }): Promise<unknown> {
+  async resumeThread({ threadId, permissions }: {
+    threadId: string;
+    permissions?: { approvalPolicy: string | null; sandboxMode: string | null; approvalsReviewer: ApprovalsReviewer | null };
+  }): Promise<unknown> {
     const result = await this.request('thread/resume', {
       threadId,
       excludeTurns: true,
       cwd: null,
-      approvalPolicy: null,
+      approvalPolicy: permissions?.approvalPolicy ?? null,
+      ...(permissions?.approvalsReviewer ? { approvalsReviewer: permissions.approvalsReviewer } : {}),
       baseInstructions: null,
       developerInstructions: null,
       config: null,
-      sandbox: null,
+      sandbox: permissions?.sandboxMode ?? null,
       model: null,
       modelProvider: null,
       personality: null,
@@ -629,9 +637,12 @@ export class CodexAppClient extends EventEmitter {
   }
 
   private recordReviewer(threadId: string, reviewer: unknown): void {
+    this.freshPermissions.delete(threadId);
     this.threadReviewers.delete(threadId);
     if (this.threadReviewers.size >= 256) {
-      this.threadReviewers.delete(this.threadReviewers.keys().next().value);
+      const oldest = this.threadReviewers.keys().next().value;
+      this.freshPermissions.delete(oldest);
+      this.threadReviewers.delete(oldest);
     }
     this.threadReviewers.set(threadId, normalizeApprovalsReviewer(reviewer));
   }
@@ -681,24 +692,54 @@ export class CodexAppClient extends EventEmitter {
     });
   }
 
-  async getThreadGoal(threadId: string): Promise<ProviderThreadGoal | null> {
+  async getThreadGoal(threadId: string, checkLoaded = true): Promise<ProviderThreadGoal | null> {
     const result: any = await this.request('thread/goal/get', {
       threadId,
     }, { timeoutMs: 10_000 });
-    return mapThreadGoal(result?.goal, threadId);
+    const goal = mapThreadGoal(result?.goal, threadId);
+    if (checkLoaded && goal?.status === 'active') {
+      // A stored active goal need not have a live thread after a restart.
+      const list = await this.request('thread/loaded/list', {}, { timeoutMs: 5000 }).catch(() => null);
+      if (Array.isArray(list?.data) && !list.nextCursor) goal.loaded = list.data.includes(threadId);
+    }
+    return goal;
+  }
+
+  async prepareGoalActivation(threadId: string, requested: {
+    approvalPolicy: string | null; sandboxMode: string | null; approvalsReviewer: ApprovalsReviewer | null;
+  }): Promise<boolean> {
+    // A cold resume otherwise picks up the CLI defaults. Request only this
+    // session's saved permissions and verify what the server actually applied.
+    let permissions = this.freshPermissions.get(threadId);
+    if (!permissions) {
+      const result: any = await this.resumeThread({ threadId, permissions: requested });
+      if (result?.thread?.id !== threadId) return false;
+      permissions = { approvalPolicy: result.approvalPolicy, sandbox: result.sandbox?.type };
+    }
+    if (requested.approvalPolicy && permissions.approvalPolicy !== requested.approvalPolicy) return false;
+    if (requested.sandboxMode && permissions.sandbox !== mapSandboxPolicy(requested.sandboxMode).type) return false;
+    if (requested.approvalsReviewer) await this.confirmReviewer(threadId, requested.approvalsReviewer);
+    return true;
   }
 
   async setThreadGoal({
     threadId,
     objective = null,
     status = null,
+    tokenBudget,
+    origin,
     suppressAutoTurn = false,
   }: {
     threadId: string;
     objective?: string | null;
     status?: string | null;
+    tokenBudget?: number | null;
+    origin?: 'user';
     suppressAutoTurn?: boolean;
   }): Promise<ProviderThreadGoal | null> {
+    if (tokenBudget != null && (!Number.isSafeInteger(tokenBudget) || tokenBudget <= 0)) {
+      throw new Error('Invalid goal token budget');
+    }
     const autoStartedTurnPromise = suppressAutoTurn
       ? this.captureNextTurnStartedForThread(threadId, 750)
       : Promise.resolve(null);
@@ -706,6 +747,8 @@ export class CodexAppClient extends EventEmitter {
       threadId,
       objective,
       status,
+      ...(origin ? { origin } : {}),
+      ...(tokenBudget !== undefined ? { tokenBudget } : {}),
     }, { timeoutMs: 15_000 });
     const autoStartedTurnId = await autoStartedTurnPromise;
     if (suppressAutoTurn && autoStartedTurnId) {
@@ -724,13 +767,14 @@ export class CodexAppClient extends EventEmitter {
     if (!suppressAutoTurn) return saved;
     // The automatic turn can finish or become blocked before interruption.
     // Confirm the same goal after that transition, without retrying the write.
-    const current = await this.getThreadGoal(threadId).catch(() => null);
+    const current = await this.getThreadGoal(threadId, false).catch(() => null);
     return current?.objective === saved.objective ? current : null;
   }
 
-  async clearThreadGoal(threadId: string): Promise<boolean> {
+  async clearThreadGoal(threadId: string, origin?: 'user'): Promise<boolean> {
     const result: any = await this.request('thread/goal/clear', {
       threadId,
+      ...(origin ? { origin } : {}),
     }, { timeoutMs: 15_000 });
     return result?.cleared === true;
   }
@@ -1573,6 +1617,9 @@ export class CodexAppClient extends EventEmitter {
     if ('method' in message) {
       const threadId = message.params?.threadId;
       const turnId = extractNotificationTurnId(message.params);
+      if (threadId && ['turn/started', 'thread/settings/updated', 'thread/closed', 'thread/archived'].includes(message.method)) {
+        this.freshPermissions.delete(threadId);
+      }
       if (threadId && (message.method === 'thread/closed' || message.method === 'thread/archived')) {
         this.discardApprovals(threadId);
       } else if (threadId && turnId && message.method === 'turn/completed') {
@@ -3105,11 +3152,11 @@ function mapThreadGoal(raw: any, threadId: string): ProviderThreadGoal | null {
     threadId,
     objective,
     status: typeof raw.status === 'string' && raw.status.trim() ? raw.status.trim() : 'unknown',
-    tokenBudget: Number.isFinite(raw.tokenBudget) ? Number(raw.tokenBudget) : null,
-    tokensUsed: Number.isFinite(raw.tokensUsed) ? Number(raw.tokensUsed) : null,
-    timeUsedSeconds: Number.isFinite(raw.timeUsedSeconds) ? Number(raw.timeUsedSeconds) : null,
-    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : null,
-    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
+    tokenBudget: raw.tokenBudget === null ? null : (Number.isSafeInteger(raw.tokenBudget) && raw.tokenBudget > 0 ? raw.tokenBudget : undefined),
+    tokensUsed: Number.isSafeInteger(raw.tokensUsed) && raw.tokensUsed >= 0 ? raw.tokensUsed : null,
+    timeUsedSeconds: Number.isSafeInteger(raw.timeUsedSeconds) && raw.timeUsedSeconds >= 0 ? raw.timeUsedSeconds : null,
+    createdAt: typeof raw.createdAt === 'string' || Number.isSafeInteger(raw.createdAt) ? String(raw.createdAt) : null,
+    updatedAt: typeof raw.updatedAt === 'string' || Number.isSafeInteger(raw.updatedAt) ? String(raw.updatedAt) : null,
   };
 }
 

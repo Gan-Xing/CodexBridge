@@ -8,6 +8,9 @@ import { formatPlatformScopeKey } from './contracts.js';
 import { weixinDirectMessageIdentity, weixinDirectMessageSender } from '../platforms/weixin/direct_message.js';
 import { answerTurnQuestion, renderTurnQuestions } from './turn_questions.js';
 import { WeixinVoiceRequests, restoreVoiceText, voiceKind, VoiceTargetChanged } from './weixin_voice.js';
+import { goalBudget, goalIntent, goalStateKey, isCount, type GoalIntent } from './thread_goals.js';
+import { WeixinGoalMonitor } from './weixin_goal_monitor.js';
+import type { WeixinDeliveryJournal } from '../platforms/weixin/delivery_journal.js';
 import type { VoiceInput } from '../types/provider.js';
 import type { ActiveTurnRegistry } from './active_turn_registry.js';
 import { isAgentCommandEnabled } from './command_availability.js';
@@ -936,6 +939,8 @@ export class BridgeCoordinator {
   codexAuthManager: CodexAuthManagerLike | null;
   private readonly weixinHostLoginPeer: string | null;
   private readonly voices = new WeixinVoiceRequests();
+  private readonly changingGoals = new Set<string>();
+  private goalMonitor?: WeixinGoalMonitor;
   codexInstructionsManager: CodexInstructionsManagerLike;
   codexExperimentalFeaturesManager: CodexExperimentalFeaturesManagerLike;
   codexGoalManager: CodexGoalManagerLike;
@@ -4896,28 +4901,42 @@ export class BridgeCoordinator {
     }
   }
 
+  attachGoalJournal(journal: WeixinDeliveryJournal) {
+    return this.goalMonitor = new WeixinGoalMonitor(journal, ({ profile, thread }) => {
+      const providerProfile = this.providerProfiles.get(profile);
+      if (!providerProfile || !CODEX_EXPERIMENTAL_PROVIDER_KIND_SET.has(providerProfile.providerKind)) return null;
+      const provider = this.providerRegistry.getProvider(providerProfile.providerKind);
+      if (!provider?.getThreadGoal) return null;
+      return {
+        account: () => provider.accountBinding?.(),
+        changing: () => this.changingGoals.has(JSON.stringify([profile, thread])),
+        read: () => provider.getThreadGoal({ providerProfile, threadId: thread }),
+      };
+    });
+  }
+
+  hasRunningGoals() {
+    return Boolean(this.goalMonitor?.journal.goalWatches().length);
+  }
+
   async handleGoalCommand(event, command: ParsedBridgeCommand) {
+    const binding = this.resolveSessionForEvent(toScopeRef(event), event)?.id;
     if (!(await this.isCodexGoalCommandAvailable())) {
       return messageResponse([
         this.t('coordinator.goal.unavailable'),
         this.t('coordinator.goal.enableHint'),
       ], this.buildScopedSessionMeta(event));
     }
-    if (!command.argumentText) return this.renderGoalStatus(event);
-    const action = command.action;
-    if (action === 'pause') {
-      return this.pauseThreadGoal(event);
+    const intent = goalIntent(command);
+    if (!intent) return messageResponse([this.t('coordinator.goal.usage')], this.buildScopedSessionMeta(event));
+    const identity = weixinDirectMessageIdentity(event);
+    if (event.metadata?.codexbridge || (event.platform === 'weixin' && (
+      (event.metadata?.weixin && !identity) || (this.goalMonitor && identity?.accountId !== this.goalMonitor.journal.accountId)
+    ))) {
+      return messageResponse([this.t('weixin.turn.privateOnly')], this.buildScopedSessionMeta(event));
     }
-    if (action === 'resume') {
-      return this.resumeThreadGoal(event);
-    }
-    if (action === 'clear' || action === 'reset' || action === 'off') {
-      return this.clearThreadGoal(event);
-    }
-    if (action === 'show' || action === 'status') {
-      return this.renderGoalStatus(event);
-    }
-    return this.setThreadGoal(event, command.bodyText);
+    if (intent.action === 'show') return this.renderGoalStatus(event);
+    return this.changeGoal(event, intent, binding);
   }
 
   async renderGoalStatus(event) {
@@ -4945,6 +4964,9 @@ export class BridgeCoordinator {
       lines.push(this.t('coordinator.goal.currentLabel'));
       lines.push(goal.objective);
       lines.push(this.formatNativeGoalStatus(goal.status));
+      const budget = goalBudget(goal, (zh, en) => this.currentI18n.locale === 'en' ? en : zh);
+      if (budget) lines.push(budget);
+      if (goal.status === 'active' && goal.loaded === false) lines.push(this.t('coordinator.goal.unloaded'));
       const active = this.activeTurns?.resolveScopeTurn(resolved.scopeRef);
       if (goal.status === 'blocked' && active?.bridgeSessionId === resolved.session.id
         && active.threadId === resolved.session.codexThreadId && hasPendingApproval(active)) {
@@ -4960,111 +4982,91 @@ export class BridgeCoordinator {
     return messageResponse(lines, buildSessionMeta(resolved.session));
   }
 
-  async setThreadGoal(event, goalText: string) {
+  private async changeGoal(event: InboundTextEvent, intent: GoalIntent, binding?: string) {
     const resolved = await this.resolveNativeGoalCommandContext(event);
-    if ('response' in resolved) {
-      return resolved.response;
-    }
+    if ('response' in resolved) return resolved.response;
+    const { providerPlugin, providerProfile, scopeRef, session } = resolved;
+    const threadId = session.codexThreadId;
+    const target = { providerProfile, threadId };
+    const key = JSON.stringify([providerProfile.id, threadId]);
+    const reply = (...lines: string[]) => messageResponse(lines.filter(Boolean), buildSessionMeta(session));
+    let account: string | undefined;
+    const current = () => {
+      const selected = this.resolveSessionForEvent(scopeRef, event);
+      return binding === session.id && selected?.id === binding && selected.codexThreadId === threadId
+        && selected.providerProfileId === providerProfile.id && providerPlugin.accountBinding?.() === account;
+    };
+    const unconfirmed = () => reply(this.t('coordinator.goal.unconfirmed'));
+    if (this.changingGoals.has(key)) return unconfirmed();
+    this.changingGoals.add(key);
     try {
-      const goal = await resolved.providerPlugin.setThreadGoal({
-        providerProfile: resolved.providerProfile,
-        threadId: resolved.session.codexThreadId,
-        objective: goalText,
-        suppressAutoTurn: true,
-      });
-      if (!goal?.objective) {
-        return messageResponse([this.t('coordinator.goal.unconfirmed')], buildSessionMeta(resolved.session));
+      account = providerPlugin.accountBinding?.();
+      if (!current()) return unconfirmed();
+      const before = await providerPlugin.getThreadGoal(target);
+      if (!current() || (before && before.threadId !== threadId)) return unconfirmed();
+      if (!before && !intent.objective) return reply(this.t('coordinator.goal.currentNone'), this.t('coordinator.goal.usage'));
+      if (intent.action === 'clear') {
+        const cleared = await providerPlugin.clearThreadGoal({ ...target, origin: 'user' });
+        if (!cleared || await providerPlugin.getThreadGoal(target) || !current()) return unconfirmed();
+        this.goalMonitor?.journal.forgetGoal(providerProfile.id, threadId);
+        return reply(this.t('coordinator.goal.cleared'), this.t('coordinator.goal.nativeUpdated'));
       }
-      return messageResponse([
-        this.t('coordinator.goal.saved'),
-        this.t('coordinator.goal.currentLabel'),
-        goal.objective,
-        this.formatNativeGoalStatus(goal.status),
-        this.t('coordinator.goal.nativeUpdated'),
-      ], buildSessionMeta(resolved.session));
-    } catch (error) {
-      return messageResponse([
-        this.t('coordinator.goal.failed', { error: formatUserError(error) }),
-      ], buildSessionMeta(resolved.session));
-    }
-  }
-
-  async pauseThreadGoal(event) {
-    return this.updateThreadGoalStatus(event, 'paused', 'coordinator.goal.paused');
-  }
-
-  async resumeThreadGoal(event) {
-    return this.updateThreadGoalStatus(event, 'active', 'coordinator.goal.resumed');
-  }
-
-  async clearThreadGoal(event) {
-    const resolved = await this.resolveNativeGoalCommandContext(event);
-    if ('response' in resolved) {
-      return resolved.response;
-    }
-    try {
-      const currentGoal = await resolved.providerPlugin.getThreadGoal({
-        providerProfile: resolved.providerProfile,
-        threadId: resolved.session.codexThreadId,
-      });
-      if (!currentGoal?.objective) {
-        return this.renderGoalStatus(event);
+      const activate = intent.action === 'start' || intent.action === 'resume';
+      // A budget edit is never an activation. Native goals can remain
+      // budgetLimited even when the new total is above current usage.
+      const state = activate ? 'active' : (intent.action === 'budget' ? undefined : 'paused');
+      const expected = intent.objective ?? before.objective;
+      const limit = intent.tokenBudget === undefined ? before?.tokenBudget : intent.tokenBudget;
+      if (activate) {
+        if (!intent.objective && before?.status === 'complete') return reply(this.t('coordinator.goal.finished'));
+        if (!intent.objective && ((before?.status === 'budgetLimited' && intent.tokenBudget === undefined
+          && (limit === undefined || !isCount(before?.tokensUsed)))
+          || (isCount(limit) && isCount(before?.tokensUsed) && before.tokensUsed >= limit))) {
+          return reply(this.t('coordinator.goal.exhausted'));
+        }
+        if (before?.status === 'active' && before.loaded !== false) return this.renderGoalStatus(event);
+        if (this.activeTurns?.resolveScopeTurn(scopeRef)) return reply(this.t('coordinator.goal.busy'));
+        if (providerPlugin.prepareGoalActivation) {
+          const ready = await providerPlugin.prepareGoalActivation({
+            ...target, sessionSettings: this.bridgeSessions.getSessionSettings(session.id),
+          });
+          if (!ready || !current()) return reply(this.t('coordinator.goal.permissions'));
+          // Loading a dormant thread is asynchronous. Never start a replacement
+          // goal or accidentally run one with a different budget.
+          const check = await providerPlugin.getThreadGoal(target);
+          if (!current() || check?.objective !== before?.objective || check?.createdAt !== before?.createdAt
+            || check?.status !== before?.status || check?.tokenBudget !== before?.tokenBudget) return unconfirmed();
+        }
       }
-      const cleared = await resolved.providerPlugin.clearThreadGoal({
-        providerProfile: resolved.providerProfile,
-        threadId: resolved.session.codexThreadId,
+      if (!current()) return unconfirmed();
+      const result = await providerPlugin.setThreadGoal({
+        ...target, status: state, origin: 'user',
+        ...(intent.objective ? { objective: intent.objective } : {}),
+        ...(intent.tokenBudget !== undefined ? { tokenBudget: intent.tokenBudget } : {}),
       });
-      if (!cleared) {
-        return messageResponse([this.t('coordinator.goal.unconfirmed')], buildSessionMeta(resolved.session));
+      if (!result || result.threadId !== threadId || result.objective !== expected || !current()) return unconfirmed();
+      if (state && result.status !== state) return reply(this.t('coordinator.goal.unconfirmed'), this.formatNativeGoalStatus(result.status));
+      const identity = weixinDirectMessageIdentity(event);
+      if (activate && identity) {
+        this.goalMonitor?.watch(providerProfile.id, result, account, identity.sender, this.currentI18n.locale);
+      } else if (state === 'paused') {
+        this.goalMonitor?.journal.forgetGoal(providerProfile.id, threadId);
       }
-      return messageResponse([
-        this.t('coordinator.goal.cleared'),
-        this.t('coordinator.goal.nativeUpdated'),
-      ], buildSessionMeta(resolved.session));
-    } catch (error) {
-      return messageResponse([
-        this.t('coordinator.goal.failed', { error: formatUserError(error) }),
-      ], buildSessionMeta(resolved.session));
-    }
-  }
-
-  async updateThreadGoalStatus(event, status, successKey) {
-    const resolved = await this.resolveNativeGoalCommandContext(event);
-    if ('response' in resolved) {
-      return resolved.response;
-    }
-    try {
-      const currentGoal = await resolved.providerPlugin.getThreadGoal({
-        providerProfile: resolved.providerProfile,
-        threadId: resolved.session.codexThreadId,
-      });
-      if (!currentGoal?.objective) {
-        return this.renderGoalStatus(event);
-      }
-      const nextGoal = await resolved.providerPlugin.setThreadGoal({
-        providerProfile: resolved.providerProfile,
-        threadId: resolved.session.codexThreadId,
-        status,
-        suppressAutoTurn: status === 'active',
-      });
-      if (nextGoal?.status !== status) {
-        return messageResponse([
-          this.t('coordinator.goal.unconfirmed'),
-          this.formatNativeGoalStatus(nextGoal?.status),
-        ], buildSessionMeta(resolved.session));
-      }
-      return messageResponse([
-        this.t(successKey),
-        this.t('coordinator.goal.currentLabel'),
-        nextGoal.objective ?? currentGoal.objective,
-        this.formatNativeGoalStatus(nextGoal.status),
-        this.t('coordinator.goal.nativeUpdated'),
-      ], buildSessionMeta(resolved.session));
-    } catch (error) {
-      return messageResponse([
-        this.t('coordinator.goal.failed', { error: formatUserError(error) }),
-      ], buildSessionMeta(resolved.session));
-    }
+      const saved = await providerPlugin.getThreadGoal(target);
+      if (!saved || saved.threadId !== threadId || saved.objective !== expected || !current()
+        || (limit !== undefined && saved.tokenBudget !== limit)) return unconfirmed();
+      // If the job finished during readback, the response itself is its notice.
+      if (activate && saved.status !== 'active') this.goalMonitor?.journal.forgetGoal(providerProfile.id, threadId);
+      const success = { save: 'saved', start: 'started', budget: 'budgetSaved', pause: 'paused', resume: 'resumed' }[intent.action];
+      const hint = saved.status === 'active' && saved.loaded === false ? 'unloaded'
+        : intent.action === 'budget' && saved.status === 'budgetLimited' ? 'budgetHint'
+        : intent.action === 'save' ? 'startHint' : 'nativeUpdated';
+      return reply(this.t('coordinator.goal.' + (!state || saved.status === state || activate ? success : 'unconfirmed')),
+        this.t('coordinator.goal.currentLabel'), saved.objective, this.formatNativeGoalStatus(saved.status),
+        goalBudget(saved, (zh, en) => this.currentI18n.locale === 'en' ? en : zh), this.t('coordinator.goal.' + hint));
+    } catch {
+      return unconfirmed();
+    } finally { this.changingGoals.delete(key); }
   }
 
   async resolveNativeGoalCommandContext(event) {
@@ -5142,29 +5144,8 @@ export class BridgeCoordinator {
   }
 
   formatNativeGoalStatus(status) {
-    switch (String(status ?? '').trim().toLowerCase()) {
-      case 'active':
-        return this.t('coordinator.goal.stateActive');
-      case 'paused':
-        return this.t('coordinator.goal.statePaused');
-      case 'blocked':
-        return this.t('coordinator.goal.stateBlocked');
-      case 'usagelimited':
-      case 'usage_limited':
-      case 'usage-limited':
-        return this.t('coordinator.goal.stateUsageLimited');
-      case 'budgetlimited':
-      case 'budget_limited':
-      case 'budget-limited':
-        return this.t('coordinator.goal.stateBudgetLimited');
-      case 'complete':
-      case 'completed':
-        return this.t('coordinator.goal.stateComplete');
-      default:
-        return this.t('coordinator.goal.stateUnknown');
-    }
+    return this.t('coordinator.goal.' + goalStateKey(status));
   }
-
   async handlePersonalityCommand(event, args) {
     const scopeRef = toScopeRef(event);
     const session = this.bridgeSessions.resolveScopeSession(scopeRef);
@@ -18353,14 +18334,19 @@ function getCommandHelpSpecs(i18n: Translator, weixin: boolean) {
     usage: [
       '/goal',
       '/goal <text>',
+      '/goal start [-b tokens] [objective]',
+      '/goal budget <tokens|off>',
       '/goal pause',
-      '/goal resume',
+      '/goal resume [-b tokens]',
+      '/goal stop',
       '/goal clear',
       '/goal -h',
     ],
     examples: [
       '/goal',
       '/goal 持续把 CodexBridge 的微信体验打磨到更稳定',
+      '/goal start -b 5000',
+      '/goal budget 8000',
       '/goal pause',
       '/goal resume',
       '/goal clear',

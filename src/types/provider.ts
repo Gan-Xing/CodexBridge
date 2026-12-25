@@ -151,6 +151,7 @@ export interface ProviderThreadSummary {
 }
 
 export interface ProviderThreadGoal {
+  loaded?: boolean;
   threadId: string;
   objective: string;
   status: string;
@@ -495,6 +496,7 @@ export interface ProviderPluginContract {
     threadId: string;
     includeTurns?: boolean;
   }): Promise<ProviderThreadSummary | null>;
+  accountBinding?(): string;
   getThreadGoal?(params: {
     providerProfile: ProviderProfile;
     threadId: string;
@@ -504,11 +506,19 @@ export interface ProviderPluginContract {
     threadId: string;
     objective?: string | null;
     status?: string | null;
+    origin?: 'user';
+    tokenBudget?: number | null;
     suppressAutoTurn?: boolean;
   }): Promise<ProviderThreadGoal | null>;
+  prepareGoalActivation?(params: {
+    providerProfile: ProviderProfile;
+    threadId: string;
+    sessionSettings: ProviderTurnSessionSettings | null;
+  }): Promise<boolean>;
   clearThreadGoal?(params: {
     providerProfile: ProviderProfile;
     threadId: string;
+    origin?: 'user';
   }): Promise<boolean>;
   compactThread?(params: {
     providerProfile: ProviderProfile;

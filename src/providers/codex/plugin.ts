@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { resolvePreferredModelFromCatalog } from '../shared/model_selection.js';
 import { CodexAppClient, createStderrLogger, readCodexAccountIdentity } from './app_client.js';
 import {
@@ -172,17 +173,28 @@ export class CodexProviderPlugin {
     return client.getThreadGoal(threadId);
   }
 
+  async prepareGoalActivation({ providerProfile, threadId, sessionSettings }: {
+    providerProfile: ProviderProfile; threadId: string; sessionSettings: SessionSettings | null;
+  }) {
+    const client = await this.ensureClient(providerProfile);
+    return client.prepareGoalActivation(threadId, buildCodexPermissionRuntimeOverrides(sessionSettings));
+  }
+
   async setThreadGoal({
     providerProfile,
     threadId,
     objective = null,
     status = null,
+    origin,
+    tokenBudget,
     suppressAutoTurn = false,
   }: {
     providerProfile: ProviderProfile;
     threadId: string;
     objective?: string | null;
     status?: string | null;
+    origin?: 'user';
+    tokenBudget?: number | null;
     suppressAutoTurn?: boolean;
   }): Promise<ProviderThreadGoal | null> {
     const client = await this.ensureClient(providerProfile);
@@ -190,6 +202,8 @@ export class CodexProviderPlugin {
       threadId,
       objective,
       status,
+      ...(origin ? { origin } : {}),
+      ...(tokenBudget !== undefined ? { tokenBudget } : {}),
       suppressAutoTurn,
     });
   }
@@ -197,12 +211,14 @@ export class CodexProviderPlugin {
   async clearThreadGoal({
     providerProfile,
     threadId,
+    origin,
   }: {
     providerProfile: ProviderProfile;
     threadId: string;
+    origin?: 'user';
   }): Promise<boolean> {
     const client = await this.ensureClient(providerProfile);
-    return client.clearThreadGoal(threadId);
+    return client.clearThreadGoal(threadId, origin);
   }
 
   async compactThread({
@@ -322,19 +338,23 @@ export class CodexProviderPlugin {
   async resolveVoiceTarget(providerProfile: ProviderProfile, requestedModel: string | null): Promise<VoiceTarget | null> {
     if (!['openai-native', 'codex'].includes(this.kind)) return null;
     const client = await this.ensureClient(providerProfile);
-    const account = this.voiceAccount();
+    const account = this.accountBinding();
     const defaultModel = (providerProfile.config as CodexProviderProfileConfig).defaultModel?.trim() || null;
     const model = resolvePreferredModelFromCatalog({ models: await client.listModels(), requestedModel, defaultModel });
     const token = (requestedModel?.trim() || defaultModel)?.toLowerCase();
     if (!model?.model || !model.inputModalities?.includes('audio') || !model.inputModalities.includes('text')
       || (token && ![model.id, model.model, model.displayName].some(v => v?.trim().toLowerCase() === token))
-      || account !== this.voiceAccount()) return null;
+      || account !== this.accountBinding()) return null;
     return { client, model: model.model, account };
   }
 
-  private voiceAccount() {
-    const id = this.readAuthState()?.identity;
-    return JSON.stringify([id?.authMode, id?.accountId, id?.email]);
+  accountBinding() {
+    const state = this.readAuthState();
+    const id = state?.identity;
+    return createHash('sha256').update(JSON.stringify([
+      id?.authMode, id?.accountId, id?.email,
+      !id?.accountId && !id?.email ? state?.raw?.OPENAI_API_KEY ?? state?.tokens?.accessToken : null,
+    ])).digest('hex');
   }
 
   async startTurn({

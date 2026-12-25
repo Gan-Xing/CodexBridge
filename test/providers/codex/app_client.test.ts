@@ -4204,3 +4204,31 @@ test('a WeChat turn finishing during binding keeps its final answer and discards
     assert.equal(client.listenerCount('notification'), 0);
   }
 });
+
+test('only explicit goal activation restores the selected permissions and checks the server reply', async () => {
+  const desired = { approvalPolicy: 'on-request', sandboxMode: 'workspace-write', approvalsReviewer:'user' as const };
+  for (const [change, ok] of [
+    [{}, true], [{ thread:{ id:'other' } }, false], [{ sandbox:{ type:'dangerFullAccess' } }, false],
+    [{ approvalPolicy:'never' }, false], [{ sandbox:{ type:'readOnly' } }, false],
+  ] as const) {
+    const client = new CodexAppClient({ codexCliBin:'codex' });
+    const calls: string[] = [];
+    client.request = async (method, params) => {
+      calls.push(method);
+      if (method === 'thread/goal/get') {
+        return { goal:{ threadId:'one', objective:'check', status:'active', tokensUsed:0, tokenBudget:100 } };
+      }
+      if (method === 'thread/loaded/list') return { data:['two'], nextCursor:null };
+      assert.equal(method, 'thread/resume');
+      assert.equal(params.threadId, 'one');
+      assert.equal(params.sandbox, desired.sandboxMode);
+      assert.equal(params.approvalPolicy, desired.approvalPolicy);
+      assert.equal(params.approvalsReviewer, desired.approvalsReviewer);
+      return { thread:{ id:'one' }, sandbox:{ type:'workspaceWrite' }, ...desired, ...change };
+    };
+    assert.equal((await client.getThreadGoal('one')).loaded, false);
+    assert.deepEqual(calls,['thread/goal/get','thread/loaded/list']);
+    assert.equal(await client.prepareGoalActivation('one', desired), ok);
+    assert.equal(calls.length,3);
+  }
+});
