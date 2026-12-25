@@ -7,6 +7,58 @@ import test from 'node:test';
 import { CodexAppClient } from '../../../src/providers/codex/app_client.js';
 import type { CodexTurnInput } from '../../../src/providers/codex/app_client.js';
 
+test('CodexAppClient does not invent an active state for an incomplete thread goal', async () => {
+  const client = new CodexAppClient({ codexCliBin: 'codex' });
+  for (const status of [undefined, null, '  ', ['active']]) {
+    client.request = async () => ({ goal: { threadId: 'thread-1', objective: 'test', status } });
+    assert.equal((await client.getThreadGoal('thread-1'))?.status, 'unknown');
+    assert.equal((await client.setThreadGoal({ threadId: 'thread-1', status: 'active' }))?.status, 'unknown');
+  }
+});
+
+test('goal updates read the state after stopping the automatic turn, without repeating the mutation', async () => {
+  for (const scenario of ['active', 'blocked', 'usageLimited', 'other-thread', 'replacement', 'unavailable', 'cleared']) {
+    const client = new CodexAppClient({ codexCliBin: 'codex' });
+    const calls: string[] = [];
+    const goal = { threadId: 'thread-1', objective: 'test', status: 'active' };
+    client.request = async (method, params) => {
+      calls.push(method);
+      assert.equal(params.threadId, 'thread-1');
+      if (method === 'thread/goal/set') {
+        client.handleMessage(JSON.stringify({
+          method: 'turn/started', params: { threadId: 'thread-1', turn: { id: 'automatic' } },
+        }));
+        return { goal };
+      }
+      if (method === 'turn/interrupt') {
+        assert.equal(params.turnId, 'automatic');
+        if (scenario === 'blocked') throw new Error('already finished');
+        return {};
+      }
+      assert.equal(method, 'thread/goal/get');
+      if (scenario === 'unavailable') throw new Error('private transport error');
+      if (scenario === 'other-thread') return { goal: { ...goal, threadId: 'thread-2' } };
+      if (scenario === 'replacement') return { goal: { ...goal, objective: 'another goal' } };
+      if (scenario === 'cleared') return { goal: null };
+      return { goal: { ...goal, status: scenario } };
+    };
+    const result = await client.setThreadGoal({ threadId: 'thread-1', status: 'active', suppressAutoTurn: true });
+    const expected = ['active', 'blocked', 'usageLimited'].includes(scenario) ? scenario : null;
+    assert.equal(result?.status ?? null, expected, scenario);
+    assert.deepEqual(calls, ['thread/goal/set', 'turn/interrupt', 'thread/goal/get']);
+    assert.equal(client.listenerCount('notification'), 0);
+  }
+});
+
+test('goals from a different thread or objective never confirm a change', async () => {
+  const client = new CodexAppClient({ codexCliBin: 'codex' });
+  client.request = async () => ({ goal: { threadId: 'other', objective: 'private', status: 'active' } });
+  assert.equal(await client.getThreadGoal('thread-1'), null);
+  assert.equal(await client.setThreadGoal({ threadId: 'thread-1', status: 'active' }), null);
+  client.request = async () => ({ goal: { threadId: 'thread-1', objective: 'old', status: 'active' } });
+  assert.equal(await client.setThreadGoal({ threadId: 'thread-1', objective: 'new' }), null);
+});
+
 function expectedProviderNativeImageArtifact(imagePath: string, sizeBytes: number) {
   return {
     kind: 'image',
@@ -541,7 +593,7 @@ test('CodexAppClient startTurn sends explicit default collaboration settings pay
   assert.equal('personality' in turnStart, false);
 });
 
-test('CodexAppClient startTurn omits permission overrides when none are provided and forwards config overrides', async () => {
+test('CodexAppClient migrates a legacy reviewer to the native turn field and preserves other overrides', async () => {
   const client = new CodexAppClient({
     codexCliBin: 'codex',
   });
@@ -549,6 +601,9 @@ test('CodexAppClient startTurn omits permission overrides when none are provided
   const calls = [];
   client.request = async (method, params) => {
     calls.push([method, params]);
+    if (method === 'thread/resume') {
+      return { thread: { id: 'thread-1' }, approvalsReviewer: 'auto_review' };
+    }
     if (method === 'turn/start') {
       return { turn: { id: 'turn-2' } };
     }
@@ -577,6 +632,7 @@ test('CodexAppClient startTurn omits permission overrides when none are provided
     model: 'gpt-5.4',
     configOverrides: {
       approvals_reviewer: 'auto_review',
+      other: true,
     },
     timeoutMs: 10,
   });
@@ -584,9 +640,8 @@ test('CodexAppClient startTurn omits permission overrides when none are provided
   const turnStart = calls.find(([method]) => method === 'turn/start')?.[1];
   assert.equal('approvalPolicy' in turnStart, false);
   assert.equal('sandboxPolicy' in turnStart, false);
-  assert.deepEqual(turnStart.config, {
-    approvals_reviewer: 'auto_review',
-  });
+  assert.equal(turnStart.approvalsReviewer, 'auto_review');
+  assert.deepEqual(turnStart.config, { other: true });
   assert.deepEqual(turnStart.settings, {
     model: 'gpt-5.4',
   });
@@ -1005,6 +1060,53 @@ test('CodexAppClient preserves numeric JSON-RPC ids when responding to approvals
       decision: 'accept',
     },
   }]);
+});
+
+test('CodexAppClient delivers early approvals only to the exact turn after its startup callback', async () => {
+  const client = new CodexAppClient({ codexCliBin: 'codex' });
+  const approvals: string[] = [];
+  const responses: any[] = [];
+  client.send = payload => { responses.push(payload); };
+  const ask = (id: number, threadId: string, turnId: string | null) => client.handleMessage(JSON.stringify({
+    id, method: 'item/permissions/requestApproval',
+    params: { threadId, turnId, itemId: 'item-' + id, permissions: { fileSystem: { write: ['/fixture'] } } },
+  }));
+  const resolve = (requestId: string | number, threadId: string) => client.handleMessage(JSON.stringify({
+    method: 'serverRequest/resolved', params: { threadId, requestId },
+  }));
+  client.request = async method => {
+    if (method === 'turn/start') {
+      ask(0, 'thread-1', 'turn-1'); // Arrives alongside the start acknowledgement.
+      return { turn: { id: 'turn-1' } };
+    }
+    assert.equal(method, 'thread/read');
+    return { thread: { id: 'thread-1', turns: [{
+      id: 'turn-1', status: 'completed', items: [{ type: 'assistant_message', text: 'done' }],
+    }] } };
+  };
+  await client.startTurn({
+    threadId: 'thread-1', inputText: 'fixture',
+    onTurnStarted: async () => {
+      ask(1, 'thread-2', 'turn-1');
+      ask(2, 'thread-1', 'turn-2');
+      ask(3, 'thread-1', null);
+      ask(4, 'thread-1', 'turn-1');
+      ask(5, 'thread-1', 'turn-1');
+      resolve(0, 'thread-2');
+      resolve('0', 'thread-1');
+      resolve(4, 'thread-1');
+      assert.deepEqual(approvals, []);
+    },
+    onApprovalRequest: async request => {
+      approvals.push(request.requestId);
+      await client.respondToApproval({ requestId: request.requestId, option: 3 });
+    },
+  });
+  assert.deepEqual(approvals, ['0', '5']);
+  assert.deepEqual(responses.map(response => response.id), [0, 5]);
+  assert.ok(responses.every(response => Object.keys(response.result.permissions).length === 0));
+  assert.deepEqual(client.getPendingApprovals().map(request => request.requestId), ['1', '2', '3']);
+  assert.equal(client.listenerCount('approval_request'), 0);
 });
 
 test('CodexAppClient keeps waiting past the nominal timeout while an approval request is pending', async () => {

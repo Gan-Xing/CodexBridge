@@ -28,6 +28,7 @@ export function normalizeApprovalsReviewer(
   value: unknown,
 ): NonNullable<SessionSettings['approvalsReviewer']> | null {
   const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (normalized === 'guardian_subagent') return 'auto_review';
   if (normalized === 'user' || normalized === 'auto_review') {
     return normalized;
   }
@@ -117,7 +118,7 @@ export function resolvePermissionsState(
       accessPreset: 'default',
       approvalPolicy: settings?.approvalPolicy ?? 'on-request',
       sandboxMode: settings?.sandboxMode ?? 'workspace-write',
-      approvalsReviewer: reviewer ?? 'user',
+      approvalsReviewer: 'user',
       usesProfileDefaults: false,
     };
   }
@@ -128,7 +129,7 @@ export function resolvePermissionsState(
       accessPreset: 'default',
       approvalPolicy: settings?.approvalPolicy ?? 'on-request',
       sandboxMode: settings?.sandboxMode ?? 'workspace-write',
-      approvalsReviewer: reviewer ?? 'auto_review',
+      approvalsReviewer: 'auto_review',
       usesProfileDefaults: false,
     };
   }
@@ -174,7 +175,7 @@ export function resolvePermissionsState(
       accessPreset: legacyPreset,
       approvalPolicy: settings?.approvalPolicy ?? 'on-request',
       sandboxMode: settings?.sandboxMode ?? 'workspace-write',
-      approvalsReviewer: reviewer ?? 'user',
+      approvalsReviewer: 'user',
       usesProfileDefaults: false,
     };
   }
@@ -241,34 +242,15 @@ export function buildCodexPermissionRuntimeOverrides(
 ): {
   approvalPolicy: string | null;
   sandboxMode: string | null;
-  configOverrides: Record<string, unknown> | null;
+  approvalsReviewer: ResolvedPermissionsState['approvalsReviewer'];
 } {
   const resolved = resolvePermissionsState(settings);
-  switch (resolved.permissionsMode) {
-    case 'auto-review':
-      return {
-        approvalPolicy: resolved.approvalPolicy,
-        sandboxMode: resolved.sandboxMode,
-        configOverrides: { approvals_reviewer: 'auto_review' },
-      };
-    case 'default-permissions':
-      return {
-        approvalPolicy: resolved.approvalPolicy,
-        sandboxMode: resolved.sandboxMode,
-        configOverrides: { approvals_reviewer: 'user' },
-      };
-    case 'full-access':
-      return {
-        approvalPolicy: resolved.approvalPolicy,
-        sandboxMode: resolved.sandboxMode,
-        configOverrides: null,
-      };
-    case 'custom':
-    default:
-      return {
-        approvalPolicy: null,
-        sandboxMode: null,
-        configOverrides: null,
-      };
+  if (resolved.permissionsMode === 'custom') {
+    return { approvalPolicy: null, sandboxMode: null, approvalsReviewer: null };
   }
+  return {
+    approvalPolicy: resolved.approvalPolicy,
+    sandboxMode: resolved.sandboxMode,
+    approvalsReviewer: resolved.approvalsReviewer,
+  };
 }

@@ -855,8 +855,8 @@ function withNormalizedInitialPermissionsSettings(initialSettings: Partial<Sessi
     return initialSettings;
   }
   return {
-    ...buildPermissionsSettingsUpdate('default-permissions'),
     ...initialSettings,
+    ...buildPermissionsSettingsUpdate('default-permissions'),
   };
 }
 

@@ -176,7 +176,7 @@ test('members without email require a stable user claim in addition to the works
   assert.notEqual(readCloudIdentity(opts.authPath), member);
 });
 
-test('CLI check uses only help and version flags and detects missing Cloud support independently', async t => {
+test('CLI check detects Cloud support independently when a schema export is unavailable', async t => {
   const cwd = mkdtempSync(path.join(os.tmpdir(), 'codex cli check '));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const bin = path.join(cwd, 'mock.cjs');
@@ -193,7 +193,7 @@ test('CLI check uses only help and version flags and detects missing Cloud suppo
       console.log(help[key]);
     `);
     assert.deepEqual(await checkCodexCli(bin), {
-      version: '0.180.0', appServer: true, deviceLogin: true, cloud, cloudEnvironment: cloud,
+      version: '0.180.0', appServer: true, deviceLogin: true, cloud, cloudEnvironment: cloud, protocol: null,
     });
   }
   assert.equal((await checkCodexCli(path.join(cwd, 'missing'))).version, null);

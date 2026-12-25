@@ -55,6 +55,7 @@ Rules:
 
 Use these files for detailed implementation work:
 
+- [微信端 Codex 适配计划与验收步骤](./weixin-codex-upgrade.md) · 下一项为本地任务中途补充
 - [Codex Native API TODO](./codex-native-api.md) - retained for later
 - [Codex Gateway TODO](./codex-gateway.md) - paused
 - [Mission Control TODO](./mission-control.md) - paused

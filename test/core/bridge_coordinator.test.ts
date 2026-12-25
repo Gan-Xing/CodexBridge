@@ -5304,7 +5304,7 @@ test('/goal stays hidden until goals is enabled and then manages the native goal
     externalScopeId: 'wx-user-goal-1',
     text: '/goal',
   });
-  assert.equal(unavailable.messages[0]?.text ?? '', 'goals 实验功能当前未开启，所以 /goal 还不可用。');
+  assert.equal(unavailable.messages[0]?.text ?? '', '当前 Codex CLI 未启用或未提供 goals，暂时无法使用 /goal。');
 
   await runtime.services.bridgeCoordinator.handleInboundEvent({
     platform: 'weixin',
@@ -5407,6 +5407,88 @@ test('/goal stays hidden until goals is enabled and then manages the native goal
   assert.equal(cleared.messages[0]?.text ?? '', '已清除当前线程目标。');
   assert.equal(openai.threadGoals.has(session?.codexThreadId ?? ''), false);
 });
+
+test('/goal distinguishes native goal state from a running turn in Chinese and English', async () => {
+  const states = [
+    ['active', '目标状态：已启用', 'Goal status: active'],
+    ['paused', '目标状态：已暂停', 'Goal status: paused'],
+    ['blocked', '目标状态：受阻', 'Goal status: blocked'],
+    ['usageLimited', '目标状态：用量受限', 'Goal status: usage limited'],
+    ['usage_limited', '目标状态：用量受限', 'Goal status: usage limited'],
+    ['budgetLimited', '目标状态：预算受限', 'Goal status: budget limited'],
+    ['budget-limited', '目标状态：预算受限', 'Goal status: budget limited'],
+    ['complete', '目标状态：已完成', 'Goal status: complete'],
+    ['completed', '目标状态：已完成', 'Goal status: complete'],
+    ['unrecognized', '目标状态：待确认', 'Goal status: unconfirmed'],
+    ['', '目标状态：待确认', 'Goal status: unconfirmed'],
+  ];
+  for (const locale of ['zh-CN', 'en']) {
+    const { runtime, openai } = makeRuntime({
+      locale,
+      codexExperimentalFeaturesManager: makeFakeCodexExperimentalFeaturesManager([
+        { name: 'goals', maturity: 'stable', enabled: true },
+      ]),
+    });
+    const send = (text: string) => runtime.services.bridgeCoordinator.handleInboundEvent({
+      platform: 'weixin', externalScopeId: 'wx-goal-status', text,
+    });
+    const threadId = (await send('/new')).session.codexThreadId;
+    for (const [status, zh, en] of states) {
+      openai.threadGoals.set(threadId, { threadId, objective: 'test', status });
+      const result = await send('/goal');
+      assert.equal(result.messages[5]?.text, locale === 'en' ? en : zh, status);
+    }
+    assert.equal(openai.startTurnCalls.length, 0);
+  }
+});
+
+test('/goal does not announce successful changes that the provider did not confirm', async () => {
+  const { runtime, openai } = makeRuntime({
+    codexExperimentalFeaturesManager: makeFakeCodexExperimentalFeaturesManager([
+      { name: 'goals', maturity: 'stable', enabled: true },
+    ]),
+  });
+  const send = async (text: string) => (await runtime.services.bridgeCoordinator.handleInboundEvent({
+    platform: 'weixin', externalScopeId: 'wx-goal-change', text,
+  })).messages.map(message => message.text).join('\n');
+  await send('/new');
+  await send('/goal test');
+  openai.setThreadGoal = async ({ threadId }) => ({ ...openai.threadGoals.get(threadId), status: 'blocked' });
+  const blocked = await send('/goal resume');
+  assert.match(blocked, /目标状态：受阻/);
+  assert.doesNotMatch(blocked, /已恢复|已立即更新/);
+  openai.setThreadGoal = async () => null;
+  assert.match(await send('/goal pause'), /未确认/);
+  assert.match(await send('/goal test2'), /未确认/);
+  openai.clearThreadGoal = async () => false;
+  assert.match(await send('/goal clear'), /未确认/);
+});
+
+test('/goal offers an approval hint only for a blocked goal with a matching pending request', async () => {
+  const { runtime, openai } = makeRuntime({
+    codexExperimentalFeaturesManager: makeFakeCodexExperimentalFeaturesManager([
+      { name: 'goals', maturity: 'stable', enabled: true },
+    ]),
+  });
+  const scope = { platform: 'weixin', externalScopeId: 'wx-goal-blocked' };
+  const send = (text: string) => runtime.services.bridgeCoordinator.handleInboundEvent({ ...scope, text });
+  const session = (await send('/new')).session;
+  const threadId = session.codexThreadId;
+  const status = async () => (await send('/goal')).messages.map(message => message.text).join('\n');
+  openai.threadGoals.set(threadId, { threadId, objective: 'test', status: 'blocked' });
+  assert.doesNotMatch(await status(), /\/allow/);
+  runtime.services.activeTurns.beginScopeTurn(scope, {
+    bridgeSessionId: session.bridgeSessionId, threadId, turnId: 'turn-1',
+  });
+  runtime.services.activeTurns.addPendingApproval(scope, {
+    requestId: 'approval-1', kind: 'command', threadId, turnId: 'turn-1',
+    itemId: 'item-1', reason: 'test', availableDecisionKeys: ['decline'],
+  });
+  assert.match(await status(), /\/allow/);
+  runtime.services.activeTurns.updateScopeTurn(scope, { threadId: 'other-thread' });
+  assert.doesNotMatch(await status(), /\/allow/);
+});
+
 test('/compact compacts the current bound openai-default thread and keeps the binding when the thread id is unchanged', async () => {
   const { runtime, openai } = makeRuntime();
 
@@ -5959,7 +6041,7 @@ test('permissions help after a mode leaves the access setting unchanged', async 
   assert.deepEqual(runtime.services.bridgeSessions.getSessionSettings(session.id), settings);
 });
 
-test('/allow -h and /deny -h mention the full-access workaround for approval issues', async () => {
+test('/allow and /deny help recommend checking status without raising permissions', async () => {
   const { runtime } = makeRuntime();
 
   const allowResult = await runtime.services.bridgeCoordinator.handleInboundEvent({
@@ -5975,10 +6057,10 @@ test('/allow -h and /deny -h mention the full-access workaround for approval iss
 
   const allowText = allowResult.messages[0]?.text ?? '';
   const denyText = denyResult.messages[0]?.text ?? '';
-  assert.match(allowText, /\/perm full-access/);
-  assert.match(allowText, /只对下一轮生效/);
-  assert.match(denyText, /\/perm full-access/);
-  assert.match(denyText, /只对下一轮生效/);
+  for (const help of [allowText, denyText]) {
+    assert.match(help, /\/st 核对状态/);
+    assert.doesNotMatch(help, /full-access|只对下一轮生效/);
+  }
 });
 
 test('/stop reports when there is no active turn to interrupt', async () => {
@@ -13144,10 +13226,10 @@ test('/permissions shows official four-mode access settings and updates the mode
     text: '/permissions',
   });
 
-  assert.equal(statusBefore.messages[0]?.text ?? '', '当前权限模式：请求批准');
+  assert.equal(statusBefore.messages[0]?.text ?? '', '已选权限模式：请求批准');
   assert.equal(statusBefore.messages[1]?.text ?? '', '审批策略：on-request');
   assert.equal(statusBefore.messages[2]?.text ?? '', '沙箱模式：workspace-write');
-  assert.equal(statusBefore.messages[3]?.text ?? '', '审查人：user');
+  assert.equal(statusBefore.messages[3]?.text ?? '', '审查人设置：user');
   assert.equal(statusBefore.messages[5]?.text ?? '', '可选命令：');
   assert.equal(statusBefore.messages[6]?.text ?? '', '- /permissions default-permissions');
   assert.equal(statusBefore.messages[7]?.text ?? '', '- /permissions auto-review');
@@ -13157,7 +13239,7 @@ test('/permissions shows official four-mode access settings and updates the mode
   assert.equal(statusBefore.messages[12]?.text ?? '', '- default-permissions：工作区可写，越界时请求批准');
   assert.equal(statusBefore.messages[13]?.text ?? '', '- auto-review：工作区可写，由审查代理处理合格审批');
   assert.equal(statusBefore.messages[14]?.text ?? '', '- full-access：不审批 + 完全访问');
-  assert.equal(statusBefore.messages[15]?.text ?? '', '- custom：使用本地 config.toml 配置');
+  assert.equal(statusBefore.messages[15]?.text ?? '', '- custom：沿用 Codex 线程或本地配置');
 
   const updated = await runtime.services.bridgeCoordinator.handleInboundEvent({
     platform: 'weixin',
@@ -13165,10 +13247,10 @@ test('/permissions shows official four-mode access settings and updates the mode
     text: '/permissions full-access',
   });
 
-  assert.equal(updated.messages[0]?.text ?? '', '已切换权限模式：完全访问权限');
+  assert.equal(updated.messages[0]?.text ?? '', '已保存权限模式：完全访问权限');
   assert.equal(updated.messages[1]?.text ?? '', '审批策略：never');
   assert.equal(updated.messages[2]?.text ?? '', '沙箱模式：danger-full-access');
-  assert.equal(updated.messages[3]?.text ?? '', '审查人：不适用');
+  assert.equal(updated.messages[3]?.text ?? '', '审查人设置：不适用');
   assert.equal(updated.messages[4]?.text ?? '', '下一轮生效。');
 
   await runtime.services.bridgeCoordinator.handleInboundEvent({
@@ -13216,8 +13298,9 @@ test('/permissions supports auto-review and custom official modes', async () => 
     externalScopeId: 'wx-user-1',
     text: '/permissions auto-review',
   });
-  assert.equal(autoReview.messages[0]?.text ?? '', '已切换权限模式：替我审批');
-  assert.equal(autoReview.messages[3]?.text ?? '', '审查人：auto_review');
+  assert.equal(autoReview.messages[0]?.text ?? '', '已保存权限模式：替我审批');
+  assert.equal(autoReview.messages[3]?.text ?? '', '审查人设置：auto_review');
+  assert.match(autoReview.messages[4]?.text ?? '', /待确认/);
 
   await runtime.services.bridgeCoordinator.handleInboundEvent({
     platform: 'weixin',
@@ -13233,10 +13316,50 @@ test('/permissions supports auto-review and custom official modes', async () => 
     externalScopeId: 'wx-user-1',
     text: '/permissions custom',
   });
-  assert.equal(custom.messages[0]?.text ?? '', '已切换权限模式：自定义 (config.toml)');
-  assert.equal(custom.messages[1]?.text ?? '', '审批策略：由配置文件决定');
-  assert.equal(custom.messages[2]?.text ?? '', '沙箱模式：由配置文件决定');
-  assert.equal(custom.messages[3]?.text ?? '', '审查人：由配置文件决定');
+  assert.equal(custom.messages[0]?.text ?? '', '已保存权限模式：自定义 (config.toml)');
+  assert.equal(custom.messages[1]?.text ?? '', '审批策略：沿用 Codex 线程或配置');
+  assert.equal(custom.messages[2]?.text ?? '', '沙箱模式：沿用 Codex 线程或配置');
+  assert.equal(custom.messages[3]?.text ?? '', '审查人设置：沿用 Codex 线程或配置');
+});
+
+test('/new preserves explicit reviewer intent while a fresh scope starts with manual review', async () => {
+  const { runtime } = makeRuntime();
+  const scope = { platform: 'weixin', externalScopeId: 'wx-reviewer-rebind' };
+  const send = (text: string) => runtime.services.bridgeCoordinator.handleInboundEvent({ ...scope, text });
+  const open = async () => {
+    const { session } = await send('/new');
+    return runtime.services.bridgeSessions.getSessionSettings(session.bridgeSessionId);
+  };
+  assert.equal((await open()).approvalsReviewer, 'user');
+  await send('/permissions auto-review');
+  const automatic = await open();
+  assert.equal(automatic.permissionsMode, 'auto-review');
+  assert.equal(automatic.approvalsReviewer, 'auto_review');
+  await send('/permissions default-permissions');
+  assert.equal((await open()).approvalsReviewer, 'user');
+  await send('/permissions custom');
+  const custom = await open();
+  assert.equal(custom.permissionsMode, 'custom');
+  assert.equal(custom.approvalsReviewer, null);
+});
+
+test('an unconfirmed approval reviewer is explained without retrying or leaking policy details', async () => {
+  for (const locale of ['zh-CN', 'en']) {
+    const { runtime, openai } = makeRuntime({ locale });
+    let attempts = 0;
+    openai.startTurn = async () => {
+      attempts++;
+      throw Object.assign(new Error('private policy details'), { code: 'CODEX_REVIEWER_UNCONFIRMED' });
+    };
+    const result = await runtime.services.bridgeCoordinator.handleInboundEvent({
+      platform: 'weixin', externalScopeId: 'wx-reviewer-failure', text: 'hello',
+    });
+    assert.equal(attempts, 1);
+    assert.equal(result.meta?.codexTurn?.outputState, 'provider_error');
+    const text = result.meta.codexTurn.errorMessage;
+    assert.match(text, locale === 'en' ? /prompt was not sent/ : /本轮消息未提交/);
+    assert.doesNotMatch(text, /private policy details|full-access/);
+  }
 });
 
 test('bridge coordinator converts Codex turn timeout into a user-visible timeout state', async () => {
@@ -13394,7 +13517,7 @@ test('bridge coordinator rewrites approved execution stalls into a workaround hi
   assert.equal(result.meta?.codexTurn?.outputState, 'provider_error');
   assert.equal(
     result.meta?.codexTurn?.errorMessage,
-    '审批已通过，但 Codex 未继续执行。可先 /stop，再发送 /perm full-access，然后 /retry 重新执行；该设置仅对下一轮生效。',
+    '审批已通过，但 Codex 未继续执行。请用 /st 查看状态，核对已执行的操作后再决定是否用 /retry 重试。',
   );
 });
 

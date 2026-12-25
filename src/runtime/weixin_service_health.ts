@@ -5,6 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { WeixinServiceActivity } from '../platforms/weixin/plugin.js';
 import { createCodexCliLaunchSpec } from '../providers/codex/cli_command.js';
+import { readCodexProtocol, supportsReviewerSwitching } from '../providers/codex/cli_capabilities.js';
 
 export async function readCodexDiskVersion(bin: string): Promise<string> {
   const spec = createCodexCliLaunchSpec({ command: bin, args: ['--version'] });
@@ -78,6 +79,7 @@ export class WeixinServiceHealth {
     private readonly isBusy: () => boolean,
     private readonly readVersion = readCodexDiskVersion,
     private readonly now = Date.now,
+    private readonly readProtocol = readCodexProtocol,
   ) {
     const account = createHash('sha256').update(accountId ?? '').digest('hex').slice(0, 16);
     const previous = readHealthSnapshot(stateDir);
@@ -138,6 +140,7 @@ export class WeixinServiceHealth {
   private async prepare() {
     const replacements: Replacement[] = [];
     const bins = new Set(this.profiles.map(profile => profile.bin));
+    const checked = new Set<string>();
     try {
       for (const bin of bins) {
         try { this.diskVersions.set(bin, await this.readVersion(bin)); }
@@ -155,6 +158,14 @@ export class WeixinServiceHealth {
           continue;
         }
         this.snapshot.reload = 'validating';
+        // Check each changed executable once, never during normal polling or on an active turn.
+        if (!checked.has(profile.bin)) {
+          if (!supportsReviewerSwitching(await this.readProtocol(profile.bin))) {
+            throw new Error('New backend cannot confirm approval reviewer changes');
+          }
+          checked.add(profile.bin);
+        }
+        if (this.closed) return;
         const candidate = profile.create();
         replacements.push({ profile, previous, candidate });
         await candidate.start();

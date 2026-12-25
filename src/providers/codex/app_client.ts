@@ -4,6 +4,8 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { normalizeApprovalsReviewer } from '../../core/permissions_mode.js';
+import type { ApprovalsReviewer } from '../../types/core.js';
 import { writeSequencedStderrLine } from '../../core/sequenced_stderr.js';
 import { readCodexAccountIdentity } from './auth_state.js';
 import { createCodexCliLaunchSpec } from './cli_command.js';
@@ -370,6 +372,9 @@ export class CodexAppClient extends EventEmitter {
 
   runningVersion: string | null = null;
 
+  // Only observations from the current app-server connection, never a requested value.
+  private readonly threadReviewers = new Map<string, ApprovalsReviewer | null>();
+
   startPromise: Promise<void> | null;
 
   childStartError: Error | null;
@@ -472,6 +477,7 @@ export class CodexAppClient extends EventEmitter {
   }
 
   async stop(): Promise<void> {
+    this.threadReviewers.clear();
     this.connected = false;
     this.socket?.close();
     this.socket = null;
@@ -534,6 +540,7 @@ export class CodexAppClient extends EventEmitter {
     serviceTier = null,
     sandboxMode = null,
     approvalPolicy = null,
+    approvalsReviewer = null,
     configOverrides = null,
     ephemeral = null,
   }: {
@@ -543,6 +550,7 @@ export class CodexAppClient extends EventEmitter {
     serviceTier?: string | null;
     sandboxMode?: string | null;
     approvalPolicy?: string | null;
+    approvalsReviewer?: ApprovalsReviewer | null;
     configOverrides?: Record<string, unknown> | null;
     ephemeral?: boolean | null;
   } = {}): Promise<ProviderThreadStartResult> {
@@ -569,7 +577,9 @@ export class CodexAppClient extends EventEmitter {
     if (configOverrides && Object.keys(configOverrides).length > 0) {
       requestPayload.config = configOverrides;
     }
+    if (approvalsReviewer) requestPayload.approvalsReviewer = approvalsReviewer;
     const result: any = await this.request('thread/start', requestPayload, { timeoutMs: 30_000 });
+    this.recordReviewer(result.thread.id, result.approvalsReviewer);
     return {
       threadId: String(result.thread.id),
       cwd: result.cwd ? String(result.cwd) : null,
@@ -578,7 +588,7 @@ export class CodexAppClient extends EventEmitter {
   }
 
   async resumeThread({ threadId }: { threadId: string }): Promise<unknown> {
-    return this.request('thread/resume', {
+    const result = await this.request('thread/resume', {
       threadId,
       excludeTurns: true,
       cwd: null,
@@ -593,13 +603,68 @@ export class CodexAppClient extends EventEmitter {
       experimentalRawEvents: true,
       persistExtendedHistory: false,
     }, { timeoutMs: 30_000 });
+    this.recordReviewer(threadId, result?.thread?.id === threadId ? result.approvalsReviewer : null);
+    return result;
+  }
+
+  private recordReviewer(threadId: string, reviewer: unknown): void {
+    this.threadReviewers.delete(threadId);
+    if (this.threadReviewers.size >= 256) {
+      this.threadReviewers.delete(this.threadReviewers.keys().next().value);
+    }
+    this.threadReviewers.set(threadId, normalizeApprovalsReviewer(reviewer));
+  }
+
+  private async confirmReviewer(threadId: string, expected: ApprovalsReviewer): Promise<void> {
+    // A cold resume may fail for a stale thread. Let the normal recovery path handle that.
+    if (!this.threadReviewers.has(threadId)) await this.resumeThread({ threadId });
+    const current = this.threadReviewers.get(threadId);
+    if (current === expected) return;
+    if (current) {
+      try {
+        // An already loaded thread ignores overrides on resume. Update it without
+        // sending the prompt, then check the server's notification or read it back.
+        await this.request('thread/settings/update', {
+          threadId, approvalsReviewer: expected,
+        }, { timeoutMs: 15_000 });
+        const needsConfirmation = () => this.threadReviewers.has(threadId)
+          && this.threadReviewers.get(threadId) !== expected;
+        // New threads have no resumable rollout until their first turn.
+        if (needsConfirmation()) await this.waitForReviewerNotification(threadId, expected);
+        // A close, archive or disconnect invalidates the pending check. Do not
+        // reopen a thread the user has just closed to read its settings back.
+        if (needsConfirmation()) await this.resumeThread({ threadId });
+        if (this.threadReviewers.get(threadId) === expected) return;
+      } catch {
+        // Transport and policy errors can contain private data. Fail closed below.
+      }
+    }
+    this.threadReviewers.delete(threadId);
+    throw Object.assign(new Error('Codex could not confirm the requested approval reviewer. No prompt was sent.'), {
+      code: 'CODEX_REVIEWER_UNCONFIRMED',
+    });
+  }
+
+  private waitForReviewerNotification(threadId: string, expected: ApprovalsReviewer): Promise<void> {
+    return new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        this.off('notification', onNotification);
+        resolve();
+      };
+      const onNotification = () => {
+        if (!this.threadReviewers.has(threadId) || this.threadReviewers.get(threadId) === expected) finish();
+      };
+      const timer = setTimeout(finish, 250);
+      this.on('notification', onNotification);
+    });
   }
 
   async getThreadGoal(threadId: string): Promise<ProviderThreadGoal | null> {
     const result: any = await this.request('thread/goal/get', {
       threadId,
     }, { timeoutMs: 10_000 });
-    return mapThreadGoal(result?.goal ?? null);
+    return mapThreadGoal(result?.goal, threadId);
   }
 
   async setThreadGoal({
@@ -633,7 +698,13 @@ export class CodexAppClient extends EventEmitter {
         });
       }
     }
-    return mapThreadGoal(result?.goal ?? null);
+    const saved = mapThreadGoal(result?.goal, threadId);
+    if (!saved || (objective != null && saved.objective !== objective.trim())) return null;
+    if (!suppressAutoTurn) return saved;
+    // The automatic turn can finish or become blocked before interruption.
+    // Confirm the same goal after that transition, without retrying the write.
+    const current = await this.getThreadGoal(threadId).catch(() => null);
+    return current?.objective === saved.objective ? current : null;
   }
 
   async clearThreadGoal(threadId: string): Promise<boolean> {
@@ -710,6 +781,7 @@ export class CodexAppClient extends EventEmitter {
     personality = null,
     sandboxMode = null,
     approvalPolicy = null,
+    approvalsReviewer = null,
     configOverrides = null,
     collaborationMode = 'default',
     developerInstructions = '',
@@ -728,6 +800,7 @@ export class CodexAppClient extends EventEmitter {
     personality?: string | null;
     sandboxMode?: string | null;
     approvalPolicy?: string | null;
+    approvalsReviewer?: ApprovalsReviewer | null;
     configOverrides?: Record<string, unknown> | null;
     collaborationMode?: string;
     developerInstructions?: string;
@@ -787,9 +860,14 @@ export class CodexAppClient extends EventEmitter {
       requestPayload.sandboxPolicy = sandboxPolicy;
       (requestPayload.settings as Record<string, unknown>).sandboxPolicy = sandboxPolicy;
     }
-    if (configOverrides && Object.keys(configOverrides).length > 0) {
-      requestPayload.config = configOverrides;
+    // Older bridge callers supplied the reviewer under config, which turn/start ignores.
+    const { approvals_reviewer, ...otherConfig } = configOverrides ?? {};
+    const reviewer = approvalsReviewer ?? normalizeApprovalsReviewer(approvals_reviewer);
+    if (reviewer) {
+      await this.confirmReviewer(threadId, reviewer);
+      requestPayload.approvalsReviewer = reviewer;
     }
+    if (Object.keys(otherConfig).length > 0) requestPayload.config = otherConfig;
     if (typeof model === 'string' && model.trim()) {
       requestPayload.model = model;
       (requestPayload.settings as Record<string, unknown>).model = model;
@@ -1241,6 +1319,7 @@ export class CodexAppClient extends EventEmitter {
       });
     });
     this.child.on('exit', () => {
+      this.threadReviewers.clear();
       this.connected = false;
       this.socket = null;
       this.transportKind = null;
@@ -1312,6 +1391,7 @@ export class CodexAppClient extends EventEmitter {
             this.connected = true;
             ws.addEventListener('message', (message) => this.handleMessage(String(message.data)));
             ws.addEventListener('close', () => {
+              this.threadReviewers.clear();
               this.connected = false;
               this.socket = null;
             });
@@ -1335,6 +1415,7 @@ export class CodexAppClient extends EventEmitter {
   }
 
   async initialize(): Promise<void> {
+    this.threadReviewers.clear();
     const handshake = await this.request('initialize', {
       clientInfo: this.clientInfo,
       capabilities: {
@@ -1440,6 +1521,18 @@ export class CodexAppClient extends EventEmitter {
     }
 
     if ('method' in message) {
+      const threadId = message.params?.threadId;
+      if (message.method === 'thread/settings/updated' && this.threadReviewers.has(threadId)) {
+        this.recordReviewer(threadId, message.params.threadSettings?.approvalsReviewer);
+      } else if (message.method === 'thread/closed' || message.method === 'thread/archived') {
+        this.threadReviewers.delete(threadId);
+      } else if (message.method === 'serverRequest/resolved') {
+        const id = message.params?.requestId;
+        const pending = this.pendingApprovals.get(String(id));
+        if (pending && pending.rpcResponseId === id && pending.request.threadId === threadId) {
+          this.pendingApprovals.delete(pending.rpcId);
+        }
+      }
       this.noteApprovedExecutionSignalFromNotification(message);
       this.logDebug('rpc_notification', summarizeNotificationMessage(message));
       if ('id' in message && this.handleServerRequest(message)) {
@@ -1825,6 +1918,11 @@ export class CodexAppClient extends EventEmitter {
       terminalSettleMs,
     });
     try {
+      // A fast server can ask before turn/start resolves or while the bridge
+      // binds the turn to a chat. Never replay a request without an exact turn.
+      for (const request of this.getPendingApprovals({ threadId, turnId })) {
+        if (request.turnId === turnId) onApprovalEvent(request);
+      }
       while (true) {
         // stdio relies on notifications. A cancelled approval can finish with no assistant text.
         if (interrupted) return interruption();
@@ -2797,7 +2895,7 @@ function summarizeRpcParams(method: string, params: any) {
     case 'thread/goal/set':
       return {
         threadId: String(params?.threadId ?? ''),
-        objective: typeof params?.objective === 'string' ? params.objective : null,
+        hasObjective: typeof params?.objective === 'string',
         status: typeof params?.status === 'string' ? params.status : null,
       };
     case 'thread/compact/start':
@@ -2846,7 +2944,10 @@ function summarizeRpcResult(method: string, result: any) {
   switch (method) {
     case 'thread/goal/get':
     case 'thread/goal/set':
-      return mapThreadGoal(result?.goal ?? null);
+      return result?.goal ? {
+        threadId: result.goal.threadId ?? result.goal.thread_id ?? null,
+        status: typeof result.goal.status === 'string' ? result.goal.status : 'unknown',
+      } : null;
     case 'thread/goal/clear':
       return {
         cleared: result?.cleared === true,
@@ -2910,8 +3011,8 @@ function summarizeThreadReadResult(thread: any) {
   };
 }
 
-function mapThreadGoal(raw: any): ProviderThreadGoal | null {
-  if (!raw || typeof raw !== 'object') {
+function mapThreadGoal(raw: any, threadId: string): ProviderThreadGoal | null {
+  if (!raw || typeof raw !== 'object' || (raw.threadId ?? raw.thread_id) !== threadId) {
     return null;
   }
   const objective = typeof raw.objective === 'string' ? raw.objective.trim() : '';
@@ -2919,9 +3020,9 @@ function mapThreadGoal(raw: any): ProviderThreadGoal | null {
     return null;
   }
   return {
-    threadId: String(raw.threadId ?? raw.thread_id ?? ''),
+    threadId,
     objective,
-    status: typeof raw.status === 'string' ? raw.status : 'active',
+    status: typeof raw.status === 'string' && raw.status.trim() ? raw.status.trim() : 'unknown',
     tokenBudget: Number.isFinite(raw.tokenBudget) ? Number(raw.tokenBudget) : null,
     tokensUsed: Number.isFinite(raw.tokensUsed) ? Number(raw.tokensUsed) : null,
     timeUsedSeconds: Number.isFinite(raw.timeUsedSeconds) ? Number(raw.timeUsedSeconds) : null,
