@@ -278,11 +278,44 @@ Send `/th -c` to browse that account’s Codex Cloud threads, including ones sta
 | `/status` | `/st` | See the destination of the next message along with local status. |
 | `/status --cloud [number]` | `/st -c [number]` | Show the latest state this bridge recorded. Omit the number for the selected thread. |
 | `/cloud result [number]` | `/cl -r [number]` | Read the last successful reply the bridge saved. |
+| `/new --cloud --image [prompt]` | `/nc -i [prompt]` | Wait for a screenshot before creating a new Cloud thread. |
+| `/cloud reply --image [prompt]` | `/cl -q -i [prompt]` | Wait for a screenshot for the selected Cloud conversation. |
+| `/cloud confirm <code>` | `/cl -ok <code>` | Submit the reviewed images and prompt together. |
+| `/cloud cancel` | `/cl -x` | Clear pending Cloud images and their prompt. |
+| `/models --cloud` | `/ms -c` | List the account's Cloud models. |
+| `/model --cloud` | `/m -c` | Check the selected Cloud thread's saved model and reasoning effort. |
 | `/open --local` | `/o -l` | Return to the previous local conversation. A previously submitted Cloud task can continue. |
 
 Local threads keep their own numbers and navigation. Use `/o 2` to open local thread 2, `/nx` and `/pv` to page through local threads, and `/n [directory]` to create a local thread. The Cloud forms `/cloud list`, `/cl -ls -nx`, `/cl -ls -pv`, `/cloud open <number>`, `/cloud reply <prompt>` and `/cloud local` remain available. Use `/cl -h` for all Cloud action shortcuts.
 
-Cloud accepts text. An attachment prompts for a text message. A prompt can contain command flags. To start a prompt with a flag, send `/nc -- --help 是什么意思？`.
+A prompt can contain command flags. To start a prompt with a flag, send `/nc -- --help 是什么意思？`.
+
+#### Send screenshots to Cloud
+
+1. Start with `/nc -i`, or choose an environment and a prompt with `/nc -e <environment-id> -i Explain this error`. To continue Cloud #2, first send `/o -c 2`, then `/cl -q -i Explain this error`.
+2. Send up to four static PNG or JPEG images using WeChat's image picker. If you already have a Cloud target selected, you can send the pictures first and the prompt in a separate message. A later text message replaces the pending prompt. Additional images join the same batch.
+3. Check the account label, project or environment for a new thread, or the Cloud number and UUID for an existing thread. Verify the count and prompt preview. Each edit changes the confirmation code. Send `/cl -ok <code>` using the latest code. Only the originating DM can confirm.
+4. Review the pending submission with `/st -c`. Cancel with `/cl -x`. A changed login or destination, restart or five minutes of inactivity invalidates the draft. If an image fails to load or the draft expires, resend the images or cancel before sending text alone.
+
+Cloud image submission needs a CLI with `--image` on the relevant command. The bridge checks the file contents even when WeChat saves an image as `.bin`. It uses the existing FFmpeg tool to decode one frame, remove source metadata and limit the long edge to 2048 pixels. The decoder accepts up to 20 million pixels. Animated images, files sent as documents, audio and video are unsupported. Crop a long page or split it into screenshots if necessary. Before and after conversion, the combined base64 data URLs and UTF-8 prompt must fit within 3.75 MiB minus 8 KiB reserved for request metadata.
+
+Crop or obscure private information **before** sending a screenshot to WeChat. The bridge removes the downloaded image after taking its in-memory snapshot. On confirmation, it writes private CLI input files until the CLI announces the thread or exits. It cleans up leftover staging directories on the next service startup. WeChat messages, delivery receipts, saved replies and any content already submitted to Cloud have separate retention. Cancellation only discards pending uploads.
+
+#### Choose a Cloud model and reasoning effort
+
+| Goal | Example |
+| --- | --- |
+| List model IDs, reasoning levels and image support for the signed-in account | `/ms -c` |
+| Read the selected Cloud thread's saved model and effort | `/m -c` |
+| Create a thread with a model and optional effort | `/nc -m <model> -r high Review the failing checks` |
+| Prepare a screenshot for a specific project and model | `/nc -e <environment-id> -m <model> -i Diagnose the screenshot` |
+| Change the selected Cloud thread's effort with the next task | `/cl -q -r low Summarize the result` |
+
+Replace placeholders and example effort levels with values from your own environment and `/ms -c`. Use `--model`, `--effort`, `--env` and `--image` for the long options. Put options before the first prompt word. A new task with an explicit effort requires a model so the bridge can validate that combination. Use `-i` to wait for a screenshot. Without it, a task supplied as text starts immediately.
+
+Cloud saves these settings on the thread. Codex CLI 0.180.0 supports model selection at creation and effort updates on resume. To change models, start a new Cloud thread. The bridge checks the active login, CLI and model catalog before sending explicit settings. For an existing thread it reads the model by UUID. If verification fails, the task stays unsent. After a completed task with explicit settings, the bridge checks what Cloud saved. A mismatch or missing readback does not replay the task. Use `/m -c` to verify.
+
+These commands use a personal Cloud login or the explicitly authorized scanner's host login. Shared-host fallback users can use `/lg -c` for their own catalog. The local `/m` and `/ms` commands continue to manage local models. Plain Cloud follow-ups inherit the remote thread settings. The bridge leaves unrelated projects and accounts unchanged.
 
 #### Host setup and shared access
 

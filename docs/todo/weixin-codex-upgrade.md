@@ -1,8 +1,8 @@
 # 微信端 Codex 适配计划
 
-更新于 2026-12-25。[第一阶段 PR #35](https://github.com/Gan-Xing/CodexBridge/pull/35) 与[第二阶段 PR #36](https://github.com/Gan-Xing/CodexBridge/pull/36) 已完成代码及隔离验证。真实微信私聊和生产账号尚未联调。第三、第四阶段为计划。
+更新于 2026-12-25。[第一阶段 PR #35](https://github.com/Gan-Xing/CodexBridge/pull/35) 与[第二阶段 PR #36](https://github.com/Gan-Xing/CodexBridge/pull/36) 已完成代码及隔离验证。真实微信私聊和生产账号尚未联调。第三阶段已完成代码和隔离验证，第四阶段为计划。
 
-**下一步是 3.1。** 先写云端截图新建和续聊的失败用例，再接入选择目标、确认上传和取消清理。每完成一项，在本文件勾选并记录验证范围、提交或 PR、未验证项和下一步。
+**下一步先做第三阶段真机验收，下一项开发是 4.1 微信语音。** 先覆盖微信已有转写、没有转写和模型不支持音频的情况。每完成一项，在本文件勾选并记录验证范围、提交或 PR、未验证项和下一步。
 
 ## 1. 兼容性与可信状态
 
@@ -85,9 +85,34 @@ CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/code
 
 ## 3. 扩展云端任务
 
-- [ ] **3.1 微信截图。** 在 [云端会话](../../src/core/weixin_cloud_sessions.ts) 和 [CLI 调用](../../src/providers/codex/cloud_exec.ts) 接入 [图片参数](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/exec/src/remote.rs#L157-L207)。先支持静态截图，标明目标账号和会话，确认后上传。校验格式、数量和编码后大小。切换目标、取消、失败后清理。分别验证新建和续聊，不得静默丢图只发文字。
-- [ ] **3.2 模型与推理强度。** 检查当前 CLI 和目标模型的 `--model`、`--effort` 支持情况。明确云端线程会保留设置。验收本地与云端、不同账号及不同项目之间互不覆盖。参数不支持时明确提示。
+- [x] **3.1 微信截图。** 在 [云端会话](../../src/core/weixin_cloud_sessions.ts) 和 [CLI 调用](../../src/providers/codex/cloud_exec.ts) 接入 [图片参数](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/exec/src/remote.rs#L157-L207)。先支持静态截图，标明目标账号和会话，确认后上传。校验格式、数量和编码后大小。切换目标、取消、失败后清理。分别验证新建和续聊，不得静默丢图只发文字。
+- [x] **3.2 模型与推理强度。** 检查当前 CLI 和目标模型的 `--model`、`--effort` 支持情况。明确云端线程会保留设置。验收本地与云端、不同账号及不同项目之间互不覆盖。参数不支持时明确提示。
 - [ ] 用真实测试账号完成两条路径的端到端验证。第一阶段只核对了 CLI 能力，图片离线试验止于登录检查。
+
+### 第三阶段回归步骤
+
+1. 按第一阶段步骤执行类型检查、构建和隔离测试。切换 `CODEX_REAL_BIN` 后运行 `npm run codex:check`。检查新建、续聊的 `cloudImages` 和 `cloudResumeImages`，以及 `cloudModel`、`cloudEffort`、`cloudResumeEffort`。这些是 CLI 参数检查，账号权限与远端接收另行核对。
+2. 对两个版本分别运行以下测试。第一条覆盖微信路由、目录、权限、图文同发和异常清理，第二条使用真实 CLI、独立临时目录和空登录。使用测试账号时也请保留空登录测试的隔离措施。
+
+```bash
+npm test -- test/core/weixin_cloud_sessions.test.ts test/core/weixin_cloud_uploads.test.ts test/core/weixin_cloud_models.test.ts test/providers/codex/cloud_directory.test.ts test/providers/codex/cloud_directory_refresh.test.ts test/providers/codex/cloud_exec.test.ts
+CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/codex/cloud_screenshots.test.ts
+```
+
+| CLI | 新建及续聊截图 | 选择模型与推理强度 |
+| --- | --- | --- |
+| 0.172.0-alpha.2 | 缺少 `--cloud`，阻止上传 | 不启用云端参数，本地能力独立 |
+| 0.180.0 | 两条路径带两张测试图片均通过参数与图片解析，止于登录检查 | 新建指定模型及强度、续聊修改强度均到达登录检查。真实 CLI 明确拒绝续聊换模型 |
+
+[上游截图大小限制](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/cloud-client/src/turns.rs#L13) 按整个请求计算。桥接端为请求元数据预留 8 KiB，转换前后核对所有图片的 data URL 字节数和 UTF-8 说明。模型可用性来自当前账号的[模型目录](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/cloud-client/src/lib.rs#L211-L257)，续聊时按 [UUID 读取会话](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/cloud-client/src/lib.rs#L282-L296)。[微信操作说明](../usage/weixin-slash-commands.md#send-screenshots-to-cloud)
+
+### 第三阶段真机验收
+
+- [ ] 在测试私聊里用 `/lg -c -s` 核对身份。准备两个可丢弃的云端项目和一张只含随机测试编号的截图。避免放入凭据、客户数据或真实工作内容。
+- [ ] 新建时先发 `/nc -e <环境ID> -i`，再发截图和“只读出图中的测试编号”。确认前核对云端尚未收到图片，检查账号标识、环境和数量。发送 `/cl -ok <本次确认码>`，核对返回编号及云端线程中只有一份任务。
+- [ ] 续聊时用 `/o -c <编号>` 选中目标。先发另一张图，再发说明，用 `/st -c` 查看，分别验证取消、改说明、切换项目和过期后旧码无效。重发并确认，核对续聊 UUID 未变。下载不全和超限时不能单发说明。
+- [ ] 用 `/ms -c` 选择真实账号可用的模型及强度。用 `/nc -m <模型> -r <强度> <任务>` 新建，再用 `/cl -q -r <另一强度> <任务>` 续聊。对照客户端和 `/m -c` 核对保留值。用第二个账号、另一个项目和本地 `/m` 核对隔离。共享回退账号不读取宿主模型目录。
+- [ ] 记录 CLI 版本、系统、日期、是否通过和剩余风险，不记录真实截图、账号标识或登录信息。核对后再决定是否部署。
 
 ## 4. 语音、持续任务和用量
 
@@ -109,3 +134,5 @@ CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/code
 | 2026-12-25 | 2.3 按需进度 | `0a3d354` 添加进度视图。`/st` 和 `/st -d` 展示最新步骤、待处理事项、文件数和仍在运行的 MCP 工具进度。两版 CLI 的两种连接均完成文件与计划核对。0.180.0 能读取 MCP 后台任务，0.172.0-alpha.2 已验证缺失时留空。另测限频恢复、并行工具、重复更新及旧提示清理。下一项 3.1。 |
 | 2026-12-25 | 第二阶段最终回归 | `69b68f5` 保留绑定期间已结束回合的最终答复，断线时清理遗留审批。Linux、Node.js 24 下构建、两项类型检查及四个子包边界和类型检查通过。主项目 741 项通过、51 项跳过，子包合计 336 项通过、1 项跳过，零失败。另行指定两版 CLI，第一、二阶段的 28 项隔离集成测试全部通过。未部署，仍需真机验收。下一项 3.1。 |
 | 2026-12-25 | 跨平台测试清理 | [#36](https://github.com/Gan-Xing/CodexBridge/pull/36) 首轮 Windows CI 的 3 项投递测试在清理目录时遇到 `EPERM`。把关闭 SQLite 和删除目录放入同一个清理钩子，按顺序执行。新增投递日志用例时沿用此方式。 |
+| 2026-12-25 | 3.1 云端截图 | `8a657c3` 适配静态 PNG/JPEG。覆盖模拟微信收图、分开发送说明、确认、取消、断线重启、仓库及账号变更、清理和 CLI 参数。0.180.0 的新建与续聊通过图片解析，到空账号登录检查为止。0.172.0-alpha.2 缺少 `--cloud`，验证了拒绝提交。尚未上传到真实 Cloud。下一项 3.2。 |
+| 2026-12-25 | 3.2 云端模型与推理强度 | `c5d1041` 按当前账号读取模型目录和指定线程的设置，核对新建模型、已有会话推理强度及修改后的实际值。模拟账号切换和服务端变更，验证重复消息和读取失败不会触发二次提交。两版 CLI 各跑 18 项测试，含前两阶段回归、模拟微信收图、临时文件清理、体积检查和空登录目录的真实 CLI 解析。下一项为真机验收，后续开发从 4.1 开始。 |

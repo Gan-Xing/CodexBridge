@@ -5817,6 +5817,12 @@ test('WeChat list and open help describe the account directory and scoped fallba
       assert.match(help, locale === 'en' ? /your own Codex account/ : /登录自己的 Codex 账号/);
       assert.match(help, locale === 'en' ? /without a personal login/ : /尚未个人登录的已授权私聊/);
     }
+    const cloudHelp = (await send('/cl -h')).messages[0].text;
+    for (const example of ['/nc -i', '/cl -ok', '/cl -x', '/ms -c', '/m -c', '/cl -q -r']) {
+      assert.ok(cloudHelp.includes(example), example);
+    }
+    assert.match((await send('/m -h')).messages[0].text, /\/ms -c/);
+    assert.doesNotMatch((await send('/m -h', 'telegram')).messages[0].text, /\/ms -c|--cloud/);
     const login = (await send('/lg -h')).messages[0].text;
     assert.match(login, /\/lg -c -s/);
     assert.match(login, /\/lg -c -x/);
