@@ -198,7 +198,9 @@ Anyone who can message the bot privately can sign in to their own Codex account.
 | `/nc` or `/nc Summarize this repository` | Starts a new Cloud conversation with your next message or with the supplied task. |
 | `/st` or `/o -l` | Shows where your next message will go, or switches it back to the local conversation. |
 
-The bridge needs a Codex CLI with `codex exec --cloud`. Your account needs access to Codex Cloud and to the environment or GitHub repository used for a new task. [WeChat Cloud commands and setup](docs/usage/weixin-slash-commands.md#cloud)
+Run `npm run codex:check` in the service environment after changing Codex versions. It reads version and help output only. A nonzero exit means some capabilities are missing or could not be checked. Local sessions can still work without Cloud. Set `CODEX_REAL_BIN` to a compatible executable and restart the bridge if needed. This check does not test login or repository authorization.
+
+The bridge needs a Codex CLI with `codex exec --cloud` for Cloud turns. Your account needs access to Codex Cloud and to the environment or GitHub repository used for a new task. [WeChat Cloud commands and setup](docs/usage/weixin-slash-commands.md#cloud)
 
 ### `/automation` and `/auto`
 

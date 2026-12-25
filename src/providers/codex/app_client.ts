@@ -1744,10 +1744,15 @@ export class CodexAppClient extends EventEmitter {
     };
     const itemOutputKinds = new Map();
     let sawTerminalNotification = false;
+    let interrupted = false;
     let terminalRuntimeError: string | null = null;
     const onNotification = (notification) => {
       if (isTerminalNotificationForThread(notification, threadId, turnId)) {
         sawTerminalNotification = true;
+        const turn = notification.params?.turn;
+        const status = normalizeTurnStatusKey(turn?.status);
+        if (['interrupted', 'cancelled', 'canceled', 'aborted'].includes(status)) interrupted = true;
+        if (status === 'failed') terminalRuntimeError = extractTextCandidate(turn?.error) || 'Codex turn failed';
       }
       if (isErrorNotificationForThreadTurn(notification, threadId, turnId)) {
         const notificationErrorMessage = extractNotificationErrorMessage(notification);
@@ -1803,6 +1808,13 @@ export class CodexAppClient extends EventEmitter {
         void onApprovalRequest(request);
       }
     };
+    const interruption = (): ProviderTurnResult => ({
+      turnId, threadId, title: threadSummaryForFallback?.title ?? null, outputText: '',
+      outputArtifacts: [], outputMedia: [], outputState: 'interrupted',
+      previewText: progressState.finalAnswerText,
+      finalSource: progressState.finalAnswerText ? 'progress_only' : 'none',
+      status: 'interrupted',
+    });
     this.on('notification', onNotification);
     this.on('approval_request', onApprovalEvent);
     this.logDebug('turn_wait_start', {
@@ -1814,6 +1826,8 @@ export class CodexAppClient extends EventEmitter {
     });
     try {
       while (true) {
+        // stdio relies on notifications. A cancelled approval can finish with no assistant text.
+        if (interrupted) return interruption();
         const pendingApprovalCount = this.getPendingApprovals({ threadId, turnId }).length;
         const pastDeadline = this.turnPollNow() >= deadline;
         if (pastDeadline && pendingApprovalCount === 0) {
@@ -1912,6 +1926,7 @@ export class CodexAppClient extends EventEmitter {
           turn: summarizeTurnSnapshot(turn),
           progress: summarizeProgressState(progressState),
         });
+        if (interrupted) return interruption();
         if (terminalRuntimeError) {
           const result = {
             turnId,
@@ -3561,7 +3576,8 @@ function isTerminalNotificationForThread(
   }
   const method = String(notification?.method ?? '').replace(/[^a-z]/gi, '').toLowerCase();
   if (method === 'turncompleted') {
-    return true;
+    const id = extractNotificationTurnId(notification.params);
+    return !id || id === turnId;
   }
   return false;
 }
@@ -4292,6 +4308,8 @@ function extractProgressUpdate(notification, turnId, itemOutputKinds, progressSt
 }
 
 function extractNotificationTurnId(params) {
+  if (typeof params?.turn?.id === 'string' && params.turn.id) return params.turn.id;
+  if (typeof params?.turn_id === 'string' && params.turn_id) return params.turn_id;
   const direct = typeof params?.turnId === 'string' ? params.turnId : null;
   if (direct) {
     return direct;

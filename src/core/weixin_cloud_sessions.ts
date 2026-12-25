@@ -515,7 +515,7 @@ export class WeixinCloudSessions {
 }
 
 function safeCode(code: string) {
-  return ['timeout','interrupted','needs_input','auth','environment','failed','protocol','output_limit','launch'].includes(code) ? code : 'failed';
+  return ['timeout','interrupted','needs_input','auth','environment','failed','protocol','output_limit','launch','unsupported_cli'].includes(code) ? code : 'failed';
 }
 
 function describeError(code: string, english: boolean): string {
@@ -525,6 +525,7 @@ function describeError(code: string, english: boolean): string {
     needs_input: ['云端需要批准或补充输入。请先到 Codex Cloud 处理。', 'Cloud needs approval or input. Open Codex Cloud to continue.'],
     auth: ['请检查当前 ChatGPT 登录是否有 Codex Cloud 权限。', 'Check that the current ChatGPT login can access Codex Cloud.'],
     environment: ['请检查云端环境标识、GitHub 仓库连接和当前账号的环境权限。', 'Check the saved Cloud environment, GitHub repository connection, and account permissions.'],
+    unsupported_cli: ['当前 Codex CLI 不支持所需云端参数。请更新 CLI 或设置 CODEX_REAL_BIN，检查 codex exec --help 后重启服务。', 'This Codex CLI lacks the required Cloud options. Update Codex or set CODEX_REAL_BIN, check codex exec --help, then restart the service.'],
     launch: ['无法启动 Codex CLI，请检查版本和路径。', 'Unable to launch the Codex CLI. Check its version and path.'],
     failed: ['未取得成功答复。请用 /cloud status 并在 Codex Cloud 核对任务。', 'No successful reply received. Use /cloud status and check Codex Cloud.'],
     protocol: ['无法确认云端会话或回复。请先到 Codex Cloud 核对。', 'Could not confirm the Cloud session or reply. Check Codex Cloud.'],

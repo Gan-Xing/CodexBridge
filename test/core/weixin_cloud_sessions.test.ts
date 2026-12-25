@@ -442,3 +442,10 @@ test('personal access is per DM and imported metadata stays private after logout
     assert.match(directory.destinationHint(dm('/st')), /paused/);
   } finally { directory.close(); }
 });
+
+test('unsupported Cloud flags give upgrade guidance without disclosing raw CLI errors', async t => {
+  const { service } = setup(t, async () => { throw Object.assign(new Error('secret-value'), {code:'unsupported_cli'}); });
+  const reply = await service.handle(dm('/nc hello'));
+  assert.match(reply, /CODEX_REAL_BIN/);
+  assert.doesNotMatch(reply, /secret-value/);
+});

@@ -3961,3 +3961,38 @@ test('CodexAppClient clears compact listeners when compaction fails with provide
   );
   assert.equal(client.listenerCount('notification'), 0);
 });
+
+test('stdio respects the matching terminal turn even after a preview and ignores stale cancellations', async t => {
+  for (const status of ['interrupted', 'failed', 'completed']) {
+    await t.test(status, async () => {
+      let now = 1000;
+      let polls = 0;
+      const client = new CodexAppClient({
+        codexCliBin: 'codex',
+        turnPollNow: () => now,
+        turnPollSleep: async ms => {
+          now += ms;
+          polls++;
+          if (polls === 1) {
+            client.emit('notification', { method:'turn/completed', params: {
+              threadId:'thread', turn:{ id:'old', status:'interrupted' },
+            } });
+            client.emit('notification', { method:'item/completed', params: {
+              threadId:'thread', turnId:'current', item:{ id:'item', type:'agentMessage', phase:'final_answer', text:'preview' },
+            } });
+          }
+          if (polls === 4) client.emit('notification', { method:'turn/completed', params: {
+            threadId:'thread', turn:{ id:'current', status, error: status === 'failed' ? { message:'test failure' } : null },
+          } });
+        },
+      });
+      client.transportKind = 'stdio';
+      client.request = async () => ({turn:{id:'current'}});
+      const result = await client.startTurn({threadId:'thread', inputText:'hello', timeoutMs:10000});
+      assert.equal(polls, 4);
+      assert.equal(result.outputState, status === 'failed' ? 'provider_error' : status === 'completed' ? 'complete' : 'interrupted');
+      assert.equal(result.outputText, status === 'completed' ? 'preview' : '');
+      if (status === 'failed') assert.equal(result.errorMessage, 'test failure');
+    });
+  }
+});

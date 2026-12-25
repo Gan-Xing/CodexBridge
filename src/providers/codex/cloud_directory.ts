@@ -3,7 +3,7 @@ import { cloudIdentityFromAuth, readCloudAuth } from './cloud_identity.js';
 import { decodeJwtPayload, extractCodexTokenIdentity } from './auth_state.js';
 
 // Only the unary ListThreads RPC. Protocol and field numbers from openai/codex
-// rust-v0.177.4: cloud-client/src/{discovery,activation_wire}.rs.
+// rust-v0.177.4 and rust-v0.180.0: cloud-client/src/{discovery,activation_wire}.rs.
 const origin = 'https://codex-cloud-backend.chatgpt.com';
 const rpc = '/oaiproto.codex_app_server_backend.ThreadService/ListThreads';
 const maxBytes = 8 * 1024 * 1024;

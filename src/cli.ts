@@ -15,6 +15,7 @@ import { createFileJsonRepositories } from './store/file_json/create_file_json_r
 import { loadCodexProfilesFromEnv } from './providers/codex/config.js';
 import { WeixinCloudSessions } from './core/weixin_cloud_sessions.js';
 import { WeixinCloudAccounts } from './core/weixin_cloud_accounts.js';
+import { checkCodexCli } from './providers/codex/cloud_exec.js';
 import { createCloudDirectoryList } from './providers/codex/cloud_directory_refresh.js';
 import type { InboundTextEvent } from './types/platform.js';
 import { CodexAccountManager } from './providers/codex/account_manager.js';
@@ -115,6 +116,16 @@ async function main(argv: string[] = process.argv.slice(2)) {
   }
   if (group === 'weixin' && command === 'status') {
     return runWeixinStatus(args);
+  }
+  if (group === 'codex' && command === 'check') {
+    const native = loadCodexProfilesFromEnv().profiles.find(profile => profile.providerKind === 'openai-native');
+    const report = await checkCodexCli(String(native?.config.cliBin ?? 'codex'));
+    process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+    if (!report.appServer || !report.cloud || !report.cloudEnvironment || !report.deviceLogin) {
+      process.stderr.write('Missing CLI capabilities. Check CODEX_REAL_BIN or update Codex and restart the service. Local sessions can run without Cloud.\n');
+      process.exitCode = 1;
+    }
+    return;
   }
   if (group === 'codex' && command === 'cleanup-internal-threads') {
     return runCodexCleanupInternalThreads(args);
@@ -1053,6 +1064,7 @@ function printUsage() {
     '  npm run weixin:outbox -- [--scope DM] [--account BOT] [--state-dir DIR]',
     createI18n().t('cli.usage.clearContext'),
     createI18n().t('cli.usage.serve'),
+    '  npm run codex:check',
     createI18n().t('cli.usage.cleanupInternalThreads'),
     createI18n().t('cli.usage.nativeApiServe'),
   ].join('\n'));

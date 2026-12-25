@@ -1,4 +1,5 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { cloudFileAuthArgs, cloudLoginEnv, readCloudIdentity } from './cloud_identity.js';
@@ -23,6 +24,7 @@ export interface CloudTurnResult {
 }
 
 const errors = {
+  unsupported_cli: 'This Codex CLI does not support the requested Cloud options. Check codex exec --help.',
   launch: 'Could not start the Codex Cloud CLI.',
   auth: 'Sign in to Codex with a ChatGPT account that has Cloud access.',
   environment: 'Check the saved Codex Cloud environment and its repository access.',
@@ -46,6 +48,9 @@ const maxFrameBytes = 4 * 1024 * 1024;
 const defaultTimeoutMs = 60 * 60_000;
 
 function classify(message: string): CloudTurnError {
+  if (/(unexpected argument|unknown (argument|option)|unrecognized option)[^\n]*--(cloud|env)\b/i.test(message)) {
+    return new CloudTurnError('unsupported_cli');
+  }
   if (/waiting for approval|waiting for user input|requires (an? )?(approval|user input)|request_user_input/i.test(message)) {
     return new CloudTurnError('needs_input');
   }
@@ -72,6 +77,31 @@ function launchCommand(bin: string, args: string[]) {
   }
   if (/\.[cm]?js$/i.test(bin)) return { bin: process.execPath, args: [bin, ...args] };
   return { bin, args };
+}
+
+/** Probe the same executable and npm shim used by Cloud without opening a session. */
+export async function checkCodexCli(bin: string) {
+  const help = async (...args: string[]) => {
+    try {
+      const cmd = launchCommand(bin, args);
+      const { stdout } = await promisify(execFile)(cmd.bin, cmd.args, {
+        windowsHide: true, timeout: 6000, maxBuffer: 256 * 1024, encoding: 'utf8',
+      });
+      return stdout;
+    } catch {
+      return '';
+    }
+  };
+  const [version, server, login, exec] = await Promise.all([
+    help('--version'), help('app-server', '--help'), help('login', '--help'), help('exec', '--help'),
+  ]);
+  return {
+    version: version.match(/^codex(?:-cli)?\s+(\d+\.\d+\.\d+[\w.+-]*)$/mu)?.[1] ?? null,
+    appServer: /--listen\b/.test(server),
+    deviceLogin: /--device-auth\b/.test(login),
+    cloud: /--cloud\b/.test(exec) && /--json\b/.test(exec) && /\bresume\b/.test(exec),
+    cloudEnvironment: /--env\b/.test(exec),
+  };
 }
 
 function terminate(child: ChildProcessWithoutNullStreams, force: boolean) {
