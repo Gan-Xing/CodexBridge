@@ -11,6 +11,7 @@ import { bindCloudModels, formatCatalog, formatSettings, modelLoginHint, modelRe
 import { cloudAccountLabel, cloudProject, uploadPreview, WeixinCloudUploads } from './weixin_cloud_uploads.js';
 import type { InboundTextEvent } from '../types/platform.js';
 import { parseBridgeCommand } from './command_parser.js';
+import { voiceKind } from './weixin_voice.js';
 
 export interface WeixinCloudAccount { identity: string; authPath: string; codexHome: string }
 interface Account { identity: string; personal?: WeixinCloudAccount }
@@ -288,6 +289,10 @@ export class WeixinCloudSessions {
     const hasMedia = !!(event.attachments?.length || wx.attachmentCount || wx.attachmentErrors?.length);
     if (!this.isDirect(event)) {
       return say('云端会话仅支持已授权的微信私聊。', 'Cloud sessions require an authorized WeChat direct message.');
+    }
+    if (voiceKind(event) && voiceKind(event) !== 'transcript') {
+      return say('云端仅接收微信转写文字。原音未发送，请补发文字，或用 /o -l 回本地再发语音。',
+        'Cloud accepts WeChat transcripts only. No recording sent. Type the message or use /o -l and resend the voice note locally.');
     }
     if (command?.name === 'steer' || command?.name === 'answer') {
       return say('云端任务暂不支持中途补充或回答。请在 Codex 客户端处理，或用 /o -l 切回本地。',

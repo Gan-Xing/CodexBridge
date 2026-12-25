@@ -53,6 +53,7 @@ interface CodexClientInfo {
 }
 
 interface CodexModelInfo {
+  inputModalities?: string[];
   id: string;
   model: string;
   displayName: string;
@@ -316,7 +317,7 @@ export interface CodexLocalImageTurnInput {
   path: string;
 }
 
-export type CodexTurnInput = CodexTextTurnInput | CodexLocalImageTurnInput;
+export type CodexTurnInput = CodexTextTurnInput | CodexLocalImageTurnInput | { type: 'audio'; url: string };
 
 export class CodexAppClient extends EventEmitter {
   codexCliBin: string;
@@ -2948,6 +2949,7 @@ function normalizeFeatureList(features: string[]): string[] {
 
 function summarizeTurnInput(input: CodexTurnInput[]) {
   return input.map((item) => {
+    if (item.type === 'audio') return { type: 'audio' };
     if (item.type === 'text') {
       return {
         type: item.type,
@@ -3319,6 +3321,8 @@ function mapTurnItem(raw) {
 
 function mapModel(raw) {
   return {
+    ...(Array.isArray(raw.inputModalities)
+      ? { inputModalities: raw.inputModalities.filter((v: unknown) => typeof v === 'string') } : {}),
     id: String(raw.id),
     model: String(raw.model),
     displayName: String(raw.displayName || raw.model),

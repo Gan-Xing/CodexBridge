@@ -3146,7 +3146,7 @@ test('/uploads can be finalized by a voice attachment transcript when no text is
 
   assert.equal(openai.startTurnCalls.length, 1);
   assert.equal(openai.startTurnCalls[0]?.inputText, '请结合这些文件说明差异');
-  assert.equal(openai.startTurnCalls[0]?.event?.attachments?.length, 2);
+  assert.deepEqual(openai.startTurnCalls[0]?.event?.attachments?.map(file => file.kind), ['file']);
 });
 
 test('/uploads cancel clears the staged batch', async () => {

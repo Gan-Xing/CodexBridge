@@ -43,7 +43,7 @@ function fixtureMcpResult(method: string, released: boolean) {
 // The real app-server only sees an isolated home and a loopback Responses endpoint.
 export async function localCodex(t: TestContext, transport: 'stdio' | 'websocket',
   respond: (request: { input: any[]; extra: string }) => Promise<Action | void> | Action | void,
-  options: { updatePlan?: boolean; mcpTaskReleased?: () => boolean; fileChanges?: boolean } = {}) {
+  options: { updatePlan?: boolean; mcpTaskReleased?: () => boolean; fileChanges?: boolean; audio?: boolean } = {}) {
   const command = directCodexCommand(path.resolve(realCli!), []);
   assert.ok(command);
   const home = mkdtempSync(path.join(os.tmpdir(), 'bridge-local-'));
@@ -113,7 +113,7 @@ export async function localCodex(t: TestContext, transport: 'stdio' | 'websocket
   const address = server.address();
   assert.ok(address && typeof address === 'object');
   const catalog = path.join(codexHome, 'models.json');
-  if (options.fileChanges) {
+  if (options.fileChanges || options.audio) {
     // The fallback catalog for a loopback provider omits apply_patch.
     const instructions = 'Use only the isolated temporary test workspace.';
     writeFileSync(catalog, JSON.stringify({ models: [{
@@ -123,11 +123,12 @@ export async function localCodex(t: TestContext, transport: 'stdio' | 'websocket
       apply_patch_tool_type: 'freeform', truncation_policy: { mode: 'tokens', limit: 10000 },
       supports_parallel_tool_calls: true, supports_reasoning_summaries: false, support_verbosity: false,
       base_instructions: instructions, model_messages: { instructions_template: instructions },
+      ...(options.audio ? { input_modalities: ['text', 'image', 'audio'] } : {}),
       experimental_supported_tools: [],
     }] }));
   }
   writeFileSync(path.join(codexHome, 'config.toml'), [
-    ...(options.fileChanges ? ['model_catalog_json = ' + JSON.stringify(catalog)] : []),
+    ...(options.fileChanges || options.audio ? ['model_catalog_json = ' + JSON.stringify(catalog)] : []),
     'model_provider = "fixture"',
     'model = "gpt-5.4"',
     ...(options.updatePlan ? ['tools.update_plan.enabled = true'] : []),

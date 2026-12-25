@@ -29,6 +29,9 @@ export function inboundJournalKey(event: InboundTextEvent): string | undefined {
 export class WeixinDeliveryJournal {
   private db: DatabaseSync;
   private lastPrunedAt = 0;
+  // Keep object identity for process-local voice loaders and image cleanup.
+  // Recovery has only the sanitized database copy, never CDN credentials.
+  private readonly liveMedia = new Map<string, InboundTextEvent>();
 
   constructor(accountsDir: string, accountId: string) {
     const dir = path.resolve(accountsDir, '..', 'deliveries', createHash('sha256').update(accountId).digest('hex'));
@@ -54,7 +57,7 @@ export class WeixinDeliveryJournal {
     `);
   }
 
-  close() { this.db.close(); }
+  close() { this.liveMedia.clear(); this.db.close(); }
 
   // Only the service holding the account's serve lock calls this at startup.
   recover() {
@@ -85,6 +88,7 @@ export class WeixinDeliveryJournal {
     const refreshed = new Set<string>();
     if (!events.length) return refreshed;
     const add = this.db.prepare("INSERT OR IGNORE INTO inbound VALUES (?, ?, ?, 'received', ?)");
+    const live = new Map<string, InboundTextEvent>();
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const [index, event] of events.entries()) {
@@ -93,6 +97,9 @@ export class WeixinDeliveryJournal {
         const key = createHash('sha256').update(JSON.stringify([event.externalScopeId, identity])).digest('hex');
         const stored = { ...event, metadata: { ...event.metadata, weixinDeliveryKey: key } };
         const inserted = add.run(key, event.externalScopeId, JSON.stringify(stored), Date.now());
+        if (inserted.changes && (event.attachments?.length || (weixin as {voice?: string})?.voice === 'pending')) {
+          live.set(key, stored);
+        }
         const peer = weixinDirectMessageSender(stored);
         if (inserted.changes && peer && weixin?.contextTokenPresent) {
           this.db.prepare('INSERT OR IGNORE INTO notification_peers VALUES (?)').run(peer);
@@ -102,7 +109,8 @@ export class WeixinDeliveryJournal {
         }
       }
       this.db.exec('COMMIT');
-      return refreshed;
+    for (const [key, event] of live) this.liveMedia.set(key, event);
+    return refreshed;
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
@@ -110,11 +118,12 @@ export class WeixinDeliveryJournal {
   }
 
   received(): InboundTextEvent[] {
-    return this.db.prepare("SELECT event FROM inbound WHERE state='received' ORDER BY rowid")
-      .all().map(row => JSON.parse(String(row.event)));
+    return this.db.prepare("SELECT key,event FROM inbound WHERE state='received' ORDER BY rowid")
+      .all().map(row => this.liveMedia.get(String(row.key)) ?? JSON.parse(String(row.event)));
   }
 
   begin(key: string) {
+    this.liveMedia.delete(key);
     return this.db.prepare("UPDATE inbound SET state='working', updated=? WHERE key=? AND state='received'")
       .run(Date.now(), key).changes === 1;
   }

@@ -7,6 +7,8 @@ import { execFileSync } from 'node:child_process';
 import { formatPlatformScopeKey } from './contracts.js';
 import { weixinDirectMessageIdentity, weixinDirectMessageSender } from '../platforms/weixin/direct_message.js';
 import { answerTurnQuestion, renderTurnQuestions } from './turn_questions.js';
+import { WeixinVoiceRequests, restoreVoiceText, voiceKind, VoiceTargetChanged } from './weixin_voice.js';
+import type { VoiceInput } from '../types/provider.js';
 import type { ActiveTurnRegistry } from './active_turn_registry.js';
 import { isAgentCommandEnabled } from './command_availability.js';
 import { parseBridgeCommand } from './command_parser.js';
@@ -222,6 +224,7 @@ type CoordinatorResponse = {
 };
 
 type StartTurnOptions = {
+  voice?: VoiceInput;
   onQuestion?: (content: string, token: string, signal: AbortSignal) => void;
   onProgress?: ((progress: ProviderTurnProgress) => Promise<void> | void) | null;
   onTurnStarted?: (meta: {
@@ -932,6 +935,7 @@ export class BridgeCoordinator {
 
   codexAuthManager: CodexAuthManagerLike | null;
   private readonly weixinHostLoginPeer: string | null;
+  private readonly voices = new WeixinVoiceRequests();
   codexInstructionsManager: CodexInstructionsManagerLike;
   codexExperimentalFeaturesManager: CodexExperimentalFeaturesManagerLike;
   codexGoalManager: CodexGoalManagerLike;
@@ -1066,7 +1070,11 @@ export class BridgeCoordinator {
   }
 
   async handleInboundEventWithLocale(event, options = {}) {
+    event = restoreVoiceText(event);
     const command = parseBridgeCommand(event.text, { weixin: event.platform === 'weixin' });
+    if (command?.name !== 'voice' && command?.name !== 'status') this.invalidateVoice(event);
+    if (voiceKind(event) && voiceKind(event) !== 'transcript') return this.offerVoice(event);
+    if (voiceKind(event) === 'transcript') return this.handleConversationTurn(event, options);
     if (!command && this.isTurnAnswer(event)) return this.handleTurnInput(event, null);
     if (!command && this.hasPendingInstructionsCapture(event)) {
       return this.handlePendingInstructionsCapture(event);
@@ -1154,10 +1162,57 @@ export class BridgeCoordinator {
     return lines.join('\n');
   }
 
-  async handleConversationTurn(event, options = {}) {
+  invalidateVoice(event: InboundTextEvent) {
+    this.voices.cancel(event);
+  }
+
+  private async offerVoice(event: InboundTextEvent) {
+    const reply = (text: string) => messageResponse([text], this.buildScopedSessionMeta(event));
+    if (!weixinDirectMessageIdentity(event)) return reply(this.t('weixin.turn.privateOnly'));
+    if (voiceKind(event) !== 'pending') return reply(this.t('weixin.voice.invalid'));
+    const scope = toScopeRef(event);
+    const profile = this.resolveScopeProviderProfile(scope);
+    const provider = this.providerRegistry.getProvider(profile.providerKind);
+    if (!provider?.resolveVoiceTarget) return reply(this.t('weixin.voice.unsupported'));
+    const session = this.resolveSessionForEvent(scope, event);
+    if (!session?.codexThreadId) return reply(this.t('weixin.voice.noThread'));
+    if (this.getUploadsStateForSession(session.id)?.active) return reply(this.t('weixin.voice.uploads'));
+    const model = this.bridgeSessions.getSessionSettings(session.id)?.model ?? null;
+    const { id: sessionId, codexThreadId: threadId } = session;
+    const offer = await this.voices.offer(event, {
+      sessionId, threadId, current: () => {
+        const current = this.resolveSessionForEvent(scope, event);
+        return current?.id === sessionId && current.codexThreadId === threadId && current.providerProfileId === profile.id
+          && (this.bridgeSessions.getSessionSettings(sessionId)?.model ?? null) === model
+          && !this.getUploadsStateForSession(sessionId)?.active;
+      },
+    }, () => provider.resolveVoiceTarget(profile, model));
+    return reply(offer
+      ? this.t('weixin.voice.preview', { threadId, model: offer.model, code: offer.code })
+      : this.t('weixin.voice.unsupported'));
+  }
+
+  private async handleVoice(event: InboundTextEvent, command: ParsedBridgeCommand, options: StartTurnOptions) {
+    const reply = (key: string) => messageResponse([this.t(key)], this.buildScopedSessionMeta(event));
+    if (!weixinDirectMessageIdentity(event)) return reply('weixin.turn.privateOnly');
+    if (command.literal || event.attachments?.length) return reply('weixin.voice.help');
+    if (command.action === 'cancel' && !command.bodyText.trim()) {
+      this.invalidateVoice(event);
+      return reply('weixin.voice.cancelled');
+    }
+    if (command.action !== 'confirm') return reply('weixin.voice.help');
+    const confirmed = this.voices.take(event, command.bodyText.trim());
+    if (!confirmed) return reply('weixin.voice.expired');
+    try {
+      return await this.handleConversationTurn({ ...event, text: this.t('weixin.voice.request') },
+        { ...options, voice: confirmed.voice });
+    } finally { confirmed.finish(); }
+  }
+
+  async handleConversationTurn(event, options: StartTurnOptions = {}) {
     const scopeRef = toScopeRef(event);
     const providerProfile = this.resolveScopeProviderProfile(scopeRef);
-    const targetedEvent = await this.rewriteConversationEventForExplicitPluginTarget(event, providerProfile);
+    const targetedEvent = options.voice ? event : await this.rewriteConversationEventForExplicitPluginTarget(event, providerProfile);
     debugCoordinator('conversation_turn_begin', {
       platform: scopeRef.platform,
       scopeId: scopeRef.externalScopeId,
@@ -1174,6 +1229,7 @@ export class BridgeCoordinator {
     }
     const effectiveEvent = clarification.event ?? targetedEvent;
     const currentSession = this.resolveSessionForEvent(scopeRef, effectiveEvent);
+    if (options.voice && !options.voice.isCurrent()) return messageResponse([this.t('weixin.voice.expired')], this.buildScopedSessionMeta(event));
     const uploadState = currentSession ? this.getUploadsStateForSession(currentSession.id) : null;
     if (uploadState?.active) {
       debugCoordinator('conversation_turn_blocked_uploads', {
@@ -1234,7 +1290,12 @@ export class BridgeCoordinator {
         providerProfileId: session.providerProfileId,
         threadId: session.codexThreadId,
       });
-      if (!isAutomationEvent(effectiveEvent)) {
+      if (options.voice) {
+        if (!options.voice.isCurrent() || session.id !== options.voice.sessionId) {
+          return messageResponse([this.t('weixin.voice.expired')], this.buildScopedSessionMeta(event));
+        }
+        this.bridgeSessions.upsertSessionSettings(session.id, { metadata: { lastRetryableRequest: null } });
+      } else if (!isAutomationEvent(effectiveEvent)) {
         this.storeRetryableRequest(session.id, effectiveEvent);
       }
       const { result, session: nextSession } = await this.startTurnWithRecovery(scopeRef, session, effectiveEvent, options);
@@ -1263,6 +1324,11 @@ export class BridgeCoordinator {
       localTurnFinished = isTurnResultLocallyFinished(result);
       return response;
     } catch (error) {
+      if (options.voice) {
+        localTurnFinished = true;
+        return messageResponse([this.t(error instanceof VoiceTargetChanged ? 'weixin.voice.expired' : 'weixin.voice.failed')],
+          this.buildScopedSessionMeta(event));
+      }
       const failure = classifyTurnFailure(error, this.currentI18n);
       debugCoordinator('conversation_turn_failure', {
         platform: scopeRef.platform,
@@ -1310,6 +1376,8 @@ export class BridgeCoordinator {
     // while retaining the original spacing and line breaks inside the argument text.
     event = { ...event, text: '/' + commandName + (command.argumentText ? ' ' + command.argumentText : '') };
     switch (commandName) {
+      case 'voice':
+        return this.handleVoice(event, command, options);
       case 'cloud':
         if (event.platform === 'weixin' && (!command.action || command.action === 'help')) {
           return this.handleHelpsCommand(event, ['cloud']);
@@ -1436,7 +1504,7 @@ export class BridgeCoordinator {
         this.t('coordinator.goal.enableHint'),
       ], this.buildScopedSessionMeta(event));
     }
-    const platformAvailable = !['cloud', 'delivery', 'steer', 'answer'].includes(requested) || event.platform === 'weixin';
+    const platformAvailable = !['cloud', 'delivery', 'steer', 'answer', 'voice'].includes(requested) || event.platform === 'weixin';
     const enabled = requested !== 'agent' || isAgentCommandEnabled();
     const spec = platformAvailable && enabled && getCommandDefinition(requested)?.name === requested
       ? getCommandHelpSpecs(this.currentI18n, event.platform === 'weixin')[requested] : null;
@@ -11518,6 +11586,8 @@ export class BridgeCoordinator {
   }
 
   async startTurnWithRecovery(scopeRef, session, event, options: StartTurnOptions = {}) {
+    // Consent is one-shot and tied to a specific thread and model.
+    if (options.voice) return this.startTurnOnSession(session, event, options);
     const stopCheckpoint = session ? this.resolveStopCheckpoint(session.id) : null;
     const shouldLazyResumeStoppedThread = Boolean(
       stopCheckpoint
@@ -11607,6 +11677,7 @@ export class BridgeCoordinator {
     while (true) {
       try {
         result = await providerPlugin.startTurn({
+          ...(options.voice ? { voice: options.voice } : {}),
           providerProfile,
           interactive: Boolean(identity && owner),
           bridgeSession: session,
@@ -11670,6 +11741,7 @@ export class BridgeCoordinator {
           },
         });
       } catch (error) {
+        if (options.voice) throw error;
         const failureMessage = formatUserError(error);
         if (
           !attemptedModelReset
@@ -11690,6 +11762,7 @@ export class BridgeCoordinator {
         throw error;
       }
       const providerErrorMessage = typeof result?.errorMessage === 'string' ? result.errorMessage.trim() : '';
+      if (options.voice && result?.outputState === 'provider_error') throw new Error('Voice request failed');
       if (result?.outputState === 'provider_error' && providerErrorMessage) {
         if (
           !attemptedModelReset
@@ -17648,7 +17721,7 @@ function renderCommandCatalog(i18n: Translator, { showGoal, weixin }: { showGoal
     '',
   ];
   for (const { name: commandName } of commandRegistry) {
-    if ((!showGoal && commandName === 'goal') || (!weixin && ['cloud', 'delivery', 'steer', 'answer'].includes(commandName))
+    if ((!showGoal && commandName === 'goal') || (!weixin && ['cloud', 'delivery', 'steer', 'answer', 'voice'].includes(commandName))
       || (commandName === 'agent' && !isAgentCommandEnabled())) {
       continue;
     }
@@ -17765,6 +17838,13 @@ function getCommandHelpSpecs(i18n: Translator, weixin: boolean) {
     notes: [
       i18n.t(weixin ? 'weixin.cloud.hostLoginNote' : 'coordinator.help.note.login'),
     ],
+  }),
+  voice: freezeCommandHelp({
+    name: 'voice',
+    summary: i18n.t('weixin.voice.summary'),
+    usage: ['/voice confirm <code>', '/voice cancel'],
+    examples: ['/vc -ok <code>', '/vc -x'],
+    notes: [i18n.t('weixin.voice.help')],
   }),
   answer: freezeCommandHelp({
     name: 'answer',

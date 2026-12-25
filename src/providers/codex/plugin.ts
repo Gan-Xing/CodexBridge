@@ -9,6 +9,7 @@ import { refreshOpenAITokens } from './oauth_device.js';
 import type { CodexTurnInput } from './app_client.js';
 import { CodexCliReviewRunner } from './review_runner.js';
 import { buildCodexPermissionRuntimeOverrides } from '../../core/permissions_mode.js';
+import { VoiceTargetChanged } from '../../core/weixin_voice.js';
 import { resolveReasoningEffortForProvider } from '../shared/thinking_policy.js';
 import { buildTurnArtifactDeveloperInstructions } from '../../core/turn_artifacts.js';
 import type {
@@ -38,6 +39,8 @@ import type {
   ProviderModelInfo,
   ProviderReviewTarget,
   ProviderUsageReport,
+  VoiceInput,
+  VoiceTarget,
 } from '../../types/provider.js';
 
 type CodexClientLike = any;
@@ -316,7 +319,26 @@ export class CodexProviderPlugin {
     return true;
   }
 
+  async resolveVoiceTarget(providerProfile: ProviderProfile, requestedModel: string | null): Promise<VoiceTarget | null> {
+    if (!['openai-native', 'codex'].includes(this.kind)) return null;
+    const client = await this.ensureClient(providerProfile);
+    const account = this.voiceAccount();
+    const defaultModel = (providerProfile.config as CodexProviderProfileConfig).defaultModel?.trim() || null;
+    const model = resolvePreferredModelFromCatalog({ models: await client.listModels(), requestedModel, defaultModel });
+    const token = (requestedModel?.trim() || defaultModel)?.toLowerCase();
+    if (!model?.model || !model.inputModalities?.includes('audio') || !model.inputModalities.includes('text')
+      || (token && ![model.id, model.model, model.displayName].some(v => v?.trim().toLowerCase() === token))
+      || account !== this.voiceAccount()) return null;
+    return { client, model: model.model, account };
+  }
+
+  private voiceAccount() {
+    const id = this.readAuthState()?.identity;
+    return JSON.stringify([id?.authMode, id?.accountId, id?.email]);
+  }
+
   async startTurn({
+    voice,
     providerProfile,
     interactive = false,
     bridgeSession,
@@ -328,6 +350,7 @@ export class CodexProviderPlugin {
     onApprovalRequest = null,
   }: {
     providerProfile: ProviderProfile;
+    voice?: VoiceInput;
     bridgeSession: BridgeSession;
     sessionSettings: SessionSettings | null;
     event: InboundTextEvent;
@@ -349,6 +372,20 @@ export class CodexProviderPlugin {
       sessionSettings?.reasoningEffort ?? null,
     );
     const turnInput = buildCodexTurnInput(event, inputText);
+    if (voice) {
+      const verify = async () => {
+        const current = await this.resolveVoiceTarget(providerProfile, sessionSettings?.model ?? null);
+        if (!voice.isCurrent() || !current || current.client !== client || current.client !== voice.client
+          || current.account !== voice.account || current.model !== voice.model || modelInfo?.model !== voice.model
+          || bridgeSession.id !== voice.sessionId || bridgeSession.codexThreadId !== voice.threadId) {
+          throw new VoiceTargetChanged('Voice target changed');
+        }
+      };
+      await verify();
+      const wav = await voice.read();
+      await verify();
+      turnInput.push({ type: 'audio', url: 'data:audio/wav;base64,' + wav.toString('base64') });
+    }
     const developerInstructions = buildDeveloperInstructions(event, interactive);
     const personality = normalizeCodexPersonality(sessionSettings?.personality ?? null);
     const permissionOverrides = buildCodexPermissionRuntimeOverrides(sessionSettings);

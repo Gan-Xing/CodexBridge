@@ -1,15 +1,27 @@
 import { downloadAndDecryptBuffer, downloadPlainCdnBuffer } from '../cdn/pic_decrypt.js';
 import { getMimeFromFilename } from './mime.js';
-import { silkToWav } from './silk_transcode.js';
+import { maxVoiceBytes, silkToWav } from './silk_transcode.js';
+import type { VoiceItem } from '../types.js';
 import type { WeixinMessage } from '../types.js';
 import { MessageItemType } from '../types.js';
 
 const WEIXIN_MEDIA_MAX_BYTES = 100 * 1024 * 1024;
 
+export async function readWeixinVoice(voice: VoiceItem, cdn: string, signal: AbortSignal): Promise<Buffer> {
+  const media = voice.media;
+  if (!media?.aes_key || (!media.full_url && !media.encrypt_query_param)) throw new Error('Missing voice');
+  const url = new URL(media.full_url || cdn);
+  if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Invalid voice URL');
+  const silk = await downloadAndDecryptBuffer(media.encrypt_query_param ?? '', media.aes_key, cdn, 'voice',
+    media.full_url, { maxBytes: maxVoiceBytes, signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]) });
+  signal.throwIfAborted();
+  const wav = await silkToWav(silk);
+  if (!wav) throw new Error('Invalid recording');
+  return wav;
+}
+
 export type WeixinInboundMediaOpts = {
   decryptedPicPath?: string;
-  decryptedVoicePath?: string;
-  voiceMediaType?: string;
   decryptedFilePath?: string;
   fileMediaType?: string;
   decryptedVideoPath?: string;
@@ -57,31 +69,6 @@ export async function downloadMediaFromItem(
       );
     const saved = await deps.saveMedia(buf, undefined, 'inbound', WEIXIN_MEDIA_MAX_BYTES);
     result.decryptedPicPath = saved.path;
-    return result;
-  }
-
-  if (item.type === MessageItemType.VOICE) {
-    const voice = item.voice_item;
-    if ((!voice?.media?.encrypt_query_param && !voice?.media?.full_url) || !voice?.media?.aes_key) {
-      return result;
-    }
-    const silkBuf = await downloadAndDecryptBuffer(
-      voice.media.encrypt_query_param ?? '',
-      voice.media.aes_key,
-      deps.cdnBaseUrl,
-      `${deps.label} voice`,
-      voice.media.full_url,
-    );
-    const wavBuf = await silkToWav(silkBuf);
-    if (wavBuf) {
-      const saved = await deps.saveMedia(wavBuf, 'audio/wav', 'inbound', WEIXIN_MEDIA_MAX_BYTES);
-      result.decryptedVoicePath = saved.path;
-      result.voiceMediaType = 'audio/wav';
-      return result;
-    }
-    const saved = await deps.saveMedia(silkBuf, 'audio/silk', 'inbound', WEIXIN_MEDIA_MAX_BYTES);
-    result.decryptedVoicePath = saved.path;
-    result.voiceMediaType = 'audio/silk';
     return result;
   }
 

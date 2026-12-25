@@ -182,6 +182,7 @@ export interface ProviderThreadListResult {
 }
 
 export interface ProviderModelInfo {
+  inputModalities?: string[];
   id: string;
   model: string;
   displayName: string;
@@ -189,6 +190,19 @@ export interface ProviderModelInfo {
   isDefault: boolean;
   supportedReasoningEfforts: string[];
   defaultReasoningEffort: string | null;
+}
+
+export interface VoiceTarget {
+  model: string;
+  account: string;
+  client: object;
+}
+
+export interface VoiceInput extends VoiceTarget {
+  sessionId: string;
+  threadId: string;
+  isCurrent: () => boolean;
+  read: () => Promise<Buffer>;
 }
 
 export interface ProviderUsageWindow {
@@ -516,7 +530,9 @@ export interface ProviderPluginContract {
     providerProfile: ProviderProfile;
     threadId: string;
   }): Promise<void>;
+  resolveVoiceTarget?(profile: ProviderProfile, requestedModel: string | null): Promise<VoiceTarget | null>;
   startTurn(params: {
+    voice?: VoiceInput;
     providerProfile: ProviderProfile;
     interactive?: boolean;
     bridgeSession: ProviderTurnSession;
