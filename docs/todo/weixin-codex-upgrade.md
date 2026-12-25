@@ -1,0 +1,78 @@
+# 微信端 Codex 适配计划
+
+更新于 2026-12-25。第一阶段代码和自动化回归已完成，真实微信私聊和生产账号还没有联调。第二至第四阶段均为计划，文中的交互示例尚未上线。
+
+**下次从 2.1 开始。** 先在同一私聊有本地任务运行时复现“补充要求被当作忙碌消息拒收”，再接 `turn/steer`。保留现有 `/stop`、审批、投递恢复和云端路由。每完成一项，在本文件勾选并记录验证范围、提交或 PR、未验证项和下一步。
+
+## 1. 兼容性与可信状态
+
+- [x] 在 `thread/start` 和 `turn/start` 使用顶层 `approvalsReviewer`。人工和自动审核分别选 `user` 和 `auto_review`。自定义与完全访问不指定审查人。
+- [x] 核对服务器实际采用的审查人。已加载的会话可能忽略恢复请求里的覆盖值。需要切换时先调用 `thread/settings/update`，再用同线程的设置通知或恢复响应核对。未确认就不发送任务正文。重连后重新核对。
+- [x] 保留新建、重绑会话的权限选择。审批卡住时引导用户核对任务执行结果，避免误以为完全访问只生效一次。
+- [x] `/goal` 识别已启用、暂停、受阻、用量受限、预算受限和完成。未知状态显示待确认。只有当前任务确有待审批请求时才提示查看。目标是否启用与本轮是否正在执行分开显示。
+- [x] `codex:check` 区分本地能力与云端参数。服务空闲时检查候选 CLI 的审批接口、版本和模型列表，验证失败时保留原进程。
+
+### 回归步骤
+
+1. 使用 Node.js 24 或仓库支持的更新版本。首次安装运行 `npm ci`。执行 `npm run typecheck`、`npm run build` 和 `npm test`。
+2. 在服务使用的环境中执行 `npm run codex:check -- --local`。需要云端时再执行 `npm run codex:check`。检查会导出临时接口定义并清理，不能代替账号登录或仓库授权检查。
+3. 更新 CLI 时运行下列可选集成测试。指定实际可执行文件的绝对路径。测试隔离用户目录，通过本机模拟模型响应验证真实 app-server，普通测试默认跳过这项。
+
+```bash
+CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/codex/approval_reviewer_integration.test.ts
+```
+
+| 已测 CLI | 本地审批与目标接口 | 云端 CLI 参数 | 审批人回读 |
+| --- | --- | --- | --- |
+| 0.172.0-alpha.2 | 通过 | 缺少 `--cloud`、`--env` | stdio 与 WebSocket 均通过 |
+| 0.180.0 | 通过 | 通过 | stdio 与 WebSocket 均通过 |
+
+每种连接分别从人工和自动模式开始，依次验证首次发消息前切换、已有会话切换、反向切换、保持设置及断开后恢复。每轮检查实际审查人、审批策略和沙箱。两版合计 40 轮。模拟响应没有发起需要授权的操作。
+
+### 上线前的真机核对
+
+- [ ] 使用测试私聊和可丢弃的项目。先确认 `/st` 指向本地，记录原权限设置。用 `/new`、`/perm auto-review` 和 `/perm default-permissions` 做双向切换，每次发一条无副作用的任务，再用 `/reconnect` 验证恢复。结束时还原原设置。
+- [ ] 在人工模式下检查一条预期会请求审批的无害操作，确认只有相应私聊可见。选择 `/deny`，核对没有执行，且只收到一份结果。不要使用完全访问排障。
+- [ ] 用 `/goal` 查看测试线程，核对 `/st` 的当前任务与目标状态。不要为了触发受限状态刻意耗尽额度。
+- [ ] 发布前确认服务的 `CODEX_REAL_BIN`、操作系统及账号权限。若升级失败，保留可用 CLI，切回上一个已验证路径，等待任务空闲后重启并复查。保留原会话和投递日志。
+
+[权限约定](./codex-permissions-4mode-alignment-spec.md) · [微信命令说明](../usage/weixin-slash-commands.md) · [官方 0.180.0 说明](https://github.com/openai/codex/releases/tag/rust-v0.180.0)
+
+## 2. 微信内接续本地任务
+
+### 2.1 中途补充要求
+
+- [ ] 从 [微信消息调度](../../src/runtime/weixin_bridge_runtime.ts) 的 `scheduleInboundEvent` 入手。先写测试，再在忙碌拒收之前识别明确的“补充”意图。普通消息保持原行为。区分“补充这轮”和“下一轮再做”。
+- [ ] 经过 [会话协调器](../../src/core/bridge_coordinator.ts) 和 [活动任务记录](../../src/core/active_turn_registry.ts) 取得当前私聊的提供方、会话及回合。通过提供方接口接入 [turn/steer](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/schema/json/v2/TurnSteerParams.json)，传入 `threadId`、`expectedTurnId` 和文本。
+- [ ] 验收同轮只送一次，错回合、刚结束、已停止、重连中以及切换会话时不误投。消息回执不确定时不自动重复提交。说明补充无法撤销已执行操作。云端不走本地接口。
+
+### 2.2 在微信回答 Codex 的问题
+
+- [ ] 在 [app-server 客户端](../../src/providers/codex/app_client.ts) 接入 [item/tool/requestUserInput](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/schema/json/ToolRequestUserInputParams.json)。区分阻塞与非阻塞问题，保留原始 RPC 请求 ID 和问题 ID。
+- [ ] 从本地 `/plan` 开始，支持编号选项和自由文本。只有同一机器人、私聊、线程和回合里存在唯一有效问题时才接受单独的数字。敏感内容留在受信任客户端处理，答题不得变成 `/allow`。
+- [ ] 验收重复消息、多问题、跨账号、过期、停止和断线，收到 `serverRequest/resolved` 或任务结束后清理。云端需要交互时提供客户端处理提示。
+
+### 2.3 按需查看长任务进度
+
+- [ ] 扩展现有 `/st`，合并 `turn/plan/updated`、`turn/diff/updated` 与 [MCP 进度事件](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/README.md#L317-L324)。展示当前步骤、阻塞原因、改动文件数，缺失数据留空。
+- [ ] 复用现有投递日志和最终回复。只在需要决定、失败或完成时主动通知。验收中止清理、重复回执、微信限频及恢复。防止再次出现 [#20](https://github.com/Gan-Xing/CodexBridge/issues/20) 的重复回复。
+
+## 3. 扩展云端任务
+
+- [ ] **3.1 微信截图。** 在 [云端会话](../../src/core/weixin_cloud_sessions.ts) 和 [CLI 调用](../../src/providers/codex/cloud_exec.ts) 接入 [图片参数](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/exec/src/remote.rs#L157-L207)。先支持静态截图，标明目标账号和会话，确认后上传。校验格式、数量和编码后大小。切换目标、取消、失败后清理。分别验证新建和续聊，不得静默丢图只发文字。
+- [ ] **3.2 模型与推理强度。** 检查当前 CLI 和目标模型的 `--model`、`--effort` 支持情况。明确云端线程会保留设置。验收本地与云端、不同账号及不同项目之间互不覆盖。参数不支持时明确提示。
+- [ ] 用真实测试账号完成两条路径的端到端验证。第一阶段只核对了 CLI 能力，图片离线试验止于登录检查。
+
+## 4. 语音、持续任务和用量
+
+- [ ] **4.1 语音。** 优先复用微信转写。无转写时检查模型的 `inputModalities`、音频格式和用户意愿。验证 SILK 转码、超长音频、模型拒收和隐私处理。失败时保留文字补充方式。
+- [ ] **4.2 持续任务。** 在现有 `/goal` 上明确启动、暂停、继续、终止和预算。仅在用户明确启动后持续执行。验证预算耗尽、服务重启和完成通知去重。
+- [ ] **4.3 用量。** 在 `/usage` 区分账号额度、线程估算和目标预算。仅在上游提供时展示恢复时间。验证多账号隔离、缺失值和服务商不支持的情况。
+
+## 记录规则
+
+每项完成后更新本页顶部的下一步和对应复选框，再把日期、提交或 PR、验证结果及剩余风险写到下方。上线和真机验收分开记录。
+
+| 日期 | 进展 | 证据与接续点 |
+| --- | --- | --- |
+| 2026-12-25 | 第一阶段开发 | 目标状态 `0a698d5`、审批切换 `edad371`、CLI 适配 `f65a22c`。已进行隔离验证，待真机验收。下一项 2.1。 |

@@ -15,6 +15,7 @@ CodexBridge is a Codex-centered gateway for connecting multiple chat platforms t
 
 - [Core architecture](./docs/architecture/codexbridge-core-architecture.md)
 - [Roadmap TODO](./docs/todo/roadmap.md)
+- [微信端 Codex 适配计划与验收步骤](./docs/todo/weixin-codex-upgrade.md)
 - [Codex Native API TODO](./docs/todo/codex-native-api.md)
 - [Codex Gateway TODO - paused](./docs/todo/codex-gateway.md)
 - [Mission Control TODO - paused](./docs/todo/mission-control.md)
@@ -198,7 +199,16 @@ Anyone who can message the bot privately can sign in to their own Codex account.
 | `/nc` or `/nc Summarize this repository` | Starts a new Cloud conversation with your next message or with the supplied task. |
 | `/st` or `/o -l` | Shows where your next message will go, or switches it back to the local conversation. |
 
-Run `npm run codex:check` in the service environment after changing Codex versions. It reads version and help output only. A nonzero exit means some capabilities are missing or could not be checked. Local sessions can still work without Cloud. Set `CODEX_REAL_BIN` to a compatible executable and restart the bridge if needed. This check does not test login or repository authorization.
+After changing Codex versions, run the check under the same account and environment as the service.
+
+| Command | Required capabilities |
+| --- | --- |
+| `npm run codex:check -- --local` | Local app-server, explicit approval reviewer selection, readback and switching |
+| `npm run codex:check` | All local checks plus device login and Cloud execution, resume and environment selection |
+
+The check reads version and help output and exports the installed CLI’s app-server schema to a temporary directory. It cleans up the export without starting a thread. The optional `protocol.goals` field reports RPC availability. Use `/experimental list` in WeChat to check whether goals are enabled.
+
+A nonzero exit lists the capabilities that could not be verified. Check `CODEX_REAL_BIN` and restart the bridge if you changed the executable path. The service keeps the running local backend during an idle upgrade if the candidate fails reviewer, version or model checks. Account login, policy and repository access still need separate verification.
 
 The bridge needs a Codex CLI with `codex exec --cloud` for Cloud turns. Your account needs access to Codex Cloud and to the environment or GitHub repository used for a new task. [WeChat Cloud commands and setup](docs/usage/weixin-slash-commands.md#cloud)
 

@@ -440,7 +440,7 @@ Notes:
 
 ### `/goal`
 
-Only available when `/experimental on goals` has been enabled.
+Available when the current Codex CLI enables `goals`. Some releases enable it by default. Check `/experimental list` before changing the global setting.
 
 - `/goal` shows the native goal on the current bound Codex thread
 - `/goal <text>` sets the native thread goal directly
@@ -462,7 +462,10 @@ Notes:
 
 - `/goal` now talks to the native Codex thread goal RPC instead of injecting bridge-only goal text
 - it operates on the current bound persistent Codex thread, so run `/new` or send a normal message first if no thread is bound yet
-- updating the goal state is immediate, but a turn that is already running may still finish its current tail work
+- an active goal can be idle. Check `/st` for the current turn. A running turn may finish its current work after a pause
+- `blocked` means the goal cannot proceed. When this thread has a pending approval, send `/allow` without a number to inspect it
+- `usageLimited` indicates a usage limit, while `budgetLimited` means the goal reached its own budget
+- unknown or missing states appear as unconfirmed. If a change is unconfirmed, check `/goal` before retrying
 
 ### `/skills` and `/sk`
 
@@ -807,24 +810,18 @@ Examples:
 /rename 019d95ad-7166-7ee3-89a3-3bbb50e0fd64 CodexBridge
 ```
 
-### `/permissions [preset]` and `/perm [preset]`
+### `/permissions [mode]` and `/perm [mode]`
 
-Show or update the access preset for the next turn.
+Use `/permissions` to see the selected settings. A change applies from the next local turn and persists until changed. A new thread can inherit these settings.
 
-Supported presets:
+| Mode | Behavior |
+| --- | --- |
+| `/perm default-permissions` | Allow workspace writes and route approval requests to you. |
+| `/perm auto-review` | Keep workspace restrictions and let Codex review eligible approval requests. |
+| `/perm full-access` | Request unrestricted access without approval prompts. This persists beyond one turn. |
+| `/perm custom` | Leave the policy, sandbox and reviewer to the Codex profile and current thread. |
 
-- `read-only`
-- `default`
-- `full-access`
-
-Examples:
-
-```text
-/permissions
-/perm
-/permissions full-access
-/perm full-access
-```
+`/perm default` remains an alias for manual review. For manual and automatic review, the bridge verifies the reviewer before submitting the next prompt. If verification fails, the bridge withholds the prompt. Check `/permissions`, the managed policy and `npm run codex:check -- --local` on the host. Cloud sessions continue to use their own interactive approvals.
 
 ### `/allow [1|2] [index]` and `/al [1|2] [index]`
 
@@ -848,7 +845,7 @@ Examples:
 
 Notes:
 
-- use `/permissions` to change the default preset for the next turn
+- use `/permissions` to change settings for subsequent turns
 - use `/allow` only for the approval request that is pending right now
 - `/allow 2` is session-scoped remembered approval, not a replacement for `/permissions full-access`
 

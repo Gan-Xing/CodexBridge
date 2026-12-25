@@ -206,16 +206,13 @@ That means no forced:
 
 ### Reviewer propagation
 
-`auto-review` should propagate reviewer intent as a config override payload where supported.
+Send the top-level `approvalsReviewer` field on `thread/start` and `turn/start`. Codex ignores `config.approvals_reviewer` on `turn/start`.
 
-Bridge implementation target:
+- `default-permissions` selects `user`
+- `auto-review` selects `auto_review`
+- `full-access` and `custom` omit the reviewer field
 
-- `default-permissions` -> config override reviewer `user`
-- `auto-review` -> config override reviewer `auto_review`
-- `full-access` -> no reviewer override
-- `custom` -> no override
-
-This keeps `default-permissions` from silently inheriting a global `auto_review` config and keeps `custom` truly config-driven.
+Use the server’s thread start or resume response to establish the actual reviewer. A loaded thread can ignore overrides on resume. When the selected reviewer differs, apply `thread/settings/update` before submitting the prompt and verify the scoped settings notification or read back the reviewer through `thread/resume`. Discard observed state on disconnect. If the reviewer cannot be confirmed, retain the user’s selection and withhold the prompt.
 
 ## Web UI
 
