@@ -63,6 +63,7 @@ interface WeixinInboundPayload extends WeixinMessage {
 
 interface WeixinInboundMetadata extends Record<string, unknown> {
   weixin: {
+    accountId: string;
     senderId: string;
     roomId: string | null;
     chatType: 'group' | 'dm';
@@ -245,11 +246,14 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       }
       // Claim this exact chunk before writing to the network. A crash leaves an uncertain receipt.
       chunk.state = 'sending';
-      this.journal.save(reply, 'sending');
+      if (!this.journal.save(reply, 'sending')) return { success: false, error: 'Reply expired' };
       const delivery: WeixinTextDelivery = { kind: 'weixin.sendmessage', payload: buildTextMessageReq({
         to: reply.scope, text: chunk.text, contextToken: token, clientId: chunk.clientId,
       }) as WeixinTextDelivery['payload'] };
-      const result = await this.sendDeliveryWithRetry({ externalScopeId: reply.scope, delivery, maxAttempts: 1, requireReceipt: true });
+      const result = await this.sendDeliveryWithRetry({
+        externalScopeId: reply.scope, delivery, maxAttempts: 1, requireReceipt: true,
+        stillPending: () => this.journal?.isSending(id) ?? false,
+      });
       if (!result.success) {
         chunk.state = result.uncertain ? 'unknown' : 'pending';
         if (reply.notification && !result.uncertain && result.errorCode === -2) {
@@ -355,6 +359,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       attachments,
       metadata: {
         weixin: {
+          accountId: this.config.accountId,
           senderId,
           roomId: scope.chatType === 'group' ? scope.externalScopeId : null,
           chatType: scope.chatType,
@@ -538,6 +543,10 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
     return { path: filePath };
   }
 
+  expireQuestion(key: string, part: string) {
+    this.journal?.expireQuestion(key, part);
+  }
+
   async sendText({ externalScopeId, content, replyKey, part = 'final' }: {
     externalScopeId: string; content: string; replyKey?: string; part?: string;
   }) {
@@ -608,7 +617,8 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
     };
   }
 
-  async sendDeliveryWithRetry({ externalScopeId, delivery, maxAttempts = 4, requireReceipt = false }: {
+  async sendDeliveryWithRetry({ externalScopeId, delivery, maxAttempts = 4, requireReceipt = false, stillPending }: {
+    stillPending?: () => boolean;
     requireReceipt?: boolean;
     externalScopeId: string;
     delivery: WeixinTextDelivery;
@@ -624,13 +634,18 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       });
       let upstreamRejected = false;
       try {
-        const result: SendMessageResp = await this.runWithMessageSendGate(async () => this.client?.sendMessage({
-          toUserId: delivery.payload.msg.to_user_id,
-          text: chunkText,
-          contextToken: delivery.payload.msg.context_token ?? null,
-          clientId: delivery.payload.msg.client_id,
-          timeoutMs: WEIXIN_SEND_MESSAGE_TIMEOUT_MS,
-        }) ?? { ret: -1 });
+        const result: SendMessageResp | null = await this.runWithMessageSendGate(async () => {
+          // A prompt can expire while waiting for another message or the rate limit.
+          if (stillPending && !stillPending()) return null;
+          return this.client?.sendMessage({
+            toUserId: delivery.payload.msg.to_user_id,
+            text: chunkText,
+            contextToken: delivery.payload.msg.context_token ?? null,
+            clientId: delivery.payload.msg.client_id,
+            timeoutMs: WEIXIN_SEND_MESSAGE_TIMEOUT_MS,
+          }) ?? { ret: -1 };
+        });
+        if (!result) return { success: false, error: 'Reply expired' };
         debugWeixin('send_text_result', {
           scopeId: externalScopeId,
           clientId: delivery.payload.msg.client_id,

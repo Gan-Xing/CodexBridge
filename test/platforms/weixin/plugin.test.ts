@@ -233,6 +233,7 @@ test('WeixinPlatformPlugin normalizes inbound DM text and persists context token
   assert.equal(event?.platform, 'weixin');
   assert.equal(event?.externalScopeId, 'wxid_sender');
   assert.equal(event?.text, 'hello from wechat');
+  assert.equal(event?.metadata.weixin.accountId, 'bot-account');
   assert.equal(accountStore.getContextToken('bot-account', 'wxid_sender'), 'ctx-1');
 });
 

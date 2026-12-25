@@ -35,6 +35,7 @@ interface RuntimeResponse {
   type?: string | null;
   messages?: RuntimeResponseMessage[] | null;
   meta?: {
+    questionSignal?: AbortSignal;
     localSessionSelected?: boolean;
     codexTurn?: {
       outputState?: string | null;
@@ -62,6 +63,7 @@ interface PlatformPluginLike {
   commitSyncCursor?(syncCursor: string | null | undefined): Promise<void> | void;
   markMediaPending?(key: string, pending: boolean): void;
   stageFinalReply?(key: string, scope: string, content: string): void;
+  expireQuestion?(key: string, part: string): void;
   deliveryCommand?(scope: string, text: string): string | null;
   sendText(params: { externalScopeId: string; content: string; replyKey?: string; part?: string }): Promise<DeliveryResult | null | undefined>;
   sendTyping?(params: { externalScopeId: string; status: 'start' | 'stop' }): Promise<void> | void;
@@ -69,9 +71,11 @@ interface PlatformPluginLike {
 }
 
 interface BridgeCoordinatorLike {
+  isTurnAnswer?(event: InboundTextEvent): boolean;
   handleInboundEvent(
     event: InboundTextEvent,
     options: {
+      onQuestion?: (content: string, token: string, signal: AbortSignal) => void;
       onProgress?: ((progress: ProviderTurnProgress) => Promise<void>) | null;
       onApprovalRequest?: ((request: ProviderApprovalRequest) => Promise<void>) | null;
     },
@@ -197,7 +201,7 @@ export class WeixinBridgeRuntime {
 
   poller: WeixinPoller | null;
 
-  backgroundTasks: Set<Promise<RuntimeResponse>>;
+  backgroundTasks: Set<Promise<unknown>>;
 
   scheduledAgentJobIds: Set<string>;
 
@@ -330,7 +334,7 @@ export class WeixinBridgeRuntime {
       return undefined;
     }
     const command = parseBridgeCommand(String(event?.text ?? ''));
-    if (command) {
+    if (command && command.name !== 'steer' && command.name !== 'answer') {
       await this.flushPendingInboundMerge(event.externalScopeId);
       if ((command.name === 'review' && !command.helpRequested) || this.cloudSessions?.isTurn(event)) {
         const task = this.processInboundEventWithOptions(event, { deferPostResponseAction: true }).catch(async (error) => {
@@ -396,6 +400,17 @@ export class WeixinBridgeRuntime {
 
   scheduleInboundEvent(event: InboundTextEvent): Promise<RuntimeResponse> {
     const scopeId = String(event?.externalScopeId ?? '');
+    const command = parseBridgeCommand(event.text);
+    const bareAnswer = !command && this.bridgeCoordinator.isTurnAnswer?.(event);
+    if (command?.name === 'steer' || command?.name === 'answer' || bareAnswer) {
+      // A bare local answer must never become an ordinary Cloud message on a route change.
+      if (bareAnswer && this.cloudSessions?.targets(event)) event = { ...event, text: '/answer ' + event.text };
+      // Bind the command before waiting for any typing, notice or attachment I/O.
+      return this.processInboundEventWithOptions(event, { liveInput: true, suppressTyping: true });
+    }
+    if (command && ['status', 'stop', 'allow', 'deny'].includes(command.name) && this.scopeChains.has(scopeId)) {
+      return this.processInboundEventWithOptions(event, { suppressTyping: true });
+    }
     // Cloud serializes its own requests. A turn on one backend must not occupy the other's queue.
     if (!scopeId || this.cloudSessions?.targets(event)) {
       return this.processInboundEvent(event);
@@ -531,6 +546,7 @@ export class WeixinBridgeRuntime {
     event: InboundTextEvent,
     options: {
       deferPostResponseAction?: boolean;
+      liveInput?: boolean;
       localText?: boolean;
       suppressProgressDelivery?: boolean;
       suppressTyping?: boolean;
@@ -540,7 +556,7 @@ export class WeixinBridgeRuntime {
     debugRuntime('process_inbound_event_start', {
       scopeId: event.externalScopeId,
       deferPostResponseAction: Boolean(options.deferPostResponseAction),
-      textPreview: truncateDebugText(event?.text),
+      textPreview: options.liveInput ? '[turn input]' : truncateDebugText(event?.text),
       attachmentCount: Array.isArray(event?.attachments) ? event.attachments.length : 0,
     });
     const suppressTyping = Boolean(options.suppressTyping);
@@ -555,23 +571,32 @@ export class WeixinBridgeRuntime {
       const command = parseBridgeCommand(event.text);
       const localSelection = command && !command.helpRequested && (command.name === 'new' || command.name === 'open');
       const switchToLocal = localSelection ? this.cloudSessions?.prepareLocalSwitch(event) : null;
+      const liveInput = options.liveInput && !this.cloudSessions?.targets(event)
+        ? this.bridgeCoordinator.handleInboundEvent(event, {}) : null;
       // Capture the destination before waiting on network I/O or delivering a queued notice.
-      const [notice] = await Promise.all([
-        deliveryNotice ?? this.cloudAccounts?.handle(event) ?? (options.localText ? null : this.cloudSessions?.handle(event)),
+      const [notice, , liveReply] = await Promise.all([
+        liveInput ? null : deliveryNotice ?? this.cloudAccounts?.handle(event) ?? (options.localText ? null : this.cloudSessions?.handle(event)),
         this.flushPendingScopeNotice(event.externalScopeId),
+        liveInput,
       ]);
-      const response: RuntimeResponse = notice != null ? { type: 'message', messages: [{ text: notice }] }
+      const response: RuntimeResponse = liveReply ?? (notice != null
+        ? { type: 'message', messages: [{ text: notice }] }
         : await this.bridgeCoordinator.handleInboundEvent(event, {
-        onProgress: async (progress) => {
-          if (options.suppressProgressDelivery || inboundJournalKey(event)) {
-            return;
-          }
-          await this.handleProgressUpdate(event, streamState, progress);
-        },
-        onApprovalRequest: async () => {
-          await this.notifyApprovalPrompt(event);
-        },
-      });
+          onQuestion: (content, token, signal) => {
+            this.trackBackgroundTask(this.notifyQuestion(event, content, token, signal));
+          },
+          onProgress: async (progress) => {
+            if (options.suppressProgressDelivery || inboundJournalKey(event)) return;
+            await this.handleProgressUpdate(event, streamState, progress);
+          },
+          onApprovalRequest: async () => {
+            await this.notifyApprovalPrompt(event);
+          },
+        }));
+      if (response?.meta?.questionSignal) {
+        await this.notifyQuestion(event, extractResponseMessageText(response), 'list', response.meta.questionSignal);
+        return response;
+      }
       let routeHint: string | null | undefined;
       if (response?.meta?.localSessionSelected) {
         switchToLocal?.();
@@ -1274,13 +1299,28 @@ export class WeixinBridgeRuntime {
     }
   }
 
-  trackBackgroundTask(task: Promise<RuntimeResponse>): void {
+  trackBackgroundTask(task: Promise<unknown>): void {
     this.backgroundTasks.add(task);
     task
       .catch(() => {})
       .finally(() => {
         this.backgroundTasks.delete(task);
       });
+  }
+
+  private async notifyQuestion(event: InboundTextEvent, content: string, token: string, signal: AbortSignal) {
+    if (signal.aborted || !content) return;
+    const replyKey = inboundJournalKey(event);
+    const part = 'question:' + token;
+    if (replyKey) {
+      signal.addEventListener('abort', () => this.platformPlugin.expireQuestion?.(replyKey, part), { once: true });
+    }
+    try {
+      await this.sendTextWithRetry({ externalScopeId: event.externalScopeId, content, replyKey, part });
+    } catch {
+      // Only the journal may retry this prompt. The user can also check /answer.
+      debugRuntime('question_delivery_failed', { scopeId: event.externalScopeId });
+    }
   }
 
   async notifyApprovalPrompt(event: InboundTextEvent): Promise<void> {

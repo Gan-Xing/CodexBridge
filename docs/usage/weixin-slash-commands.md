@@ -46,6 +46,8 @@ It borrows the most useful CLI help conventions while staying chat-friendly:
 | `/status` | `/st` |
 | `/cloud` | `/cl` |
 | `/stop` | `/sp` |
+| `/steer` | `/su` |
+| `/answer` | `/an` |
 | `/retry` | `/rt` |
 | `/delivery` | `/dl` |
 | `/helps` | `/h` |
@@ -212,6 +214,10 @@ Example:
 
 Show the current scope binding, provider profile, Codex thread, access settings, and active-turn state.
 
+During a local task, `/st` and `/st -d` also show what needs your attention. Use `/answer` to review pending questions and `/allow` to review approval requests. When Codex provides progress, you can see completed steps, the current step, how many files changed this turn, and a short update from a running MCP task. The bridge omits missing fields and clears the summary when the turn ends. It does not post a new message for every step or send the file diff in the status reply.
+
+The plan counter uses Codex's `update_plan` tool. In the tested CLI versions, a host operator who wants the tool can set `tools.update_plan.enabled = true` at the top level of the service's Codex `config.toml` before any table header. If the file already has a `[tools.update_plan]` table, edit its `enabled` value instead. Use an idle restart after changing the file. The model decides when to report steps. The bridge leaves this setting unchanged.
+
 Examples:
 
 ```text
@@ -291,6 +297,39 @@ If the directory is temporarily unavailable, the bridge can show its saved entri
 When the scanner’s WeChat ID is explicitly authorized for the host account, `/lg` in that DM manages the host Codex account pool. Use `/login list` to view the saved accounts, `/login <index>` to switch, and `/login cancel` to cancel an unfinished host login.
 
 In other DMs, `/lg` opens personal Cloud sign-in. Any DM user, including the QR scanner, can use the explicit `/lg -c` commands above. Personal logout affects the binding for that WeChat user. The Codex login on the host stays available to its operator.
+
+### `/steer`, `/su` and `/补充`
+
+Add a text instruction to the running local Codex turn from the same WeChat DM.
+
+```text
+/补充 只改微信端，保留原来的命令
+/steer Keep the public API unchanged
+/steer -- /stop is a literal example
+```
+
+The bridge checks the current account, chat, session, thread and turn. Acknowledgement means Codex accepted the additional input. It cannot undo an action already taken. Check `/st` before deciding what to do if receipt is uncertain. The bridge never automatically repeats the update or starts a new turn for it.
+
+To start a separate turn, wait for the current one to finish and send an ordinary message. Text sent while busy still gets a busy reply. Attachments cannot be added mid-turn. With Cloud selected, use the Codex client or switch back to local chat with `/o -l` first.
+
+### `/answer`, `/an` and `/回答`
+
+In a local WeChat DM, use `/plan on` before a planning request. If Codex needs a decision, the bridge shows the question and numbered options. Optional questions are available through `/answer` without a push notification.
+
+```text
+/回答
+/回答 2
+/an Keep the existing API
+/answer -- 2026
+/回答 q1234abcd 1
+/answer q9876abcd Leave the docs alone
+```
+
+Use the displayed question IDs in place of the examples. When several questions are pending, include the ID with each reply. The bridge collects all answers for a single Codex request and submits them together. Use `--` before a number to send the number itself.
+
+You can send a number alone for one required multiple-choice question in the same DM when no approval is pending. An answer never grants permission. Use `/allow` and `/deny` separately. For free text, always use an answer command so ordinary messages keep their usual behavior.
+
+Questions expire when resolved, stopped, disconnected or finished. Check `/answer` or `/st` if a prompt was missed. An unconfirmed answer is never replayed automatically. Use a trusted Codex client for sensitive input. With Cloud selected, respond there or return to local chat with `/o -l`.
 
 ### `/stop` and `/sp`
 
@@ -394,6 +433,7 @@ Inspect or toggle the current bridge session plan mode.
 - `/plan` shows the current mode
 - `/plan on` enables native `plan` mode for later turns in the current session
 - `/plan off` restores native `default` mode
+- `/answer` shows questions during the active turn. The separate `update_plan` checklist tool can report steps in default mode.
 
 Examples:
 

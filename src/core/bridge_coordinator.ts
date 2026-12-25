@@ -5,7 +5,9 @@ import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import { formatPlatformScopeKey } from './contracts.js';
-import { weixinDirectMessageSender } from '../platforms/weixin/direct_message.js';
+import { weixinDirectMessageIdentity, weixinDirectMessageSender } from '../platforms/weixin/direct_message.js';
+import { answerTurnQuestion, renderTurnQuestions } from './turn_questions.js';
+import type { ActiveTurnRegistry } from './active_turn_registry.js';
 import { isAgentCommandEnabled } from './command_availability.js';
 import { parseBridgeCommand } from './command_parser.js';
 import { commandRegistry, getCommandDefinition, renderCommandShortcuts } from './command_registry.js';
@@ -108,6 +110,7 @@ import type {
   ProviderSkillInfo,
   ProviderSkillsListResult,
   ProviderTurnProgress,
+  ProviderTurnControl,
 } from '../types/provider.js';
 
 const THREAD_PAGE_SIZE = 5;
@@ -219,6 +222,7 @@ type CoordinatorResponse = {
 };
 
 type StartTurnOptions = {
+  onQuestion?: (content: string, token: string, signal: AbortSignal) => void;
   onProgress?: ((progress: ProviderTurnProgress) => Promise<void> | void) | null;
   onTurnStarted?: (meta: {
     turnId: string | null;
@@ -1063,6 +1067,7 @@ export class BridgeCoordinator {
 
   async handleInboundEventWithLocale(event, options = {}) {
     const command = parseBridgeCommand(event.text, { weixin: event.platform === 'weixin' });
+    if (!command && this.isTurnAnswer(event)) return this.handleTurnInput(event, null);
     if (!command && this.hasPendingInstructionsCapture(event)) {
       return this.handlePendingInstructionsCapture(event);
     }
@@ -1336,6 +1341,9 @@ export class BridgeCoordinator {
         return this.handleAssistantCommand(event, command.args, 'note', command);
       case 'stop':
         return this.handleStopCommand(event);
+      case 'steer':
+      case 'answer':
+        return this.handleTurnInput(event, command);
       case 'review':
         return this.handleReviewCommand(event, command, options);
       case 'agent':
@@ -1428,7 +1436,7 @@ export class BridgeCoordinator {
         this.t('coordinator.goal.enableHint'),
       ], this.buildScopedSessionMeta(event));
     }
-    const platformAvailable = !['cloud', 'delivery'].includes(requested) || event.platform === 'weixin';
+    const platformAvailable = !['cloud', 'delivery', 'steer', 'answer'].includes(requested) || event.platform === 'weixin';
     const enabled = requested !== 'agent' || isAgentCommandEnabled();
     const spec = platformAvailable && enabled && getCommandDefinition(requested)?.name === requested
       ? getCommandHelpSpecs(this.currentI18n, event.platform === 'weixin')[requested] : null;
@@ -1475,6 +1483,9 @@ export class BridgeCoordinator {
       return messageResponse(lines);
     }
     const activeTurn = this.activeTurns?.resolveScopeTurn(scopeRef) ?? null;
+    const binding = this.liveBinding(event);
+    const progress = binding && binding.sessionId === session.id && binding.control.threadId === session.codexThreadId
+      ? renderLiveTurnStatus(binding.control, hasPendingApproval(activeTurn), this.currentI18n) : [];
     const simpleLines = [
       this.t('coordinator.status.interfaceProfile', { id: providerProfile.id }),
       this.t('coordinator.status.threadTitle', {
@@ -1517,12 +1528,12 @@ export class BridgeCoordinator {
       this.t('coordinator.status.instructionsPath', { value: instructionsSnapshot.path }),
       this.t('coordinator.status.currentTurn', { value: formatActiveTurnValue(activeTurn, this.currentI18n) }),
       this.t('coordinator.status.turnState', { value: formatActiveTurnState(activeTurn, this.currentI18n) }),
-      ...(activeTurn ? [this.t('coordinator.status.turnControl')] : []),
+      ...(activeTurn && !progress.length ? [this.t('coordinator.status.turnControl')] : []),
       ...renderArtifactDeliveryStatusLines(activeTurn?.artifactDelivery ?? lastArtifactDelivery, this.currentI18n),
     ];
     const lines = details
-      ? [...detailLines, ...platformStatusLines]
-      : [...simpleLines, ...platformStatusLines, this.t('coordinator.status.detailHint')];
+      ? [...detailLines, ...progress, ...platformStatusLines]
+      : [...simpleLines, ...progress, ...platformStatusLines, this.t('coordinator.status.detailHint')];
     return messageResponse(lines, buildSessionMeta(session));
   }
 
@@ -5980,6 +5991,45 @@ export class BridgeCoordinator {
       return this.handleHelpsCommand(event, ['deny']);
     }
     return this.handleAllowCommand(event, ['3', String(requestIndex)]);
+  }
+
+  private liveBinding(event: InboundTextEvent) {
+    const identity = weixinDirectMessageIdentity(event);
+    if (!identity) return null;
+    const scope = toScopeRef(event);
+    const session = this.bridgeSessions.resolveScopeSession(scope);
+    const binding = (this.activeTurns as ActiveTurnRegistry)?.resolveControl(scope, identity.accountId, session);
+    return binding ? { ...binding, messageId: identity.messageId } : null;
+  }
+
+  isTurnAnswer(event: InboundTextEvent) {
+    return /^\d+$/.test(event.text.trim()) && Boolean(this.liveBinding(event)?.control.questions().length);
+  }
+
+  private async handleTurnInput(event: InboundTextEvent, command: ParsedBridgeCommand | null) {
+    const reply = (key: string) => messageResponse([this.t(key)]);
+    if (!weixinDirectMessageIdentity(event)) return reply('weixin.turn.privateOnly');
+    if (event.attachments?.length) return reply('weixin.turn.textOnly');
+    const steer = command?.name === 'steer';
+    if (steer && !command.tailText.trim()) return reply('weixin.turn.steerHelp');
+    const binding = this.liveBinding(event);
+    if (!binding) return reply(steer ? 'weixin.turn.unavailable' : 'weixin.turn.empty');
+    // Claim before the RPC. Even a lost acknowledgement may mean Codex accepted it.
+    if (binding.seen.has(binding.messageId)) return reply('weixin.turn.duplicate');
+    binding.seen.add(binding.messageId);
+    if (!steer && command && !command.tailText.trim()) {
+      const sets = binding.control.questions();
+      if (!sets.length) return reply('weixin.turn.empty');
+      const response = messageResponse([renderTurnQuestions(sets, this.currentI18n)]);
+      response.meta = { questionSignal: AbortSignal.any(sets.map(set => set.signal)) };
+      return response;
+    }
+    const outcome = steer ? await binding.control.steer(command.tailText)
+      : await answerTurnQuestion(binding.control, command?.tailText ?? event.text.trim(), {
+        bare: command === null, literal: Boolean(command?.literal),
+        approval: hasPendingApproval(this.activeTurns.resolveScopeTurn(toScopeRef(event))),
+      });
+    return reply('weixin.turn.' + outcome);
   }
 
   async handleStopCommand(event) {
@@ -11003,6 +11053,7 @@ export class BridgeCoordinator {
         threadId: activeTurn.threadId,
         includeTurns: true,
       });
+      if (this.activeTurns?.resolveScopeTurn(scopeRef) !== activeTurn) return null;
       const threadTurns = Array.isArray(thread?.turns) ? thread.turns : [];
       const turn = threadTurns.find((entry) => entry.id === activeTurn.turnId) ?? null;
       if (turn && isProviderTurnTerminal(turn.status)) {
@@ -11010,6 +11061,8 @@ export class BridgeCoordinator {
         return null;
       }
       if (!turn) {
+        // A temporarily empty snapshot cannot retarget a live interactive RPC.
+        if (this.activeTurns?.hasLiveControl?.(activeTurn)) return activeTurn;
         const pendingTurnIds = Array.isArray(activeTurn.pendingApprovals)
           ? activeTurn.pendingApprovals
             .map((entry) => String(entry?.turnId ?? '').trim())
@@ -11510,6 +11563,8 @@ export class BridgeCoordinator {
 
   async startTurnOnSession(session, event, options: StartTurnOptions = {}) {
     const scopeRef = toScopeRef(event);
+    const identity = weixinDirectMessageIdentity(event);
+    const owner = this.activeTurns?.resolveScopeTurn(scopeRef);
     const providerProfile = this.requireProviderProfile(session.providerProfileId);
     const providerPlugin = this.providerRegistry.getProvider(providerProfile.providerKind);
     let sessionSettings = this.bridgeSessions.getSessionSettings(session.id);
@@ -11553,12 +11608,14 @@ export class BridgeCoordinator {
       try {
         result = await providerPlugin.startTurn({
           providerProfile,
+          interactive: Boolean(identity && owner),
           bridgeSession: session,
           sessionSettings,
           event: turnEvent,
           inputText: event.text,
           onProgress: options.onProgress ?? null,
-          onTurnStarted: async (meta: { turnId?: string | null; threadId?: string | null } = {}) => {
+          onTurnStarted: async (meta: { turnId?: string | null; threadId?: string | null; control?: ProviderTurnControl } = {}) => {
+            if (owner && this.activeTurns?.resolveScopeTurn(scopeRef) !== owner) return;
             debugCoordinator('turn_started', {
               platform: scopeRef.platform,
               scopeId: scopeRef.externalScopeId,
@@ -11582,6 +11639,16 @@ export class BridgeCoordinator {
                 }
                 : null,
             }) ?? null;
+            if (identity && active && meta.control) {
+              const control = meta.control;
+              const i18n = this.currentI18n;
+              this.activeTurns.bindControl(active, identity.accountId, control);
+              control.onQuestions(set => {
+                if (!set.blocking || set.signal.aborted || this.liveBinding(event)?.control !== control) return;
+                const content = renderTurnQuestions([set], i18n, control.questions().length > 1);
+                options.onQuestion?.(content, set.token, set.signal);
+              });
+            }
             if (typeof options.onTurnStarted === 'function') {
               await options.onTurnStarted({
                 turnId: meta.turnId ?? null,
@@ -11595,6 +11662,7 @@ export class BridgeCoordinator {
             }
           },
           onApprovalRequest: async (request: ProviderApprovalRequest) => {
+            if (owner && this.activeTurns?.resolveScopeTurn(scopeRef) !== owner) return;
             this.activeTurns?.addPendingApproval(scopeRef, request);
             if (typeof options.onApprovalRequest === 'function') {
               await options.onApprovalRequest(request);
@@ -12287,6 +12355,26 @@ function renderPlatformStatusLines(platformId, status, i18n: Translator, { detai
       value: matchedAccountIds.join(', '),
     }));
   }
+  return lines;
+}
+
+function renderLiveTurnStatus(control: ProviderTurnControl, approval: boolean, i18n: Translator) {
+  const { plan, changedFiles, toolProgress } = control.progress();
+  const sets = control.questions();
+  const lines: string[] = [];
+  if (approval) lines.push(i18n.t('weixin.turn.waitApproval'));
+  if (sets.some(set => set.blocking && !set.restricted)) lines.push(i18n.t('weixin.turn.waitAnswer'));
+  if (sets.some(set => set.restricted)) lines.push(i18n.t('weixin.turn.privateQuestion'));
+  if (sets.some(set => !set.blocking && !set.restricted)) lines.push(i18n.t('weixin.turn.available'));
+  if (plan) {
+    lines.push(i18n.t('weixin.turn.plan', { done: plan.completed, total: plan.total }));
+    if (plan.current) lines.push(i18n.t('weixin.turn.step', { step: plan.current }));
+  }
+  if (changedFiles !== undefined) {
+    lines.push(i18n.t(changedFiles === 1 ? 'weixin.turn.file' : 'weixin.turn.files', { count: changedFiles }));
+  }
+  if (toolProgress) lines.push(i18n.t('weixin.turn.tool', { message: toolProgress }));
+  lines.push(i18n.t('weixin.turn.controls'));
   return lines;
 }
 
@@ -17560,7 +17648,7 @@ function renderCommandCatalog(i18n: Translator, { showGoal, weixin }: { showGoal
     '',
   ];
   for (const { name: commandName } of commandRegistry) {
-    if ((!showGoal && commandName === 'goal') || (!weixin && ['cloud', 'delivery'].includes(commandName))
+    if ((!showGoal && commandName === 'goal') || (!weixin && ['cloud', 'delivery', 'steer', 'answer'].includes(commandName))
       || (commandName === 'agent' && !isAgentCommandEnabled())) {
       continue;
     }
@@ -17637,6 +17725,7 @@ function getCommandHelpSpecs(i18n: Translator, weixin: boolean) {
     ],
     notes: [
       i18n.t('coordinator.help.note.status'),
+      ...(weixin ? [i18n.t('weixin.turn.statusHelp')] : []),
     ],
   }),
   usage: freezeCommandHelp({
@@ -17674,6 +17763,20 @@ function getCommandHelpSpecs(i18n: Translator, weixin: boolean) {
     notes: [
       i18n.t(weixin ? 'weixin.cloud.hostLoginNote' : 'coordinator.help.note.login'),
     ],
+  }),
+  answer: freezeCommandHelp({
+    name: 'answer',
+    summary: i18n.t('weixin.turn.answerSummary'),
+    usage: ['/answer [question-id] [answer]', '/回答 [题号] [答案]'],
+    examples: ['/回答', '/回答 2', '/answer q1234abcd keep the API', '/answer -- 123'],
+    notes: [i18n.t('weixin.turn.answerHelp')],
+  }),
+  steer: freezeCommandHelp({
+    name: 'steer',
+    summary: i18n.t('weixin.turn.steerSummary'),
+    usage: ['/steer <text>', '/补充 <text>'],
+    examples: ['/补充 保留现有接口', '/steer -- /stop is an example'],
+    notes: [i18n.t('weixin.turn.steerHelp')],
   }),
   stop: freezeCommandHelp({
     name: 'stop',

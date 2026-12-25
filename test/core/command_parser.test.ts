@@ -15,8 +15,8 @@ test('the original token-only parser retains spelling and trim behavior', () => 
   }
 });
 
-test('all 47 public commands have a real, unique shortcut and matching documentation', () => {
-  assert.equal(commandRegistry.length, 47);
+test('all 49 public commands have a real, unique shortcut and matching documentation', () => {
+  assert.equal(commandRegistry.length, 49);
   for (const definition of commandRegistry) {
     for (const spelling of [definition.name, ...definition.aliases]) {
       assert.equal(getCommandDefinition('/' + spelling), definition);

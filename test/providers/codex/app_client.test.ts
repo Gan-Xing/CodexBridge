@@ -1867,6 +1867,30 @@ test('CodexAppClient retries thread reads that time out while waiting for turn c
   assert.equal(readCount, 2);
 });
 
+test('CodexAppClient stays on the same WebSocket turn when list_turns is not supported yet', async () => {
+  let now = 100;
+  const client = new CodexAppClient({
+    codexCliBin: 'codex', turnPollNow: () => now, turnPollSleep: async ms => { now += ms; },
+  });
+  const calls: string[] = [];
+  client.request = async (method, params) => {
+    calls.push(method);
+    if (method === 'turn/start') return { turn: { id: 'turn' } };
+    if (params.includeTurns) throw new Error('list_turns is not supported yet');
+    const emit = (method: string, fields: object) => client.handleMessage(JSON.stringify({
+      method, params: { threadId: 'thread', turnId: 'turn', ...fields },
+    }));
+    emit('item/started', { item: { id: 'result', type: 'agentMessage', phase: 'final_answer' } });
+    emit('item/agentMessage/delta', { itemId: 'result', delta: 'done' });
+    emit('turn/completed', { turn: { id: 'turn', status: 'completed' } });
+    return { thread: { id: 'thread' } };
+  };
+  const result = await client.startTurn({ threadId: 'thread', inputText: 'test', timeoutMs: 2000 });
+  assert.equal(result.outputText, 'done');
+  assert.equal(result.outputState, 'complete');
+  assert.deepEqual(calls, ['turn/start', 'thread/read', 'thread/read']);
+});
+
 test('CodexAppClient falls back to progress text when ephemeral threads reject includeTurns', async () => {
   const client = new CodexAppClient({
     codexCliBin: 'codex',
@@ -4096,5 +4120,87 @@ test('stdio respects the matching terminal turn even after a preview and ignores
       assert.equal(result.outputText, status === 'completed' ? 'preview' : '');
       if (status === 'failed') assert.equal(result.errorMessage, 'test failure');
     });
+  }
+});
+
+test('only blocking WeChat questions pause the same turn timeout, including on stdio', async () => {
+  for (const isBlocking of [true, false]) {
+    let now = 1000;
+    const client = new CodexAppClient({
+      codexCliBin: 'codex', turnPollNow: () => now,
+      turnPollSleep: async ms => {
+        now += ms;
+        assert.ok(now < 12_000, 'turn should eventually finish or time out');
+        const emit = (method: string, extra: object) => client.handleMessage(JSON.stringify({
+          method, params: { threadId: 'thread', turnId: 'turn', ...extra },
+        }));
+        if (now === 1250) {
+          emit('item/started', { item: { id: 'note', type: 'agentMessage', phase: 'commentary' } });
+          emit('item/agentMessage/delta', { itemId: 'note', delta: 'preview' });
+        }
+        if (now === 5000) emit('serverRequest/resolved', { requestId: 'rpc' });
+        if (now === 5500) {
+          emit('item/started', { item: { id: 'final', type: 'agentMessage', phase: 'final_answer' } });
+          emit('item/agentMessage/delta', { itemId: 'final', delta: 'done' });
+          emit('turn/completed', { turn: { id: 'turn', status: 'completed' } });
+        }
+      },
+    });
+    client.transportKind = 'stdio';
+    client.isTransportConnected = () => true;
+    client.request = async method => {
+      assert.equal(method, 'turn/start');
+      client.handleMessage(JSON.stringify({
+        id: 'rpc', method: 'item/tool/requestUserInput',
+        params: { threadId: 'thread', turnId: 'turn', isBlocking,
+          questions: [{ id: 'note', header: 'Note', question: 'Details?' }] },
+      }));
+      return { turn: { id: 'turn' } };
+    };
+    const result = await client.startTurn({ threadId: 'thread', interactive: true, inputText: 'test', timeoutMs: 2000 });
+    assert.equal(result.outputState, isBlocking ? 'complete' : 'partial');
+    assert.equal(result.outputText, isBlocking ? 'done' : 'preview');
+    assert.equal(client.listenerCount('notification'), 0);
+  }
+});
+
+test('a WeChat turn finishing during binding keeps its final answer and discards its obsolete question', async () => {
+  for (const stage of ['start', 'binding']) {
+    let now = 100;
+    const client = new CodexAppClient({
+      codexCliBin: 'codex', turnPollNow: () => now, turnPollSleep: async ms => { now += ms; },
+    });
+    client.transportKind = 'stdio';
+    client.isTransportConnected = () => true;
+    const ids = { threadId: 'local', turnId: 'fast' };
+    const notify = (method: string, params: object) => client.handleMessage(JSON.stringify({ method, params: { ...ids, ...params } }));
+    const complete = () => {
+      notify('item/completed', { threadId: 'wrong', item: { type: 'agentMessage', id: 'a', phase: 'final_answer', text: 'foreign' } });
+      notify('item/completed', { turnId: 'other', item: { type: 'agentMessage', id: 'b', phase: 'final_answer', text: 'stale' } });
+      notify('item/started', { item: { type: 'agentMessage', id: 'c', phase: 'final_answer' } });
+      notify('item/agentMessage/delta', { itemId: 'c', delta: 'fast result' });
+      notify('item/completed', { item: { type: 'agentMessage', id: 'c', phase: 'final_answer', text: 'fast result' } });
+      notify('turn/completed', { turn: { id: ids.turnId, status: 'completed' } });
+    };
+    client.request = async method => {
+      assert.equal(method, 'turn/start');
+      client.handleMessage(JSON.stringify({
+        id: 0, method: 'item/tool/requestUserInput', params: { ...ids, isBlocking: true,
+          questions: [{ id: 'q', header: 'Click', question: 'Which version?' }] },
+      }));
+      if (stage === 'start') complete();
+      return { turn: { id: ids.turnId } };
+    };
+    const result = await client.startTurn({
+      threadId: ids.threadId, interactive: true, inputText: 'test', timeoutMs: 2000,
+      onTurnStarted: ({ control }: any) => {
+        if (stage === 'binding') complete();
+        assert.equal(control.isLive(), false);
+        assert.deepEqual(control.questions(), []);
+      },
+    });
+    assert.equal(result.outputText, 'fast result');
+    assert.equal(result.outputState, 'complete');
+    assert.equal(client.listenerCount('notification'), 0);
   }
 });

@@ -9,6 +9,7 @@ import type { ApprovalsReviewer } from '../../types/core.js';
 import { writeSequencedStderrLine } from '../../core/sequenced_stderr.js';
 import { readCodexAccountIdentity } from './auth_state.js';
 import { createCodexCliLaunchSpec } from './cli_command.js';
+import { CodexTurnControl } from './turn_control.js';
 import type {
   ProviderAppInfo,
   ProviderApprovalRequest,
@@ -374,6 +375,26 @@ export class CodexAppClient extends EventEmitter {
 
   // Only observations from the current app-server connection, never a requested value.
   private readonly threadReviewers = new Map<string, ApprovalsReviewer | null>();
+  private readonly turnControls = new Set<CodexTurnControl>();
+
+  private invalidateConnection() {
+    this.threadReviewers.clear();
+    this.discardApprovals();
+    for (const control of this.turnControls) control.disconnect();
+    this.turnControls.clear();
+  }
+
+  // An approval belongs to a single connection. Dropping it also removes the
+  // corresponding prompt from the active DM without sending a decision.
+  private discardApprovals(threadId?: string, turnId?: string) {
+    for (const [id, pending] of this.pendingApprovals) {
+      const { request } = pending;
+      if (threadId !== undefined && request.threadId !== threadId) continue;
+      if (turnId !== undefined && request.turnId !== turnId) continue;
+      this.pendingApprovals.delete(id);
+      for (const control of this.turnControls) control.approvalResolved(request);
+    }
+  }
 
   startPromise: Promise<void> | null;
 
@@ -477,7 +498,7 @@ export class CodexAppClient extends EventEmitter {
   }
 
   async stop(): Promise<void> {
-    this.threadReviewers.clear();
+    this.invalidateConnection();
     this.connected = false;
     this.socket?.close();
     this.socket = null;
@@ -490,7 +511,6 @@ export class CodexAppClient extends EventEmitter {
       await terminateChildProcess(child, this.platform).catch(() => {});
     }
     this.child = null;
-    this.pendingApprovals.clear();
     this.approvedExecutions.clear();
     this.rejectPending(new Error('Codex app client stopped'));
   }
@@ -772,6 +792,7 @@ export class CodexAppClient extends EventEmitter {
 
   async startTurn({
     threadId,
+    interactive = false,
     inputText,
     input = null,
     cwd = null,
@@ -792,6 +813,7 @@ export class CodexAppClient extends EventEmitter {
   }: {
     threadId: string;
     inputText: string;
+    interactive?: boolean;
     input?: CodexTurnInput[] | null;
     cwd?: string | null;
     model?: string | null;
@@ -861,6 +883,7 @@ export class CodexAppClient extends EventEmitter {
       (requestPayload.settings as Record<string, unknown>).sandboxPolicy = sandboxPolicy;
     }
     // Older bridge callers supplied the reviewer under config, which turn/start ignores.
+    if (interactive && !this.isTransportConnected()) await this.start();
     const { approvals_reviewer, ...otherConfig } = configOverrides ?? {};
     const reviewer = approvalsReviewer ?? normalizeApprovalsReviewer(approvals_reviewer);
     if (reviewer) {
@@ -884,32 +907,45 @@ export class CodexAppClient extends EventEmitter {
       requestPayload.personality = personality;
       (requestPayload.settings as Record<string, unknown>).personality = personality;
     }
-    const result: any = await this.request('turn/start', requestPayload, { timeoutMs: 30_000 });
-    const turn = result?.turn;
-    if (!turn?.id) {
-      throw new Error('Codex turn/start returned no turn id');
+    const control = interactive ? new CodexTurnControl(threadId, this) : null;
+    // A whole stdio reply can race the turn/start acknowledgement or the
+    // asynchronous chat binding. Capture only visible output and terminal events.
+    const earlyOutput: any[] = [];
+    const capture = (event: any) => {
+      if (extractThreadIdFromNotification(event) !== threadId || !extractNotificationTurnId(event.params)) return;
+      const { method, params } = event;
+      if (method === 'turn/completed' || isErrorNotificationMethod(method) || isAgentDeltaNotificationMethod(method)
+        || ((method === 'item/started' || method === 'item/completed') && isAssistantVisibleItem(params.item))) {
+        earlyOutput.push(event);
+      }
+    };
+    if (control) {
+      this.turnControls.add(control);
+      this.on('notification', capture);
     }
-    this.logDebug('turn_start_acknowledged', {
-      threadId,
-      turnId: String(turn.id),
-      status: String(turn.status ?? ''),
-    });
-    if (typeof onTurnStarted === 'function') {
-      await onTurnStarted({
-        turnId: String(turn.id),
-        threadId,
-      });
+    try {
+      const result = await this.request('turn/start', requestPayload, { timeoutMs: 30_000 });
+      const turn = result?.turn;
+      if (!turn?.id) throw new Error('Codex turn/start returned no turn id');
+      const turnId = String(turn.id);
+      control?.bind(turnId);
+      this.logDebug('turn_start_acknowledged', { threadId, turnId, status: String(turn.status ?? '') });
+      await onTurnStarted?.({ turnId, threadId, ...(control ? { control } : {}) });
+      if (control) this.off('notification', capture);
+      return await this.waitForTurnResult({ threadId, turnId, onProgress, onApprovalRequest, timeoutMs, control, earlyOutput });
+    } finally {
+      if (control) {
+        this.off('notification', capture);
+        control.close();
+        this.turnControls.delete(control);
+      }
     }
-    return this.waitForTurnResult({
-      threadId,
-      turnId: String(turn.id),
-      onProgress,
-      onApprovalRequest,
-      timeoutMs,
-    });
   }
 
   async interruptTurn({ threadId, turnId }: { threadId: string; turnId: string }): Promise<void> {
+    for (const control of this.turnControls) {
+      if (control.threadId === threadId && control.turnId === turnId) control.close();
+    }
     await this.request('turn/interrupt', { threadId, turnId }, { timeoutMs: 15_000 });
   }
 
@@ -1301,8 +1337,11 @@ export class CodexAppClient extends EventEmitter {
       autolaunch: this.autolaunch,
       launchCommand: this.launchCommand,
     });
+    const child = this.child;
     if (transportKind === 'stdio') {
-      this.child.stdout?.on('data', (chunk) => this.handleStdioData(chunk));
+      child.stdout?.on('data', (chunk) => {
+        if (this.child === child) this.handleStdioData(chunk);
+      });
     }
     this.child.stderr?.on('data', (chunk) => {
       const text = String(chunk).trim();
@@ -1318,8 +1357,9 @@ export class CodexAppClient extends EventEmitter {
         platform: this.platform,
       });
     });
-    this.child.on('exit', () => {
-      this.threadReviewers.clear();
+    child.on('exit', () => {
+      if (this.child !== child) return;
+      this.invalidateConnection();
       this.connected = false;
       this.socket = null;
       this.transportKind = null;
@@ -1389,9 +1429,12 @@ export class CodexAppClient extends EventEmitter {
             this.socket = ws;
             this.transportKind = 'websocket';
             this.connected = true;
-            ws.addEventListener('message', (message) => this.handleMessage(String(message.data)));
+            ws.addEventListener('message', (message) => {
+              if (this.socket === ws) this.handleMessage(String(message.data));
+            });
             ws.addEventListener('close', () => {
-              this.threadReviewers.clear();
+              if (this.socket !== ws) return;
+              this.invalidateConnection();
               this.connected = false;
               this.socket = null;
             });
@@ -1415,7 +1458,7 @@ export class CodexAppClient extends EventEmitter {
   }
 
   async initialize(): Promise<void> {
-    this.threadReviewers.clear();
+    this.invalidateConnection();
     const handshake = await this.request('initialize', {
       clientInfo: this.clientInfo,
       capabilities: {
@@ -1481,7 +1524,13 @@ export class CodexAppClient extends EventEmitter {
           reject(error);
         },
       });
-      this.send({ jsonrpc: '2.0', id, method, params });
+      try {
+        this.send({ jsonrpc: '2.0', id, method, params });
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error);
+      }
     });
   }
 
@@ -1513,7 +1562,7 @@ export class CodexAppClient extends EventEmitter {
       }
       this.pending.delete(String(message.id));
       if (message.error) {
-        pending.reject(new Error(message.error.message || 'JSON-RPC error'));
+        pending.reject(Object.assign(new Error(message.error.message || 'JSON-RPC error'), { code: 'CODEX_RPC_REJECTED' }));
         return;
       }
       pending.resolve(message.result);
@@ -1522,6 +1571,17 @@ export class CodexAppClient extends EventEmitter {
 
     if ('method' in message) {
       const threadId = message.params?.threadId;
+      const turnId = extractNotificationTurnId(message.params);
+      if (threadId && (message.method === 'thread/closed' || message.method === 'thread/archived')) {
+        this.discardApprovals(threadId);
+      } else if (threadId && turnId && message.method === 'turn/completed') {
+        this.discardApprovals(threadId, turnId);
+      }
+      let handled = false;
+      for (const control of this.turnControls) {
+        if (control.handle(message)) handled = true;
+      }
+      if (handled) return;
       if (message.method === 'thread/settings/updated' && this.threadReviewers.has(threadId)) {
         this.recordReviewer(threadId, message.params.threadSettings?.approvalsReviewer);
       } else if (message.method === 'thread/closed' || message.method === 'thread/archived') {
@@ -1531,6 +1591,7 @@ export class CodexAppClient extends EventEmitter {
         const pending = this.pendingApprovals.get(String(id));
         if (pending && pending.rpcResponseId === id && pending.request.threadId === threadId) {
           this.pendingApprovals.delete(pending.rpcId);
+          for (const control of this.turnControls) control.approvalResolved(pending.request);
         }
       }
       this.noteApprovedExecutionSignalFromNotification(message);
@@ -1811,14 +1872,19 @@ export class CodexAppClient extends EventEmitter {
     onProgress,
     onApprovalRequest,
     timeoutMs,
+    control,
+    earlyOutput = [],
   }: {
+    earlyOutput?: any[];
+    control?: CodexTurnControl | null;
     threadId: string;
     turnId: string;
     onProgress?: ((progress: ProviderTurnProgress) => Promise<void> | void) | null;
     onApprovalRequest?: ((request: ProviderApprovalRequest) => Promise<void> | void) | null;
     timeoutMs: number;
   }): Promise<ProviderTurnResult> {
-    const deadline = this.turnPollNow() + timeoutMs;
+    let deadline = this.turnPollNow() + timeoutMs;
+    let waitingSince: number | null = null;
     let firstTerminalWithoutOutputAt = null;
     let lastTurnSnapshotKey = null;
     let stableTerminalReadCount = 0;
@@ -1840,6 +1906,8 @@ export class CodexAppClient extends EventEmitter {
     let interrupted = false;
     let terminalRuntimeError: string | null = null;
     const onNotification = (notification) => {
+      const source = extractThreadIdFromNotification(notification);
+      if (source && source !== threadId) return;
       if (isTerminalNotificationForThread(notification, threadId, turnId)) {
         sawTerminalNotification = true;
         const turn = notification.params?.turn;
@@ -1918,6 +1986,9 @@ export class CodexAppClient extends EventEmitter {
       terminalSettleMs,
     });
     try {
+      for (const event of earlyOutput.splice(0)) {
+        if (extractNotificationTurnId(event.params) === turnId) onNotification(event);
+      }
       // A fast server can ask before turn/start resolves or while the bridge
       // binds the turn to a chat. Never replay a request without an exact turn.
       for (const request of this.getPendingApprovals({ threadId, turnId })) {
@@ -1926,9 +1997,15 @@ export class CodexAppClient extends EventEmitter {
       while (true) {
         // stdio relies on notifications. A cancelled approval can finish with no assistant text.
         if (interrupted) return interruption();
+        if (control?.disconnected && !sawTerminalNotification) {
+          terminalRuntimeError = 'The local Codex connection closed. Check the thread before starting another turn.';
+        }
         const pendingApprovalCount = this.getPendingApprovals({ threadId, turnId }).length;
-        const pastDeadline = this.turnPollNow() >= deadline;
-        if (pastDeadline && pendingApprovalCount === 0) {
+        const now = this.turnPollNow();
+        if (waitingSince !== null) deadline += Math.max(0, now - waitingSince);
+        waitingSince = control?.questions().some(set => set.blocking) ? now : null;
+        const pastDeadline = waitingSince === null && now >= deadline;
+        if (pastDeadline && pendingApprovalCount === 0 && !terminalRuntimeError) {
           break;
         }
         if (pastDeadline && pendingApprovalCount > 0) {
@@ -1971,6 +2048,7 @@ export class CodexAppClient extends EventEmitter {
             thread = await this.readThread(threadId, true);
             threadSummaryForFallback = thread;
           } catch (error) {
+            if (control?.disconnected && !sawTerminalNotification) continue;
             if (isThreadMaterializationPendingError(error)) {
               this.logDebug('turn_poll_retry', {
                 threadId,
@@ -2055,7 +2133,7 @@ export class CodexAppClient extends EventEmitter {
               || !previewText
               || settleElapsedMs < 500
             )
-            && this.turnPollNow() + 250 < deadline
+            && (waitingSince !== null || this.turnPollNow() + 250 < deadline)
           ) {
             await this.turnPollSleep(250);
             continue;
@@ -2885,6 +2963,8 @@ function summarizeTurnInput(input: CodexTurnInput[]) {
 
 function summarizeRpcParams(method: string, params: any) {
   switch (method) {
+    case 'turn/steer':
+      return { threadId: params.threadId, expectedTurnId: params.expectedTurnId };
     case 'thread/goal/get':
     case 'thread/goal/clear':
     case 'thread/archive':
@@ -3659,7 +3739,8 @@ function isThreadMaterializationPendingError(error) {
 
 function isIncludeTurnsUnsupportedError(error) {
   const message = error instanceof Error ? error.message : String(error);
-  return /ephemeral threads do not support includeTurns/i.test(message);
+  return /ephemeral threads do not support includeTurns/i.test(message)
+    || /\blist_turns is not supported yet\b/i.test(message);
 }
 
 function isRequestTimeoutError(error) {

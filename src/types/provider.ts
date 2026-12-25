@@ -360,6 +360,41 @@ export interface ProviderTurnProgress {
   outputKind: string;
 }
 
+export interface ProviderQuestion {
+  key: string;
+  header: string;
+  question: string;
+  options: { label: string; description: string }[];
+}
+
+export interface ProviderQuestionSet {
+  token: string;
+  blocking: boolean;
+  restricted: boolean;
+  questions: ProviderQuestion[];
+  signal: AbortSignal;
+}
+
+export interface ProviderTurnSnapshot {
+  plan?: { completed: number; total: number; current?: string };
+  changedFiles?: number;
+  toolProgress?: string;
+}
+
+/** A capability for one live turn. It must never resume a thread or reconnect. */
+export interface ProviderTurnControl {
+  readonly threadId: string;
+  readonly turnId: string;
+  isLive(): boolean;
+  steer(text: string): Promise<'accepted' | 'rejected' | 'unavailable' | 'uncertain'>;
+  questions(): ProviderQuestionSet[];
+  onQuestions(notify: (set: ProviderQuestionSet) => void): void;
+  onApprovalResolved(notify: (requestId: string) => void): void;
+  progress(): ProviderTurnSnapshot;
+  answer(key: string, text: string): Promise<'answered' | 'recorded' | 'expired' | 'uncertain'>;
+  close(): void;
+}
+
 export type OutputArtifactKind = 'image' | 'file' | 'video' | 'audio';
 
 export interface OutputArtifact {
@@ -483,6 +518,7 @@ export interface ProviderPluginContract {
   }): Promise<void>;
   startTurn(params: {
     providerProfile: ProviderProfile;
+    interactive?: boolean;
     bridgeSession: ProviderTurnSession;
     sessionSettings: ProviderTurnSessionSettings | null;
     event: ProviderTurnEvent;

@@ -194,7 +194,7 @@ export class WeixinCloudSessions {
     const command = parseBridgeCommand(event.text, {weixin: true});
     if (command?.helpRequested) return false;
     if (command?.name === 'cloud') return !['help', 'login'].includes(command.action ?? '') && command.args.length > 0;
-    if (event.text.trimStart().startsWith('/') && !(command && ['stop', 'retry'].includes(command.name) && !command.target)) return false;
+    if (event.text.trimStart().startsWith('/') && !(command && ['stop', 'retry', 'steer', 'answer'].includes(command.name) && !command.target)) return false;
     const scope = this.scope(event);
     return this.drainingRoutes ? this.drainingRoutes.has(scope) : Boolean(this.route(scope));
   }
@@ -247,6 +247,10 @@ export class WeixinCloudSessions {
     const environmentId = command?.environmentId ?? (this.options.environmentId || undefined);
     if (!this.isDirect(event)) {
       return say('云端会话仅支持已授权的微信私聊。', 'Cloud sessions require an authorized WeChat direct message.');
+    }
+    if (command?.name === 'steer' || command?.name === 'answer') {
+      return say('云端任务暂不支持中途补充或回答。请在 Codex 客户端处理，或用 /o -l 切回本地。',
+        'Cloud turns do not support live updates or answers here. Use the Codex client or /o -l to return to local chat.');
     }
     if (action === 'local' || action === 'exit') {
       if (arg.trim()) return say('请单独发送 /o -l 回到本地会话。', 'Send /o -l on its own to return to local chat.');

@@ -47,7 +47,7 @@ Project bootstrap is now focused on:
 
 Current implemented bridge pieces:
 
-- Core session routing with WeChat-friendly slash commands, including `/helps`, `/status`, `/delivery`, `/cloud`, `/usage`, `/login`, `/stop`, `/review`, `/plan`, `/skills`, `/plugins`, `/automation`, `/weibo`, `/new`, `/uploads`, `/as`, `/log`, `/todo`, `/remind`, `/note`, `/provider`, `/models`, `/model`, `/personality`, `/instructions`, `/fast`, `/threads`, `/search`, `/next`, `/prev`, `/open`, `/peek`, `/rename`, `/permissions`, `/allow`, `/deny`, `/reconnect`, `/retry`, `/restart`, and `/lang`
+- Core session routing with WeChat-friendly slash commands, including `/helps`, `/status`, `/delivery`, `/cloud`, `/usage`, `/login`, `/stop`, `/steer`, `/answer`, `/review`, `/plan`, `/skills`, `/plugins`, `/automation`, `/weibo`, `/new`, `/uploads`, `/as`, `/log`, `/todo`, `/remind`, `/note`, `/provider`, `/models`, `/model`, `/personality`, `/instructions`, `/fast`, `/threads`, `/search`, `/next`, `/prev`, `/open`, `/peek`, `/rename`, `/permissions`, `/allow`, `/deny`, `/reconnect`, `/retry`, `/restart`, and `/lang`
 - `/open` now rebinds the current scope and immediately returns a short recent-turn preview, so users can resume an old thread with one command instead of calling `/peek` first
 - File-backed JSON repositories for persistent bridge state
 - WeChat platform skeleton for Hermes-compatible iLink config loading, QR account state reuse, inbound DM normalization, long-poll client/poller wiring, context-token persistence, text chunking, and outbound text/typing delivery
@@ -86,8 +86,17 @@ Runtime WebSocket is still disabled for the local OpenAI-compatible adapter unti
 
 ## WeChat Slash Commands
 
-The WeChat bridge now uses a text-first command surface designed for chat, not buttons.
-Recommended entrypoints:
+Use these commands in the WeChat DM that started a local Codex turn.
+
+| While a task is running | Send in WeChat |
+| --- | --- |
+| Add a text instruction to this turn | `/steer Keep the public API` or `/补充 保留现有接口` |
+| Review a question or answer it | `/answer`, `/回答 2` or `/answer <question-id> <text>` |
+| Check reported plan steps, changed file count, MCP progress and pending decisions | `/st` or `/st -d` |
+
+Answers and approvals are separate. Use `/allow` or `/deny` for operations. A new instruction cannot undo previous work. When Cloud is selected, use the Codex client or switch to local chat with `/o -l`.
+
+### Common commands
 
 ```text
 /helps
