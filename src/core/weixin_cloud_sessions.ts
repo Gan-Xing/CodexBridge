@@ -2,7 +2,10 @@ import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { runCloudTurn } from '../providers/codex/cloud_exec.js';
+import { CloudTurnError, runCloudTurn } from '../providers/codex/cloud_exec.js';
+import { inspectCloudExec } from '../providers/codex/cli_capabilities.js';
+import { cleanCloudImageFiles, CloudImageError, prepareCloudImages, type CloudImage } from '../providers/codex/cloud_images.js';
+import { cloudAccountLabel, cloudProject, uploadPreview, WeixinCloudUploads } from './weixin_cloud_uploads.js';
 import type { InboundTextEvent } from '../types/platform.js';
 import { parseBridgeCommand } from './command_parser.js';
 
@@ -26,6 +29,7 @@ interface Options {
   locale?: string | null;
   getLocale?: (event: InboundTextEvent) => string | null;
   run?: typeof runCloudTurn;
+  inspectCli?: typeof inspectCloudExec;
 }
 
 interface Chat {
@@ -38,7 +42,7 @@ interface Chat {
   error: string | null;
 }
 
-type WeixinEventInfo = { chatType?: string; senderId?: string; messageId?: string; attachmentCount?: number; attachmentErrors?: unknown[] };
+type WeixinEventInfo = { accountId?: string; chatType?: string; senderId?: string; messageId?: string; attachmentCount?: number; attachmentErrors?: unknown[] };
 
 // Session numbers start at 1. A zero route records a selection before any Cloud thread exists.
 const waitingForTask = 0;
@@ -57,6 +61,9 @@ function positiveNumber(arg: string): number | null {
 export class WeixinCloudSessions {
   private db: DatabaseSync;
   private readonly authorized: Set<string>;
+  private readonly uploads: WeixinCloudUploads;
+  private readonly imageRoot: string;
+  private readonly preparing = new Map<string, AbortController>();
   private readonly controllers = new Set<AbortController>();
   private readonly directoryPages = new Map<string, DirectoryPosition>();
   private readonly listing = new Set<string>();
@@ -67,6 +74,9 @@ export class WeixinCloudSessions {
   constructor(private readonly options: Options) {
     const dir = path.join(options.stateDir, 'weixin', 'cloud');
     mkdirSync(dir, { recursive: true, mode: 0o700 });
+    this.uploads = new WeixinCloudUploads(options.stateDir, options.weixinAccountId);
+    this.imageRoot = path.resolve(dir, 'uploads');
+    cleanCloudImageFiles(this.imageRoot);
     this.authorized = new Set(options.allowedScopes.map(s => s.trim()).filter(s => s && s !== '*'));
     this.db = new DatabaseSync(path.join(dir, 'sessions.sqlite'));
     this.db.exec(`
@@ -88,6 +98,7 @@ export class WeixinCloudSessions {
         owner TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(owner,n)
       );
       CREATE INDEX IF NOT EXISTS cloud_thread_lookup ON chats(owner, thread COLLATE NOCASE);
+      CREATE TABLE IF NOT EXISTS upload_guards (scope TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS route_requests (request TEXT PRIMARY KEY);
       CREATE INDEX IF NOT EXISTS cloud_history ON runs(owner,n,id);
       CREATE UNIQUE INDEX IF NOT EXISTS cloud_inflight ON runs(scope) WHERE state='running';
@@ -132,12 +143,31 @@ export class WeixinCloudSessions {
 
   private isDirect(event: InboundTextEvent): boolean {
     const wx = this.weixin(event);
-    return wx?.chatType === 'dm' && wx.senderId === event.externalScopeId;
+    return wx?.chatType === 'dm' && wx.senderId === event.externalScopeId
+      && (wx.accountId == null || wx.accountId === this.options.weixinAccountId);
   }
 
   private requestId(event: InboundTextEvent, scope: string) {
     const id = this.weixin(event)?.messageId || event.metadata?.weixinDeliveryKey;
     return typeof id === 'string' && id.trim() ? key(scope, id) : null;
+  }
+
+  private binding(owner: string, account: Account) {
+    return key(owner, account.personal?.authPath ?? '', account.personal?.codexHome ?? '');
+  }
+
+  private guarded(scope: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM upload_guards WHERE scope=?').get(scope);
+  }
+
+  private forgetUpload(scope: string) {
+    this.uploads.clear(scope);
+    this.preparing.get(scope)?.abort();
+  }
+
+  // Login commands are handled by a separate service, before Cloud routing.
+  beforeLogin(event: InboundTextEvent) {
+    if (!this.drainingRoutes && this.isDirect(event)) this.forgetUpload(this.scope(event));
   }
 
   private isEnglish(event: InboundTextEvent) {
@@ -169,6 +199,8 @@ export class WeixinCloudSessions {
       (!account.personal && this.db.prepare('SELECT 1 FROM directory_chats WHERE owner=? AND n=?').get(route.owner, route.n))) {
       return say('云端文字提交已暂停，请核对登录和授权。', 'Cloud text submission is paused. Check the login and access.');
     }
+    if (this.guarded(scope)) return say('云端截图待处理。用 /st -c 核对，或 /cl -x 取消。',
+      'Cloud screenshots need attention. Check /st -c or cancel with /cl -x.');
     if (route.n === waitingForTask) {
       return say('当前等待第一条云端任务。', 'Waiting for the first Cloud task.');
     }
@@ -202,7 +234,7 @@ export class WeixinCloudSessions {
   isTurn(event: InboundTextEvent): boolean {
     if (!this.targets(event)) return false;
     const command = parseBridgeCommand(event.text, {weixin: true});
-    return !command || (['new', 'reply'].includes(command.action ?? '') && !!command.bodyText.trim() && !command.environmentError);
+    return !command || command.action === 'confirm' || (['new', 'reply'].includes(command.action ?? '') && !!command.bodyText.trim() && !command.environmentError);
   }
 
   isBusy(): boolean { return this.controllers.size !== 0; }
@@ -211,6 +243,7 @@ export class WeixinCloudSessions {
     if (this.drainingRoutes) return;
     // Keep recognizing opted-in chats while the platform drains buffered inbound messages.
     this.drainingRoutes = new Set(this.db.prepare('SELECT scope FROM routes').all().map(row => String(row.scope)));
+    this.uploads.close();
     for (const controller of this.controllers) controller.abort();
     this.db.exec("UPDATE runs SET state='interrupted' WHERE state='running'");
   }
@@ -243,8 +276,9 @@ export class WeixinCloudSessions {
     const duplicate = say('这条微信消息已经处理。用 /st 查看当前去向。', 'This WeChat message was already handled. Use /st for the current route.');
     const command = parseBridgeCommand(event.text, {weixin: true});
     let action = command ? command.action || command.name : 'reply';
-    const arg = command ? command.bodyText : event.text;
-    const environmentId = command?.environmentId ?? (this.options.environmentId || undefined);
+    let arg = command ? command.bodyText : event.text;
+    let environmentId = command?.environmentId ?? (this.options.environmentId || undefined);
+    const hasMedia = !!(event.attachments?.length || wx.attachmentCount || wx.attachmentErrors?.length);
     if (!this.isDirect(event)) {
       return say('云端会话仅支持已授权的微信私聊。', 'Cloud sessions require an authorized WeChat direct message.');
     }
@@ -258,12 +292,25 @@ export class WeixinCloudSessions {
       if (!this.changeRoute(scope, request, () => this.clearRoute(scope))) return duplicate;
       return say('已切回本地会话。已提交的云端任务可能仍在运行。', 'Switched to local chat. Previously submitted Cloud work may still be running.');
     }
+    if (action === 'cancel') {
+      if (hasMedia || arg.trim() || !request) return say('请单独发送 /cl -x。', 'Send /cl -x on its own.');
+      if (this.handled(request)) return duplicate;
+      if (!this.guarded(scope)) return say('当前没有待发截图。', 'No pending screenshots.');
+      this.changeRoute(scope, request, () => {});
+      return say('已取消待发截图，图片和说明均未提交。', 'Screenshot submission cancelled. No images or prompt were sent.');
+    }
     const account = this.account(event);
+    if (!account) this.forgetUpload(scope);
     if (!account && !this.authorized.has(event.externalScopeId)) {
       return say('发 /lg -c 登录自己的 Codex 账号，再用 /th -c 查看云端会话。', 'Use /lg -c to sign in to your Codex account, then /th -c to list your Cloud threads.');
     }
     if (!account) return say('无法识别已登录的 Codex Cloud 账号。请用 /lg -c 登录，然后发 /th -c。', 'Cloud account identity is unavailable. Use /lg -c to sign in, then /th -c to list threads.');
     const owner = key(scope, account.identity);
+    const binding = this.binding(owner, account);
+    const draft = this.uploads.get(scope, binding);
+    const guarded = this.guarded(scope);
+    const lost = say('截图或确认码已失效。请重新发送截图，或用 /cl -x 取消后再发文字。',
+      'Screenshots or confirmation expired. Resend the images or use /cl -x before sending text.');
     const route = this.route(scope);
     const waiting = route?.owner === owner && route.n === waitingForTask;
     const selected = route?.owner === owner && !waiting ? this.getChat(owner, route.n, !!account.personal) : undefined;
@@ -271,6 +318,7 @@ export class WeixinCloudSessions {
     const noSession = say('没有找到这个云端会话。用 /cloud list 查看编号，或用 /cloud new <任务> 新建。', 'Cloud session not found. Use /cloud list or /cloud new <prompt>.');
     const label = (s: Chat['state']) => ({ imported: say('桥接器尚无回合记录', 'no turn recorded by the bridge'), running: say('等待云端回复', 'awaiting Cloud reply'), done: say('已完成', 'completed'), failed: say('失败', 'failed'), interrupted: say('结果待核对', 'outcome unknown') })[s];
     const waitingStatus = say('已切到云端，请发送第一条文字任务。', 'Switched to Cloud. Send the first text task.');
+    if (action === 'status' && !arg && guarded && route?.owner === owner) return draft ? uploadPreview(draft, say) : lost;
     switch (action) {
       case 'stop':
       case 'retry': {
@@ -308,33 +356,101 @@ export class WeixinCloudSessions {
         return say(`已选中云端会话 #${chat.n}。下一条文字会发往 Codex Cloud。`, `Selected Cloud #${chat.n}. Your next text goes to Codex Cloud.`);
       }
       case 'new':
+      case 'confirm':
       case 'reply': break;
       default:
         return say('用 /cloud help 查看云端会话命令。', 'Use /cloud help for Cloud commands.');
     }
-    if (event.attachments?.length || wx.attachmentCount || wx.attachmentErrors?.length) {
-      return say('云端会话目前接收文字。附件未提交，请改发文字。', 'Cloud chat accepts text. Attachments were not submitted.');
-    }
-    if (command?.environmentError || (command?.environmentId && !arg.trim())) {
+    const confirming = action === 'confirm';
+    const explicitNew = command?.action === 'new';
+    const previous = explicitNew ? null : draft;
+    const staging = hasMedia || command?.imageRequested || (!!previous && !confirming);
+    if (command?.environmentError || (command?.environmentId && !arg.trim() && !staging)
+      || (environmentId && !/^[a-z0-9][a-z0-9._-]{0,255}$/i.test(environmentId) && (explicitNew || waiting))) {
       return say('用 /nc -e <环境ID> <任务> 指定云端环境。', 'Use /nc -e <environment-id> <prompt>.');
     }
-    if (waiting && action === 'reply' && arg.trim()) action = 'new';
-    const arm = action === 'new' && !arg.trim() && command?.action === 'new' && !command.literal;
-    if (!arm && !arg.trim()) return say('请发送文字任务。', 'Please send a text prompt.');
     if (!request) return say('缺少微信消息标识，未提交任务。', 'Missing WeChat message identifier. No task was submitted.');
     if (this.handled(request)) return duplicate;
+    if (this.preparing.has(scope) || this.pending(scope)) return say('当前私聊有云端请求正在进行。用 /cloud status 查看。', 'A Cloud request is already in progress in this chat. Use /cloud status.');
+    if (confirming) {
+      if (hasMedia || !draft?.code || arg.trim() !== draft.code || command?.literal) return lost;
+      if (route?.owner !== owner || route.n !== draft.n || selected?.thread !== draft.threadId) {
+        this.forgetUpload(scope);
+        return lost;
+      }
+      action = 'reply';
+      arg = draft.prompt;
+      environmentId = draft.environmentId;
+    } else if (guarded && !draft && !explicitNew && !hasMedia && !command?.imageRequested && route?.owner === owner) {
+      return lost;
+    }
+    if (waiting && action === 'reply') action = 'new';
+    const arm = explicitNew && !arg.trim() && !staging && !command.literal;
+    if (!arm && !arg.trim() && !staging) return say('请发送文字任务。', 'Please send a text prompt.');
     if (action === 'reply' && !selected) {
       return route && route.owner !== owner
         ? say('Codex 登录账号已改变。请用 /cloud list 选择当前账号的会话，或 /cloud local 返回。', 'The Codex account changed. Use /cloud list to select a session or /cloud local to return.')
         : noSession;
     }
-    if (this.pending(scope)) return say('当前私聊有云端请求正在进行。用 /cloud status 查看。', 'A Cloud request is already in progress in this chat. Use /cloud status.');
     if (action === 'reply' && !['done', 'imported'].includes(selected.state) && (!selected.thread || selected.confirmed !== selected.run)) {
-      return say(`上一次提交未确认成功。请先在 Codex Cloud 核对；已有 UUID 时，输入 /cloud open ${selected.n} 后可继续。否则请显式新建会话。`,
-        `The last submission did not complete successfully. Check Codex Cloud first. If a UUID was received, use /cloud open ${selected.n} to continue; otherwise start a new session explicitly.`);
+      return say('上一次提交未确认成功。请先在 Codex Cloud 核对。已有 UUID 时，输入 /cloud open ' + selected.n + ' 后可继续。否则请显式新建会话。',
+        'The last submission did not complete successfully. Check Codex Cloud first. If a UUID was received, use /cloud open ' + selected.n + ' to continue. Otherwise start a new session explicitly.');
     }
     if (arm) {
       return this.changeRoute(scope, request, () => this.select(scope, owner, waitingForTask)) ? waitingStatus : duplicate;
+    }
+    const expectedThread = action === 'reply' ? selected.thread : null;
+    if (staging) {
+      // Record the message before asking for consent. Even an interrupted or
+      // invalid attachment must not turn a later caption into a text-only task.
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        if (explicitNew) this.select(scope, owner, waitingForTask);
+        this.db.prepare('INSERT OR IGNORE INTO upload_guards(scope) VALUES(?)').run(scope);
+        this.db.prepare('INSERT INTO route_requests(request) VALUES(?)').run(request);
+        this.db.exec('COMMIT');
+      } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+      this.pendingLocalSwitches.delete(scope);
+      if (explicitNew) this.forgetUpload(scope);
+      const env = action === 'new' ? (previous ? previous.environmentId : environmentId) : undefined;
+      const project = action === 'new' && !env ? cloudProject(this.options.cwd) : undefined;
+      if (action === 'new' && !env && (!project || (previous && previous.project !== project))) {
+        this.forgetUpload(scope);
+        return say('无法确认云端项目，未上传。请用 /nc -e <环境ID> -i 指定环境并重发。', 'Cannot verify the Cloud project. Use /nc -e <environment-id> -i and resend.');
+      }
+      try {
+        const staged = this.uploads.stage(scope, {
+          binding, account: cloudAccountLabel(account.identity, !account.personal, say),
+          n: action === 'new' ? waitingForTask : selected.n, threadId: expectedThread ?? undefined,
+          environmentId: env, project,
+        }, event, arg, previous);
+        return uploadPreview(staged, say);
+      } catch (error) {
+        this.forgetUpload(scope);
+        return describeError(error instanceof CloudImageError ? error.code : 'image', english);
+      }
+    }
+    let images: CloudImage[] | undefined;
+    if (confirming) {
+      const controller = new AbortController();
+      this.preparing.set(scope, controller);
+      this.controllers.add(controller);
+      try {
+        const cli = await (this.options.inspectCli ?? inspectCloudExec)(this.options.bin);
+        if (!cli.cloud || (environmentId && !cli.cloudEnvironment) || !(expectedThread ? cli.cloudResumeImages : cli.cloudImages)) {
+          throw new CloudTurnError('unsupported_cli');
+        }
+        images = await prepareCloudImages(draft.images, arg, controller.signal);
+        if (controller.signal.aborted || !this.sameAccount(event, account) || this.uploads.get(scope, binding) !== draft
+          || (draft.project && cloudProject(this.options.cwd) !== draft.project)) return lost;
+      } catch (error) {
+        if (controller.signal.aborted) return lost;
+        return describeError(error instanceof CloudImageError || error instanceof CloudTurnError ? error.code : 'image', english);
+      } finally {
+        this.preparing.delete(scope);
+        this.controllers.delete(controller);
+        if (this.uploads.get(scope, binding) === draft) this.uploads.clear(scope);
+      }
     }
     let n: number, runId: number;
     this.db.exec('BEGIN IMMEDIATE');
@@ -345,13 +461,14 @@ export class WeixinCloudSessions {
         this.select(scope, owner, n);
       } else { n = selected.n; }
       runId = Number(this.db.prepare("INSERT INTO runs(scope,owner,n,request,state) VALUES(?,?,?,?,'running')").run(scope, owner, n, request).lastInsertRowid);
+      this.db.prepare('DELETE FROM upload_guards WHERE scope=?').run(scope);
       this.db.exec('COMMIT');
+      this.forgetUpload(scope);
       if (action === 'new') this.pendingLocalSwitches.delete(scope);
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
 
     const controller = new AbortController();
     this.controllers.add(controller);
-    const expectedThread = action === 'reply' ? selected.thread : null;
     let observed = expectedThread;
     let identityVerified = false;
     const recordThread = (id: string) => {
@@ -369,6 +486,7 @@ export class WeixinCloudSessions {
         bin: this.options.bin, cwd: this.options.cwd, prompt: arg, signal: controller.signal, onThreadStarted: recordThread,
         ...(account.personal ? { authPath: account.personal.authPath, codexHome: account.personal.codexHome, expectedIdentity: account.identity } : {}),
         ...(expectedThread ? {threadId: expectedThread} : {environmentId}),
+        ...(images ? { images, imageRoot: this.imageRoot } : {}),
       });
       recordThread(result.threadId);
       if (!result.text?.trim()) throw new Error('No Cloud reply');
@@ -506,9 +624,11 @@ export class WeixinCloudSessions {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       change();
+      this.db.prepare('DELETE FROM upload_guards WHERE scope=?').run(scope);
       if (request) this.db.prepare('INSERT INTO route_requests(request) VALUES(?)').run(request);
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    this.forgetUpload(scope);
     this.pendingLocalSwitches.delete(scope);
     return true;
   }
@@ -519,11 +639,13 @@ export class WeixinCloudSessions {
 }
 
 function safeCode(code: string) {
-  return ['timeout','interrupted','needs_input','auth','environment','failed','protocol','output_limit','launch','unsupported_cli'].includes(code) ? code : 'failed';
+  return ['timeout','interrupted','needs_input','auth','environment','failed','protocol','output_limit','launch','unsupported_cli','image','image_limit'].includes(code) ? code : 'failed';
 }
 
 function describeError(code: string, english: boolean): string {
   const descriptions: Record<string, [string,string]> = {
+    image: ['附件和说明均未提交。请重发静态 PNG 或 JPEG 截图，或用 /cl -x 取消。', 'Attachments were not submitted. Resend static PNG or JPEG screenshots, or cancel with /cl -x.'],
+    image_limit: ['附件和说明均未提交。最多 4 张，请压缩截图或缩短说明后重发，或用 /cl -x 取消。', 'Attachments were not submitted. Send up to 4 smaller images or a shorter prompt, or cancel with /cl -x.'],
     timeout: ['等待云端回复超时，请先在 Codex Cloud 核对进度。', 'Timed out waiting for Cloud. Check Codex Cloud before resubmitting.'],
     interrupted: ['本机已停止等待，云端任务可能仍在运行。', 'Local waiting stopped. The Cloud task may still be running.'],
     needs_input: ['云端需要批准或补充输入。请先到 Codex Cloud 处理。', 'Cloud needs approval or input. Open Codex Cloud to continue.'],

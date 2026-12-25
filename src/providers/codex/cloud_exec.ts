@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import path from 'node:path';
+import { stageCloudImages, type CloudImage } from './cloud_images.js';
 import { directCodexCommand } from './cli_command.js';
 import { cloudFileAuthArgs, cloudLoginEnv, readCloudIdentity } from './cloud_identity.js';
 
@@ -9,6 +10,8 @@ export interface CloudTurnOptions {
   bin: string;
   cwd: string;
   prompt: string;
+  images?: readonly CloudImage[];
+  imageRoot?: string;
   threadId?: string | null;
   environmentId?: string | null;
   signal?: AbortSignal;
@@ -26,6 +29,8 @@ export interface CloudTurnResult {
 
 const errors = {
   unsupported_cli: 'This Codex CLI does not support the requested Cloud options. Check codex exec --help.',
+  image: 'Unable to prepare Cloud screenshots.',
+  image_limit: 'Cloud screenshots exceed the attachment limit.',
   launch: 'Could not start the Codex Cloud CLI.',
   auth: 'Sign in to Codex with a ChatGPT account that has Cloud access.',
   environment: 'Check the saved Codex Cloud environment and its repository access.',
@@ -49,7 +54,7 @@ const maxFrameBytes = 4 * 1024 * 1024;
 const defaultTimeoutMs = 60 * 60_000;
 
 function classify(message: string): CloudTurnError {
-  if (/(unexpected argument|unknown (argument|option)|unrecognized option)[^\n]*--(cloud|env)\b/i.test(message)) {
+  if (/(unexpected argument|unknown (argument|option)|unrecognized option)[^\n]*--(cloud|env|image)\b/i.test(message)) {
     return new CloudTurnError('unsupported_cli');
   }
   if (/waiting for approval|waiting for user input|requires (an? )?(approval|user input)|request_user_input/i.test(message)) {
@@ -83,7 +88,7 @@ function terminate(child: ChildProcessWithoutNullStreams, force: boolean) {
 }
 
 export async function runCloudTurn(options: CloudTurnOptions): Promise<CloudTurnResult> {
-  const { bin, cwd, prompt, threadId, environmentId, signal, onThreadStarted } = options;
+  const { bin, prompt, threadId, environmentId, signal } = options;
   if (signal?.aborted) throw new CloudTurnError('interrupted');
   if (!prompt.trim() || !bin || (threadId != null && !uuid.test(threadId))) throw new CloudTurnError('protocol');
   if (environmentId != null && (threadId || !/^[a-z0-9][a-z0-9._-]{0,255}$/i.test(environmentId))) {
@@ -101,7 +106,20 @@ export async function runCloudTurn(options: CloudTurnOptions): Promise<CloudTurn
   const args = ['exec', ...(personal ? cloudFileAuthArgs : []), '--cloud', '--json'];
   if (threadId) args.push('resume', threadId);
   else if (environmentId) args.push('--env', environmentId);
-  args.push('-');
+  if (!options.images?.length) return execute(options, [...args, '-'], checkIdentity);
+  let staged: ReturnType<typeof stageCloudImages>;
+  try { staged = stageCloudImages(options.imageRoot, options.images, prompt); }
+  catch { throw new CloudTurnError('image'); }
+  try {
+    for (const file of staged.files) args.push('--image', file);
+    // --image takes multiple values on exec. Keep stdin out of the image list.
+    return await execute(options, [...args, '--', '-'], checkIdentity);
+  } finally { staged.dispose(); }
+}
+
+async function execute(options: CloudTurnOptions, args: string[], checkIdentity: () => void): Promise<CloudTurnResult> {
+  const { bin, cwd, prompt, threadId, signal, onThreadStarted, codexHome } = options;
+  const personal = !!codexHome;
   const command = directCodexCommand(bin, args);
   if (!command) throw new CloudTurnError('launch');
   let child: ChildProcessWithoutNullStreams;

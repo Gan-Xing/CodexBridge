@@ -212,6 +212,9 @@ test('bare Cloud new waits across restarts and claims exactly one first text for
     assert.doesNotMatch(reopened.localStatusHint(dm('/st')), /#0|#1/);
     setAccount('login-A');
     assert.equal(await reopened.handle(dm('local text', 'bob')), null);
+    assert.match(await reopened.handle(dm('late attachment caption')), /expired/);
+    assert.equal(calls.length, 0);
+    assert.match(await reopened.handle(dm('/cl -x')), /cancelled/);
     const first = dm('--env literal-env\n  first task');
     assert.equal(reopened.isTurn(first), true);
     assert.match(await reopened.handle(first), /Cloud #1/);

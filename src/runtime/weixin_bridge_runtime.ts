@@ -60,7 +60,8 @@ interface PlatformPluginLike {
   start(): Promise<void>;
   stop(): Promise<void>;
   pollOnce(): Promise<{ syncCursor?: string | null; events: InboundTextEvent[] }>;
-  commitSyncCursor?(syncCursor: string | null | undefined): Promise<void> | void;
+  commitSyncCursor?(syncCursor: string | null | undefined): Promise<void | string> | void;
+  releaseCloudImages?(event: InboundTextEvent): Promise<void>;
   markMediaPending?(key: string, pending: boolean): void;
   stageFinalReply?(key: string, scope: string, content: string): void;
   expireQuestion?(key: string, part: string): void;
@@ -151,7 +152,7 @@ interface WeixinBridgeRuntimeOptions {
   platformPlugin: PlatformPluginLike;
   bridgeCoordinator: BridgeCoordinatorLike;
   cloudAccounts?: Pick<WeixinCloudAccounts, 'handle'>;
-  cloudSessions?: Pick<WeixinCloudSessions, 'handle' | 'isTurn' | 'targets' | 'prepareLocalSwitch' | 'localStatusHint' | 'destinationHint'>;
+  cloudSessions?: Pick<WeixinCloudSessions, 'handle' | 'beforeLogin' | 'isTurn' | 'targets' | 'prepareLocalSwitch' | 'localStatusHint' | 'destinationHint'>;
   automationJobs?: any;
   agentJobs?: any;
   assistantRecords?: any;
@@ -177,7 +178,7 @@ export class WeixinBridgeRuntime {
 
   bridgeCoordinator: BridgeCoordinatorLike;
   cloudAccounts?: Pick<WeixinCloudAccounts, 'handle'>;
-  cloudSessions?: Pick<WeixinCloudSessions, 'handle' | 'isTurn' | 'targets' | 'prepareLocalSwitch' | 'localStatusHint' | 'destinationHint'>;
+  cloudSessions?: Pick<WeixinCloudSessions, 'handle' | 'beforeLogin' | 'isTurn' | 'targets' | 'prepareLocalSwitch' | 'localStatusHint' | 'destinationHint'>;
 
   automationJobs: any;
   agentJobs: any;
@@ -569,16 +570,22 @@ export class WeixinBridgeRuntime {
     try {
       const deliveryNotice = this.platformPlugin.deliveryCommand?.(event.externalScopeId, String(event.text ?? ''));
       const command = parseBridgeCommand(event.text);
+      if (command && !command.helpRequested && (command.name === 'login' && command.action !== 'list'
+        || command.name === 'cloud' && command.action === 'login' && command.nestedAction !== 'status')) {
+        this.cloudSessions?.beforeLogin(event);
+      }
       const localSelection = command && !command.helpRequested && (command.name === 'new' || command.name === 'open');
       const switchToLocal = localSelection ? this.cloudSessions?.prepareLocalSwitch(event) : null;
       const liveInput = options.liveInput && !this.cloudSessions?.targets(event)
         ? this.bridgeCoordinator.handleInboundEvent(event, {}) : null;
+      const cloudMedia = !options.localText && event.attachments?.length && this.cloudSessions?.targets(event);
       // Capture the destination before waiting on network I/O or delivering a queued notice.
       const [notice, , liveReply] = await Promise.all([
         liveInput ? null : deliveryNotice ?? this.cloudAccounts?.handle(event) ?? (options.localText ? null : this.cloudSessions?.handle(event)),
         this.flushPendingScopeNotice(event.externalScopeId),
         liveInput,
       ]);
+      if (cloudMedia && notice != null) await this.platformPlugin.releaseCloudImages?.(event);
       const response: RuntimeResponse = liveReply ?? (notice != null
         ? { type: 'message', messages: [{ text: notice }] }
         : await this.bridgeCoordinator.handleInboundEvent(event, {

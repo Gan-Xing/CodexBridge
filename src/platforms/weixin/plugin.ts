@@ -175,6 +175,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
 
   serviceHealth?: () => unknown;
   private journal?: WeixinDeliveryJournal;
+  private readonly imageDownloads = new WeakMap<InboundAttachment, { path: string; dev: number; ino: number; mtimeMs: number }>();
   private activeDeliveries = new Map<number, Promise<{ success: boolean; error: string; errorCode?: number }>>();
 
   openDeliveryJournal() {
@@ -508,12 +509,37 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
             this.saveInboundMedia(buffer, contentType, subdir, maxBytes, originalFilename),
           label: `weixin message ${stringValue(payload.message_id) ?? crypto.randomUUID()}`,
         });
-        attachments.push(...convertDownloadedMediaToAttachments(item, media));
+        const downloaded = convertDownloadedMediaToAttachments(item, media);
+        // An incomplete media descriptor can return an empty result without
+        // throwing. Preserve the failure so Cloud never sends just its caption.
+        if (!downloaded.length && Number(item.type) === MessageItemType.IMAGE) errors.push('Image content unavailable');
+        for (const file of downloaded) {
+          if (file.kind !== 'image') continue;
+          const { dev, ino, mtimeMs } = await fs.lstat(file.localPath);
+          this.imageDownloads.set(file, { path: file.localPath, dev, ino, mtimeMs });
+        }
+        attachments.push(...downloaded);
       } catch (error) {
         errors.push(error instanceof Error ? error.message : String(error));
       }
     }
     return { attachments, errors };
+  }
+
+  // Cloud took an in-memory snapshot. Only unlink this plugin's original
+  // download, never a path provided by a caller or a replacement file.
+  async releaseCloudImages(event: InboundTextEvent) {
+    for (const file of event.attachments ?? []) {
+      const saved = this.imageDownloads.get(file);
+      if (!saved || saved.path !== file.localPath) continue;
+      this.imageDownloads.delete(file);
+      try {
+        const stat = await fs.lstat(saved.path);
+        if (stat.isFile() && stat.dev === saved.dev && stat.ino === saved.ino && stat.mtimeMs === saved.mtimeMs) {
+          await fs.unlink(saved.path);
+        }
+      } catch { debugWeixin('cloud_image_cleanup_failed', {}); }
+    }
   }
 
   async saveInboundMedia(
@@ -539,7 +565,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
     const originalStem = originalBase ? originalBase.slice(0, originalBase.length - originalExt.length) : 'media';
     const stem = sanitizeFilenameStem(originalStem);
     const filePath = path.join(dir, `${stem}-${crypto.randomUUID()}${extension}`);
-    await fs.writeFile(filePath, buffer);
+    await fs.writeFile(filePath, buffer, { mode: 0o600, flag: 'wx' });
     return { path: filePath };
   }
 

@@ -56,18 +56,32 @@ export function supportsReviewerSwitching(protocol: CodexProtocolCapabilities | 
   return Boolean(protocol?.approvalsReviewer && protocol.reviewerUpdate);
 }
 
+export async function inspectCloudExec(bin: string) {
+  const [exec, resume] = await Promise.all([
+    inspect(bin, 'exec', '--help').catch(() => ''),
+    inspect(bin, 'exec', 'resume', '--help').catch(() => ''),
+  ]);
+  const cloud = /(?:^|\s)--cloud(?=\s|$)/u.test(exec) && /(?:^|\s)--json(?=\s|$)/u.test(exec) && /\bresume\b/u.test(exec);
+  const flag = (help: string, name: string) =>
+    new RegExp('^\\s*(?:-\\w,\\s+)?--' + name + '(?=\\s|=|$)', 'mu').test(help);
+  return {
+    cloud, cloudEnvironment: /(?:^|\s)--env(?=\s|=|$)/u.test(exec),
+    cloudImages: cloud && flag(exec, 'image'),
+    cloudResumeImages: cloud && flag(resume, 'image'),
+  };
+}
+
 export async function checkCodexCli(bin: string) {
   const help = (...args: string[]) => inspect(bin, ...args).catch(() => '');
-  const [version, server, login, exec, protocol] = await Promise.all([
-    help('--version'), help('app-server', '--help'), help('login', '--help'), help('exec', '--help'),
+  const [version, server, login, cloud, protocol] = await Promise.all([
+    help('--version'), help('app-server', '--help'), help('login', '--help'), inspectCloudExec(bin),
     readCodexProtocol(bin),
   ]);
   return {
     version: version.match(/^codex(?:-cli)?\s+(\d+\.\d+\.\d+[\w.+-]*)$/mu)?.[1] ?? null,
     appServer: /(?:^|\s)--listen(?=\s|=|$)/u.test(server),
     deviceLogin: /(?:^|\s)--device-auth(?=\s|$)/u.test(login),
-    cloud: /(?:^|\s)--cloud(?=\s|$)/u.test(exec) && /(?:^|\s)--json(?=\s|$)/u.test(exec) && /\bresume\b/u.test(exec),
-    cloudEnvironment: /(?:^|\s)--env(?=\s|=|$)/u.test(exec),
+    ...cloud,
     protocol,
   };
 }

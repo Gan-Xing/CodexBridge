@@ -193,7 +193,8 @@ test('CLI check detects Cloud support independently when a schema export is unav
       console.log(help[key]);
     `);
     assert.deepEqual(await checkCodexCli(bin), {
-      version: '0.180.0', appServer: true, deviceLogin: true, cloud, cloudEnvironment: cloud, protocol: null,
+      version: '0.180.0', appServer: true, deviceLogin: true, cloud, cloudEnvironment: cloud,
+      cloudImages: false, cloudResumeImages: false, protocol: null,
     });
   }
   assert.equal((await checkCodexCli(path.join(cwd, 'missing'))).version, null);
