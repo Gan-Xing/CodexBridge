@@ -28,7 +28,9 @@ import {
   SESSION_EXPIRED_ERRCODE,
 } from './official/session_guard.js';
 import { WeixinConfigManager } from './official/config_cache.js';
-import { downloadMediaFromItem } from './official/media/media_download.js';
+import { downloadMediaFromItem, readWeixinVoice } from './official/media/media_download.js';
+import { maxVoiceMs } from './official/media/silk_transcode.js';
+import { attachVoiceReader, literalVoiceText } from '../../core/weixin_voice.js';
 import { getExtensionFromMime, getMimeFromFilename } from './official/media/mime.js';
 import { buildTextMessageReq } from './official/send.js';
 import { isWeixinSendResponseError } from './official/send.js';
@@ -71,6 +73,7 @@ interface WeixinInboundMetadata extends Record<string, unknown> {
     contextTokenPresent: boolean;
     attachmentCount: number;
     attachmentErrors?: string[];
+    voice?: 'transcript' | 'pending' | 'long' | 'invalid';
   };
 }
 
@@ -327,9 +330,24 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       });
       return null;
     }
-    const text = extractText(payload.item_list ?? []);
-    const { attachments, errors: attachmentErrors } = await this.downloadInboundAttachments(payload);
-    if (!text && attachments.length === 0 && attachmentErrors.length === 0) {
+    const items = payload.item_list ?? [];
+    const voices = items.filter(item => Number(item.type) === MessageItemType.VOICE);
+    const clip = voices[0]?.voice_item;
+    const transcript = stringValue(clip?.text);
+    let text = extractText(items);
+    let voice: WeixinInboundMetadata['weixin']['voice'];
+    if (voices.length) {
+      if (voices.length !== 1 || items.some(i => isMediaItem(i) && Number(i.type) !== MessageItemType.VOICE)) voice = 'invalid';
+      else if (transcript) {
+        voice = 'transcript';
+        text = literalVoiceText(text, transcript);
+      } else if (!clip?.media?.aes_key || !(clip.media.full_url || clip.media.encrypt_query_param) || text) voice = 'invalid';
+      else if (clip.playtime != null && (!Number.isFinite(clip.playtime) || clip.playtime < 0 || clip.playtime > maxVoiceMs)) voice = 'long';
+      else voice = 'pending';
+      if (voice !== 'transcript') text = '';
+    }
+    const { attachments, errors: attachmentErrors } = voice ? { attachments: [], errors: [] } : await this.downloadInboundAttachments(payload);
+    if (!voice && !text && attachments.length === 0 && attachmentErrors.length === 0) {
       debugWeixin('drop_message', {
         reason: 'no_supported_content',
         scopeId: scope.externalScopeId,
@@ -349,11 +367,11 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       scopeId: scope.externalScopeId,
       chatType: scope.chatType,
       messageId: stringValue(payload.message_id),
-      text,
+      text: voice ? '[voice]' : text,
       attachmentCount: attachments.length,
       attachmentErrors,
     });
-    return {
+    const event: WeixinNormalizedEvent = {
       platform: this.id,
       externalScopeId: scope.externalScopeId,
       text,
@@ -368,9 +386,15 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
           contextTokenPresent: Boolean(contextToken),
           attachmentCount: attachments.length,
           attachmentErrors,
+          ...(voice ? { voice } : {}),
         },
       },
     };
+    if (voice === 'pending' && scope.chatType === 'dm') {
+      const source = { ...clip, media: { ...clip.media } };
+      attachVoiceReader(event.metadata.weixin, signal => readWeixinVoice(source, this.config.cdnBaseUrl, signal));
+    }
+    return event;
   }
 
   buildTextDeliveries({ externalScopeId, content }: { externalScopeId: string; content: string }): WeixinTextDelivery[] {
@@ -444,9 +468,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       if (dedupeKey && seenInboundKeys.has(dedupeKey)) {
         debugWeixin('drop_message', {
           reason: 'duplicate_batch_message',
-          dedupeKey,
           messageId: stringValue(message.message_id),
-          text: extractText(message.item_list ?? []),
         });
         continue;
       }
@@ -471,7 +493,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       eventCount: events.length,
       events: events.map((event) => ({
         scopeId: event.externalScopeId,
-        textPreview: previewText(event.text),
+        textPreview: event.metadata?.weixin?.voice ? '[voice]' : previewText(event.text),
         attachmentCount: Array.isArray(event.attachments) ? event.attachments.length : 0,
         senderId: event.metadata?.weixin?.senderId ?? null,
         chatType: event.metadata?.weixin?.chatType ?? null,
@@ -499,7 +521,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
     const attachments: InboundAttachment[] = [];
     const errors: string[] = [];
     for (const item of itemList) {
-      if (!isMediaItem(item)) {
+      if (!isMediaItem(item) || Number(item.type) === MessageItemType.VOICE) {
         continue;
       }
       try {
@@ -1027,7 +1049,8 @@ function summarizeInboundPayload(payload: WeixinInboundPayload) {
     roomId: stringValue(payload?.room_id) ?? stringValue(payload?.chat_room_id),
     contextTokenPresent: Boolean(stringValue(payload?.context_token)),
     itemTypes: itemList.map((item) => Number(item?.type)),
-    textPreview: previewText(extractText(itemList)),
+    textPreview: itemList.some(item => Number(item?.type) === MessageItemType.VOICE)
+      ? '[voice]' : previewText(extractText(itemList)),
   };
 }
 
@@ -1093,8 +1116,6 @@ function isMediaItem(item: MessageItem) {
 
 function convertDownloadedMediaToAttachments(item: MessageItem, media: {
   decryptedPicPath?: string;
-  decryptedVoicePath?: string;
-  voiceMediaType?: string;
   decryptedFilePath?: string;
   fileMediaType?: string;
   decryptedVideoPath?: string;
@@ -1106,18 +1127,6 @@ function convertDownloadedMediaToAttachments(item: MessageItem, media: {
       localPath: media.decryptedPicPath,
       fileName: path.basename(media.decryptedPicPath),
       mimeType: inferMimeFromPath(media.decryptedPicPath),
-    });
-  }
-  if (media.decryptedVoicePath) {
-    attachments.push({
-      kind: 'voice',
-      localPath: media.decryptedVoicePath,
-      fileName: path.basename(media.decryptedVoicePath),
-      mimeType: media.voiceMediaType ?? null,
-      transcriptText: stringValue(item?.voice_item?.text),
-      durationSeconds: typeof item?.voice_item?.playtime === 'number'
-        ? item.voice_item.playtime
-        : null,
     });
   }
   if (media.decryptedFilePath) {

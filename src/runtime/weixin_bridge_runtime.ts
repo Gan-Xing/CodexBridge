@@ -1,6 +1,7 @@
 import type { WeixinCloudAccounts } from '../core/weixin_cloud_accounts.js';
 import type { WeixinCloudSessions } from '../core/weixin_cloud_sessions.js';
-import { inboundJournalKey } from '../platforms/weixin/delivery_journal.js';
+import { inboundJournalKey, type WeixinDeliveryJournal } from '../platforms/weixin/delivery_journal.js';
+import { restoreVoiceText, voiceKind } from '../core/weixin_voice.js';
 import { parseBridgeCommand, parseSlashCommand } from '../core/command_parser.js';
 import { isAgentCommandEnabled } from '../core/command_availability.js';
 import { writeSequencedDebugLog } from '../core/sequenced_stderr.js';
@@ -72,7 +73,9 @@ interface PlatformPluginLike {
 }
 
 interface BridgeCoordinatorLike {
+  attachGoalJournal?(journal: WeixinDeliveryJournal): { start(): void; close(): Promise<void> };
   isTurnAnswer?(event: InboundTextEvent): boolean;
+  invalidateVoice?(event: InboundTextEvent): void;
   handleInboundEvent(
     event: InboundTextEvent,
     options: {
@@ -291,7 +294,10 @@ export class WeixinBridgeRuntime {
         await this.onError(error);
       },
     } as any);
-    return this.poller.start();
+    const serving = this.poller.start();
+    const monitor = this.poller.journal && this.bridgeCoordinator.attachGoalJournal?.(this.poller.journal);
+    monitor?.start();
+    try { await serving; } finally { await monitor?.close(); }
   }
 
   async stop() {
@@ -327,6 +333,8 @@ export class WeixinBridgeRuntime {
   }
 
   async dispatchInboundEvent(event: InboundTextEvent): Promise<any> {
+    event = restoreVoiceText(event);
+    if (voiceKind(event)) await this.flushPendingInboundMerge(event.externalScopeId);
     if (isLocalKeepalivePulse(event)) {
       debugRuntime('local_keepalive_pulse_swallowed', {
         scopeId: event.externalScopeId,
@@ -337,7 +345,7 @@ export class WeixinBridgeRuntime {
     const command = parseBridgeCommand(String(event?.text ?? ''));
     if (command && command.name !== 'steer' && command.name !== 'answer') {
       await this.flushPendingInboundMerge(event.externalScopeId);
-      if ((command.name === 'review' && !command.helpRequested) || this.cloudSessions?.isTurn(event)) {
+      if ((['review', 'voice'].includes(command.name) && !command.helpRequested) || this.cloudSessions?.isTurn(event)) {
         const task = this.processInboundEventWithOptions(event, { deferPostResponseAction: true }).catch(async (error) => {
           await this.onError(error);
           throw error;
@@ -557,7 +565,7 @@ export class WeixinBridgeRuntime {
     debugRuntime('process_inbound_event_start', {
       scopeId: event.externalScopeId,
       deferPostResponseAction: Boolean(options.deferPostResponseAction),
-      textPreview: options.liveInput ? '[turn input]' : truncateDebugText(event?.text),
+      textPreview: options.liveInput ? '[turn input]' : voiceKind(event) ? '[voice]' : truncateDebugText(event?.text),
       attachmentCount: Array.isArray(event?.attachments) ? event.attachments.length : 0,
     });
     const suppressTyping = Boolean(options.suppressTyping);
@@ -570,6 +578,9 @@ export class WeixinBridgeRuntime {
     try {
       const deliveryNotice = this.platformPlugin.deliveryCommand?.(event.externalScopeId, String(event.text ?? ''));
       const command = parseBridgeCommand(event.text);
+      if (this.cloudSessions?.targets(event) || command?.name === 'login' || (command?.name === 'cloud' && command.action === 'login')) {
+        this.bridgeCoordinator.invalidateVoice?.(event);
+      }
       if (command && !command.helpRequested && (command.name === 'login' && command.action !== 'list'
         || command.name === 'cloud' && command.action === 'login' && command.nestedAction !== 'status')) {
         this.cloudSessions?.beforeLogin(event);

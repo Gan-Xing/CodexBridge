@@ -26,11 +26,23 @@ export function inboundJournalKey(event: InboundTextEvent): string | undefined {
   return typeof key === 'string' ? key : undefined;
 }
 
+export interface GoalWatch {
+  id: string;
+  profile: string;
+  thread: string;
+  scope: string;
+  locale: string;
+  signature: string;
+}
+
 export class WeixinDeliveryJournal {
   private db: DatabaseSync;
   private lastPrunedAt = 0;
+  // Keep object identity for process-local voice loaders and image cleanup.
+  // Recovery has only the sanitized database copy, never CDN credentials.
+  private readonly liveMedia = new Map<string, InboundTextEvent>();
 
-  constructor(accountsDir: string, accountId: string) {
+  constructor(accountsDir: string, readonly accountId: string) {
     const dir = path.resolve(accountsDir, '..', 'deliveries', createHash('sha256').update(accountId).digest('hex'));
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const file = path.join(dir, 'journal.sqlite');
@@ -41,6 +53,11 @@ export class WeixinDeliveryJournal {
       PRAGMA synchronous = FULL;
       PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS notification_peers (scope TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS goal_watches (
+        id TEXT UNIQUE NOT NULL, profile TEXT NOT NULL, thread TEXT NOT NULL,
+        scope TEXT NOT NULL, locale TEXT NOT NULL, signature TEXT NOT NULL,
+        PRIMARY KEY (profile, thread)
+      );
       CREATE TABLE IF NOT EXISTS inbound (
         key TEXT PRIMARY KEY, scope TEXT NOT NULL, event TEXT, state TEXT NOT NULL,
         updated INTEGER NOT NULL
@@ -54,7 +71,7 @@ export class WeixinDeliveryJournal {
     `);
   }
 
-  close() { this.db.close(); }
+  close() { this.liveMedia.clear(); this.db.close(); }
 
   // Only the service holding the account's serve lock calls this at startup.
   recover() {
@@ -85,6 +102,7 @@ export class WeixinDeliveryJournal {
     const refreshed = new Set<string>();
     if (!events.length) return refreshed;
     const add = this.db.prepare("INSERT OR IGNORE INTO inbound VALUES (?, ?, ?, 'received', ?)");
+    const live = new Map<string, InboundTextEvent>();
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const [index, event] of events.entries()) {
@@ -93,6 +111,9 @@ export class WeixinDeliveryJournal {
         const key = createHash('sha256').update(JSON.stringify([event.externalScopeId, identity])).digest('hex');
         const stored = { ...event, metadata: { ...event.metadata, weixinDeliveryKey: key } };
         const inserted = add.run(key, event.externalScopeId, JSON.stringify(stored), Date.now());
+        if (inserted.changes && (event.attachments?.length || (weixin as {voice?: string})?.voice === 'pending')) {
+          live.set(key, stored);
+        }
         const peer = weixinDirectMessageSender(stored);
         if (inserted.changes && peer && weixin?.contextTokenPresent) {
           this.db.prepare('INSERT OR IGNORE INTO notification_peers VALUES (?)').run(peer);
@@ -102,6 +123,7 @@ export class WeixinDeliveryJournal {
         }
       }
       this.db.exec('COMMIT');
+      for (const [key, event] of live) this.liveMedia.set(key, event);
       return refreshed;
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -110,11 +132,12 @@ export class WeixinDeliveryJournal {
   }
 
   received(): InboundTextEvent[] {
-    return this.db.prepare("SELECT event FROM inbound WHERE state='received' ORDER BY rowid")
-      .all().map(row => JSON.parse(String(row.event)));
+    return this.db.prepare("SELECT key,event FROM inbound WHERE state='received' ORDER BY rowid")
+      .all().map(row => this.liveMedia.get(String(row.key)) ?? JSON.parse(String(row.event)));
   }
 
   begin(key: string) {
+    this.liveMedia.delete(key);
     return this.db.prepare("UPDATE inbound SET state='working', updated=? WHERE key=? AND state='received'")
       .run(Date.now(), key).changes === 1;
   }
@@ -139,6 +162,36 @@ export class WeixinDeliveryJournal {
 
   notificationPeers(): string[] {
     return this.db.prepare('SELECT scope FROM notification_peers ORDER BY scope').all().map(row => String(row.scope));
+  }
+
+  watchGoal({ profile, thread, scope, locale, signature }: Omit<GoalWatch, 'id'>) {
+    this.db.prepare('INSERT OR REPLACE INTO goal_watches (id,profile,thread,scope,locale,signature) VALUES (?,?,?,?,?,?)')
+      .run(randomUUID(), profile, thread, scope, locale, signature);
+  }
+
+  goalWatches(): GoalWatch[] {
+    return this.db.prepare('SELECT * FROM goal_watches').all().map(row => ({
+      id: String(row.id), profile: String(row.profile), thread: String(row.thread),
+      scope: String(row.scope), locale: String(row.locale), signature: String(row.signature),
+    }));
+  }
+
+  forgetGoal(profile: string, thread: string) {
+    this.db.prepare('DELETE FROM goal_watches WHERE profile=? AND thread=?').run(profile, thread);
+  }
+
+  // A stale read cannot remove a later activation. Both the receipt and the
+  // removal must survive a crash together, with the original DM as recipient.
+  settleGoal(watch: GoalWatch, message?: string) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const deleted = this.db.prepare('DELETE FROM goal_watches WHERE id=? AND scope=?').run(watch.id, watch.scope);
+      if (deleted.changes && message) this.enqueue('goal:' + watch.id, 'notify', watch.scope, [message]);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   expireQuestion(key: string, part: string) {

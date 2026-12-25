@@ -30,6 +30,7 @@ function mockCli(t: TestContext, missing = '') {
     if (missing === 'malformed') { fs.writeFileSync(path.join(dir,'ClientRequest.json'), '{'); process.exit(0); }
     const methods = ['thread/start', 'thread/resume', 'turn/start', 'thread/settings/update',
       'thread/goal/get', 'thread/goal/set', 'thread/goal/clear'].filter(x => x !== missing);
+    if (missing === 'full') methods.push('thread/loaded/list', 'account/usage/read');
     const fields = name => ({ properties: name === missing ? {} : { approvalsReviewer: {} } });
     const requests = {
       oneOf: methods.map(value => ({ properties: { method: { enum: [value] } } })),
@@ -38,6 +39,14 @@ function mockCli(t: TestContext, missing = '') {
         ThreadStartParams: fields('ThreadStartParams'),
         TurnStartParams: fields('TurnStartParams'),
         ThreadSettingsUpdateParams: fields('ThreadSettingsUpdateParams'),
+        UserInput: { oneOf: [{
+          properties: { type: { enum: ['audio'] } },
+          anyOf: [{ properties: missing === 'full' ? { url: {} } : { fileId: {} } }],
+        }] },
+        ThreadGoalSetParams: { properties: { tokenBudget:{}, origin:{} } },
+        ThreadGoalMutationOrigin: { enum: ['user'] },
+        ThreadGoalStatus: { enum: ['active','paused'] },
+        GetAccountTokenUsageParams: { properties: { threadId:{} } },
       },
     };
     fs.mkdirSync(path.join(dir, 'v2'));
@@ -53,12 +62,20 @@ test('local capabilities do not depend on version, optional goals or similar-loo
   const { bin, generated } = mockCli(t, 'thread/goal/clear');
   const report = await checkCodexCli(bin);
   assert.equal(report.version, '0.180.0-beta.2');
-  assert.deepEqual(report.protocol, { approvalsReviewer: true, reviewerUpdate: true, goals: false });
+  assert.deepEqual(report.protocol, { approvalsReviewer: true, reviewerUpdate: true, goals: false,
+    audioInput: false, goalBudget: false, threadUsage: false });
   assert.deepEqual(missingCodexCapabilities(report, true), []);
   assert.deepEqual(missingCodexCapabilities(report, false), [
     'login --device-auth', 'exec --cloud --json with resume', 'exec --env',
   ]);
   assert.equal(existsSync(readFileSync(generated, 'utf8')), false);
+});
+
+test('optional WeChat capabilities require the audio URL, goal budget and thread usage request shapes', async t => {
+  const { bin } = mockCli(t, 'full');
+  assert.deepEqual(await readCodexProtocol(bin), {
+    approvalsReviewer:true, reviewerUpdate:true, goals:true, audioInput:true, goalBudget:true, threadUsage:true,
+  });
 });
 
 test('schema checks cover the request, both response paths and switching on loaded threads', async t => {

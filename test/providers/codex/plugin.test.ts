@@ -1656,3 +1656,42 @@ test('CodexProviderPlugin maps official four-mode permissions into runtime overr
     assert.equal(turn.sandboxMode, mode === 'full-access' ? 'danger-full-access' : 'workspace-write');
   }
 });
+
+test('usage reads cannot mix a different client, provider, account or thread with an in-flight result', async () => {
+  let user = 'a';
+  let signedIn = 'a';
+  let expected = 't';
+  const plugin = new CodexProviderPlugin({
+    readAuthState: () => ({ identity:{ authMode:'chatgpt', accountId:user, email:user+'@example.test' } } as any),
+    clientFactory: () => ({
+      start: async () => {}, stop: async () => {}, isConnected: () => true,
+      readUsage: async () => ({ email:signedIn+'@example.test', plan:'pro', buckets:[] }),
+      readThreadUsage: async () => ({ threadId:expected, totalTokens:50 }),
+      getThreadGoal: async () => ({ threadId:'t', objective:'private', status:'paused' }),
+    }),
+  });
+  const providerProfile = makeProfile();
+  const read = () => plugin.getUsage({ providerProfile });
+  const thread = () => plugin.getThreadUsage({ providerProfile, threadId:'t' });
+  assert.equal((await read()).email, 'a@example.test');
+  assert.equal((await thread()).totalTokens, 50);
+  expected = 'other';
+  assert.equal(await thread(), null);
+  signedIn = 'different';
+  assert.equal(await read(), null);
+  user = signedIn = 'b';
+  expected = 't';
+  assert.equal(await read(), null);
+  assert.equal(await thread(), null);
+  await assert.rejects(plugin.getThreadGoal({ providerProfile, threadId:'t' }), /account changed/);
+  await assert.rejects(plugin.setThreadGoal({ providerProfile, threadId:'t', status:'active' }), /account changed/);
+  await plugin.reconnectProfile({ providerProfile });
+  assert.equal((await read()).email, 'b@example.test');
+  assert.equal((await plugin.getThreadGoal({ providerProfile, threadId:'t' })).status, 'paused');
+  plugin.clients.get(providerProfile.id).readThreadUsage = async () => {
+    user = 'c';
+    return { threadId:'t', totalTokens: 90 };
+  };
+  assert.equal(await thread(), null);
+  await plugin.stop();
+});

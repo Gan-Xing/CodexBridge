@@ -1,8 +1,29 @@
 import { decryptAesEcb } from './aes_ecb.js';
 import { buildCdnDownloadUrl, ENABLE_CDN_URL_FALLBACK } from './cdn_url.js';
 
-async function fetchCdnBytes(url: string, label: string): Promise<Buffer> {
-  const res = await fetch(url);
+interface DownloadLimit { maxBytes: number; signal: AbortSignal }
+
+async function fetchCdnBytes(url: string, label: string, limit?: DownloadLimit): Promise<Buffer> {
+  const res = limit ? await fetch(url, { signal: limit.signal, redirect: 'error' }) : await fetch(url);
+  if (limit) {
+    if (!res.ok || !res.body || Number(res.headers.get('content-length')) > limit.maxBytes) {
+      await res.body?.cancel();
+      throw new Error('Voice download unavailable');
+    }
+    const reader = res.body.getReader();
+    const chunks: Buffer[] = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > limit.maxBytes) throw new Error('Voice download too large');
+        chunks.push(Buffer.from(value));
+      }
+      return Buffer.concat(chunks, size);
+    } finally { await reader.cancel().catch(() => {}); }
+  }
   if (!res.ok) {
     const body = await res.text().catch(() => '(unreadable)');
     throw new Error(`${label}: CDN download ${res.status} ${res.statusText} body=${body}`);
@@ -27,6 +48,7 @@ export async function downloadAndDecryptBuffer(
   cdnBaseUrl: string,
   label: string,
   fullUrl?: string,
+  limit?: DownloadLimit,
 ): Promise<Buffer> {
   const key = parseAesKey(aesKeyBase64, label);
   const url = fullUrl
@@ -37,7 +59,7 @@ export async function downloadAndDecryptBuffer(
   if (!url) {
     throw new Error(`${label}: fullUrl is required (CDN URL fallback is disabled)`);
   }
-  const encrypted = await fetchCdnBytes(url, label);
+  const encrypted = await fetchCdnBytes(url, label, limit);
   return decryptAesEcb(encrypted, key);
 }
 

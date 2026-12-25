@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import type { ProviderPluginContract } from '../../src/types/provider.js';
 import {
   AUTO_COMMAND_SKILL_ACTIONS,
   AGENT_COMMAND_SKILL_ACTIONS,
@@ -176,6 +177,8 @@ class FakeProviderPlugin {
   compactThreadCalls: any[];
   unarchiveThreadCalls: any[];
   usageReport: any;
+  getThreadUsage?: ProviderPluginContract['getThreadUsage'];
+  accountBinding?: ProviderPluginContract['accountBinding'];
   skillEntries: any[];
   skillErrors: any[];
   listSkillsError: any;
@@ -398,7 +401,7 @@ class FakeProviderPlugin {
     return current ? { ...current } : null;
   }
 
-  async setThreadGoal({ threadId, objective = null, status = null }) {
+  async setThreadGoal({ threadId, objective = null, status = null, tokenBudget = undefined }) {
     if (!this.threads.has(threadId)) {
       throw new Error(`thread not found: ${threadId}`);
     }
@@ -412,9 +415,9 @@ class FakeProviderPlugin {
     const next = {
       threadId,
       objective: nextObjective,
-      status: typeof status === 'string' && status.trim() ? status.trim() : 'active',
-      tokenBudget: null,
-      tokensUsed: 0,
+      status: typeof status === 'string' && status.trim() ? status.trim() : current?.status ?? 'active',
+      tokenBudget: tokenBudget === undefined ? current?.tokenBudget ?? null : tokenBudget,
+      tokensUsed: current?.tokensUsed ?? 0,
       timeUsedSeconds: 0,
       createdAt: current?.createdAt ?? new Date(this.nextUpdatedAt()).toISOString(),
       updatedAt: new Date(this.nextUpdatedAt()).toISOString(),
@@ -3146,7 +3149,7 @@ test('/uploads can be finalized by a voice attachment transcript when no text is
 
   assert.equal(openai.startTurnCalls.length, 1);
   assert.equal(openai.startTurnCalls[0]?.inputText, '请结合这些文件说明差异');
-  assert.equal(openai.startTurnCalls[0]?.event?.attachments?.length, 2);
+  assert.deepEqual(openai.startTurnCalls[0]?.event?.attachments?.map(file => file.kind), ['file']);
 });
 
 test('/uploads cancel clears the staged batch', async () => {
@@ -5357,7 +5360,7 @@ test('/goal stays hidden until goals is enabled and then manages the native goal
     openai.threadGoals.get(session?.codexThreadId ?? '')?.objective,
     '持续把 CodexBridge 的微信体验打磨到更稳定',
   );
-  assert.equal(openai.threadGoals.get(session?.codexThreadId ?? '')?.status, 'active');
+  assert.equal(openai.threadGoals.get(session?.codexThreadId ?? '')?.status, 'paused');
 
   await runtime.services.bridgeCoordinator.handleInboundEvent({
     platform: 'weixin',
@@ -13664,4 +13667,121 @@ test('THREAD_COMMAND_SKILL_ACTIONS matches actions declared in docs/command-skil
     [],
     `Actions in THREAD_COMMAND_SKILL_ACTIONS but missing from threads.md: ${missingInDoc.join(', ')}`,
   );
+});
+
+test('explicit goal lifecycle confirms the saved budget, never restarts on status, and rejects malformed mutations', async () => {
+  const { runtime, openai } = makeRuntime({
+    locale: 'en', codexExperimentalFeaturesManager: makeFakeCodexExperimentalFeaturesManager([
+      { name: 'goals', maturity: 'stable', enabled: true },
+    ]),
+  });
+  const commands: any[] = [];
+  const original = openai.setThreadGoal.bind(openai);
+  openai.setThreadGoal = async params => { commands.push(params); return original(params); };
+  const send = async (text: string) => (await runtime.services.bridgeCoordinator.handleInboundEvent({
+    platform: 'weixin', externalScopeId:'goal-dm', text,
+    metadata:{ weixin:{ accountId:'bot', senderId:'goal-dm', messageId:String(++seq), chatType:'dm' } },
+  })).messages.map(m=>m.text).join('\n');
+  let seq = 0;
+  await send('/n');
+  assert.match(await send('/goal review the changes'), /paused/i);
+  assert.match(await send('/gl -b 2000'), /2000/);
+  assert.match(await send('/goal start'), /active/i);
+  assert.deepEqual(commands.map(c=>c.status), ['paused',undefined,'active']);
+  assert.equal(commands[2].tokenBudget, undefined);
+  assert.equal(commands[2].origin, 'user');
+  assert.match(await send('/goal'), /2000/);
+  await send('/goal start -b 0');
+  await send('/goal clear extra');
+  await send('/goal pause extra');
+  assert.equal(commands.length,3);
+  assert.match(await send('/gl -p'), /paused/i);
+  assert.match(await send('/goal resume -b 4000'), /active.*4000/is);
+  const goal = [...openai.threadGoals.values()][0];
+  Object.assign(goal, { status:'budgetLimited', tokensUsed:4100 });
+  assert.match(await send('/goal resume'), /budget/i);
+  assert.equal(commands.length,5);
+  assert.match(await send('/goal budget 8000'), /budget limited.*8000/is);
+  assert.match(await send('/goal resume'), /active/i);
+  assert.match(await send('/goal stop'), /cleared/i);
+  assert.equal(openai.threadGoals.size,0);
+  assert.equal(openai.startTurnCalls.length,0);
+});
+
+test('WeChat /usage separates host quota, precise thread estimates and goal budget without sharing identity', async () => {
+  const { runtime, openai } = makeRuntime({ locale:'en', weixinHostLoginPeer:'host' });
+  let seq = 0;
+  const send = async (text: string, peer = 'host') => (await runtime.services.bridgeCoordinator.handleInboundEvent({
+    platform:'weixin', externalScopeId:peer, text,
+    metadata:{ weixin:{ accountId:'bot', senderId:peer, messageId:String(++seq), chatType:'dm' } },
+  })).messages.map(m => m.text).join('\n');
+  let accounts = 0;
+  const report = makeUsageReport();
+  report.buckets[0].windows = [{ ...report.buckets[0].windows[1], resetAfterSeconds:null }];
+  openai.getUsage = async () => { accounts++; return report; };
+  openai.getThreadUsage = async ({ threadId }) => ({
+    threadId, totalTokens:340, tokenSource:'groups', estimatedUsageCreditsMicros:1450000,
+    estimatedUsageUsdMicros:3200, nativeUsageUsdMicros:123,
+  });
+  openai.getThreadGoal = async ({ threadId }) => ({
+    threadId, status:'active', objective:'private prompt', tokenBudget:620, tokensUsed:250, timeUsedSeconds:5,
+  });
+  await send('/n');
+  const answer = await send('/us');
+  assert.match(answer, /Local account quota.*ganxing@example.com.*Weekly remaining: 58%/s);
+  assert.match(answer, /340 tokens.*1.45 credits \/ USD 0.0032.*separate.*USD 0.000123/is);
+  assert.match(answer, /Goal budget.*250 used.*limit 620.*370 remaining.*5s elapsed/s);
+  assert.doesNotMatch(answer, /5h remaining|reset|private prompt|100%/i);
+  const before = accounts;
+  await send('/n', 'other');
+  const guest = await send('/usage','other');
+  assert.match(guest, /quota is private.*340 tokens.*370 remaining/s);
+  assert.doesNotMatch(guest, /ganxing|58%|private prompt/);
+  assert.doesNotMatch(await send('/st', 'other'), /ganxing|58%/);
+  assert.equal(accounts, before);
+  assert.match(await send('/st'), /Weekly remaining: 58%/);
+});
+
+test('usage discards replies after a login or thread switch and tolerates unsupported sources independently', async () => {
+  const { runtime, openai } = makeRuntime({ locale:'en', weixinHostLoginPeer:'host' });
+  let seq = 0;
+  const send = async (text: string) => (await runtime.services.bridgeCoordinator.handleInboundEvent({
+    platform:'weixin', externalScopeId:'host', text,
+    metadata:{ weixin:{ accountId:'bot', senderId:'host', messageId:String(++seq), chatType:'dm' } },
+  })).messages.map(m => m.text).join('\n');
+  await send('/n');
+  let owner = 'a';
+  openai.accountBinding = () => owner;
+  openai.usageReport = makeUsageReport();
+  openai.getThreadUsage = async ({threadId}) => {
+    owner = 'b';
+    return { threadId, totalTokens:672 };
+  };
+  const changed = await send('/usage');
+  assert.match(changed, /verify.*account/i);
+  assert.doesNotMatch(changed, /ganxing|672|58%/);
+  let release: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  let ready: () => void;
+  const reading = new Promise<void>(resolve => { ready = resolve; });
+  openai.getThreadUsage = async ({threadId}) => {
+    ready();
+    await pending;
+    return { threadId, totalTokens:333 };
+  };
+  const stale = send('/us');
+  await reading;
+  try { await send('/n'); } finally { release(); }
+  assert.match(await stale, /verify.*thread/i);
+  openai.getThreadUsage = async () => ({ threadId:'other', totalTokens:888 });
+  openai.getThreadGoal = async () => ({ threadId:'other', tokenBudget:999 });
+  const isolated = await send('/us');
+  assert.match(isolated, /58%.*estimate.*unavailable.*Goal budget.*unavailable/is);
+  assert.doesNotMatch(isolated, /888|999/);
+  openai.getUsage = undefined;
+  openai.getThreadGoal = async () => { throw new Error('private details'); };
+  openai.getThreadUsage = undefined;
+  const missing = await send('/usage');
+  assert.match(missing, /did not report.*thread cost estimate.*unavailable.*goal budget.*unavailable/is);
+  assert.doesNotMatch(missing, /reset|100%|private details|USD|credits/);
 });

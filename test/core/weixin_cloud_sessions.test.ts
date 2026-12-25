@@ -40,6 +40,9 @@ test('Cloud opt-in uses the specified environment, honors the selected session a
   assert.equal(service.isTurn(dm('followup')), true);
   assert.equal(service.isTurn(dm('/cloud status')), false);
   assert.equal(await service.handle(dm('/models')), null);
+  assert.match(await service.handle(dm('/goal start release')), /local thread/);
+  assert.match(await service.handle(dm('/usage')), /local thread/);
+  assert.equal(await service.handle(dm('/goal -h')), null);
   const followup = dm('followup');
   assert.match(await service.handle(followup), /answer 2/);
   assert.match(await service.handle(followup), /already handled/);

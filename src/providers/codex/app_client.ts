@@ -6,10 +6,11 @@ import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { normalizeApprovalsReviewer } from '../../core/permissions_mode.js';
 import type { ApprovalsReviewer } from '../../types/core.js';
-import { writeSequencedStderrLine } from '../../core/sequenced_stderr.js';
+import { redactVoiceDebug, writeSequencedStderrLine } from '../../core/sequenced_stderr.js';
 import { readCodexAccountIdentity } from './auth_state.js';
 import { createCodexCliLaunchSpec } from './cli_command.js';
 import { CodexTurnControl } from './turn_control.js';
+import { ThreadUsageMeter } from './thread_usage.js';
 import type {
   ProviderAppInfo,
   ProviderApprovalRequest,
@@ -29,6 +30,7 @@ import type {
   ProviderSkillToolDependency,
   ProviderThreadCompactResult,
   ProviderUsageReport,
+  ProviderUsageWindow,
   ProviderThreadListResult,
   ProviderThreadGoal,
   ProviderThreadStartResult,
@@ -53,6 +55,7 @@ interface CodexClientInfo {
 }
 
 interface CodexModelInfo {
+  inputModalities?: string[];
   id: string;
   model: string;
   displayName: string;
@@ -316,7 +319,7 @@ export interface CodexLocalImageTurnInput {
   path: string;
 }
 
-export type CodexTurnInput = CodexTextTurnInput | CodexLocalImageTurnInput;
+export type CodexTurnInput = CodexTextTurnInput | CodexLocalImageTurnInput | { type: 'audio'; url: string };
 
 export class CodexAppClient extends EventEmitter {
   codexCliBin: string;
@@ -375,10 +378,15 @@ export class CodexAppClient extends EventEmitter {
 
   // Only observations from the current app-server connection, never a requested value.
   private readonly threadReviewers = new Map<string, ApprovalsReviewer | null>();
+  // Before its first turn a thread may not have a resumable rollout.
+  private readonly freshPermissions = new Map<string, { approvalPolicy: unknown; sandbox: unknown }>();
   private readonly turnControls = new Set<CodexTurnControl>();
+  private readonly threadUsage = new ThreadUsageMeter();
 
   private invalidateConnection() {
+    this.threadUsage.clear();
     this.threadReviewers.clear();
+    this.freshPermissions.clear();
     this.discardApprovals();
     for (const control of this.turnControls) control.disconnect();
     this.turnControls.clear();
@@ -460,7 +468,7 @@ export class CodexAppClient extends EventEmitter {
 
   logDebug(event: string, payload: unknown = null): void {
     try {
-      this.logger.debug?.(`[codex-app] ${event} ${JSON.stringify(payload)}`);
+      this.logger.debug?.(`[codex-app] ${event} ${redactVoiceDebug(JSON.stringify(payload) ?? '')}`);
     } catch {
       this.logger.debug?.(`[codex-app] ${event}`);
     }
@@ -600,6 +608,7 @@ export class CodexAppClient extends EventEmitter {
     if (approvalsReviewer) requestPayload.approvalsReviewer = approvalsReviewer;
     const result: any = await this.request('thread/start', requestPayload, { timeoutMs: 30_000 });
     this.recordReviewer(result.thread.id, result.approvalsReviewer);
+    this.freshPermissions.set(result.thread.id, { approvalPolicy: result.approvalPolicy, sandbox: result.sandbox?.type });
     return {
       threadId: String(result.thread.id),
       cwd: result.cwd ? String(result.cwd) : null,
@@ -607,16 +616,20 @@ export class CodexAppClient extends EventEmitter {
     };
   }
 
-  async resumeThread({ threadId }: { threadId: string }): Promise<unknown> {
+  async resumeThread({ threadId, permissions }: {
+    threadId: string;
+    permissions?: { approvalPolicy: string | null; sandboxMode: string | null; approvalsReviewer: ApprovalsReviewer | null };
+  }): Promise<unknown> {
     const result = await this.request('thread/resume', {
       threadId,
       excludeTurns: true,
       cwd: null,
-      approvalPolicy: null,
+      approvalPolicy: permissions?.approvalPolicy ?? null,
+      ...(permissions?.approvalsReviewer ? { approvalsReviewer: permissions.approvalsReviewer } : {}),
       baseInstructions: null,
       developerInstructions: null,
       config: null,
-      sandbox: null,
+      sandbox: permissions?.sandboxMode ?? null,
       model: null,
       modelProvider: null,
       personality: null,
@@ -628,9 +641,12 @@ export class CodexAppClient extends EventEmitter {
   }
 
   private recordReviewer(threadId: string, reviewer: unknown): void {
+    this.freshPermissions.delete(threadId);
     this.threadReviewers.delete(threadId);
     if (this.threadReviewers.size >= 256) {
-      this.threadReviewers.delete(this.threadReviewers.keys().next().value);
+      const oldest = this.threadReviewers.keys().next().value;
+      this.freshPermissions.delete(oldest);
+      this.threadReviewers.delete(oldest);
     }
     this.threadReviewers.set(threadId, normalizeApprovalsReviewer(reviewer));
   }
@@ -680,24 +696,54 @@ export class CodexAppClient extends EventEmitter {
     });
   }
 
-  async getThreadGoal(threadId: string): Promise<ProviderThreadGoal | null> {
+  async getThreadGoal(threadId: string, checkLoaded = true): Promise<ProviderThreadGoal | null> {
     const result: any = await this.request('thread/goal/get', {
       threadId,
     }, { timeoutMs: 10_000 });
-    return mapThreadGoal(result?.goal, threadId);
+    const goal = mapThreadGoal(result?.goal, threadId);
+    if (checkLoaded && goal?.status === 'active') {
+      // A stored active goal need not have a live thread after a restart.
+      const list = await this.request('thread/loaded/list', {}, { timeoutMs: 5000 }).catch(() => null);
+      if (Array.isArray(list?.data) && !list.nextCursor) goal.loaded = list.data.includes(threadId);
+    }
+    return goal;
+  }
+
+  async prepareGoalActivation(threadId: string, requested: {
+    approvalPolicy: string | null; sandboxMode: string | null; approvalsReviewer: ApprovalsReviewer | null;
+  }): Promise<boolean> {
+    // A cold resume otherwise picks up the CLI defaults. Request only this
+    // session's saved permissions and verify what the server actually applied.
+    let permissions = this.freshPermissions.get(threadId);
+    if (!permissions) {
+      const result: any = await this.resumeThread({ threadId, permissions: requested });
+      if (result?.thread?.id !== threadId) return false;
+      permissions = { approvalPolicy: result.approvalPolicy, sandbox: result.sandbox?.type };
+    }
+    if (requested.approvalPolicy && permissions.approvalPolicy !== requested.approvalPolicy) return false;
+    if (requested.sandboxMode && permissions.sandbox !== mapSandboxPolicy(requested.sandboxMode).type) return false;
+    if (requested.approvalsReviewer) await this.confirmReviewer(threadId, requested.approvalsReviewer);
+    return true;
   }
 
   async setThreadGoal({
     threadId,
     objective = null,
     status = null,
+    tokenBudget,
+    origin,
     suppressAutoTurn = false,
   }: {
     threadId: string;
     objective?: string | null;
     status?: string | null;
+    tokenBudget?: number | null;
+    origin?: 'user';
     suppressAutoTurn?: boolean;
   }): Promise<ProviderThreadGoal | null> {
+    if (tokenBudget != null && (!Number.isSafeInteger(tokenBudget) || tokenBudget <= 0)) {
+      throw new Error('Invalid goal token budget');
+    }
     const autoStartedTurnPromise = suppressAutoTurn
       ? this.captureNextTurnStartedForThread(threadId, 750)
       : Promise.resolve(null);
@@ -705,6 +751,8 @@ export class CodexAppClient extends EventEmitter {
       threadId,
       objective,
       status,
+      ...(origin ? { origin } : {}),
+      ...(tokenBudget !== undefined ? { tokenBudget } : {}),
     }, { timeoutMs: 15_000 });
     const autoStartedTurnId = await autoStartedTurnPromise;
     if (suppressAutoTurn && autoStartedTurnId) {
@@ -723,13 +771,14 @@ export class CodexAppClient extends EventEmitter {
     if (!suppressAutoTurn) return saved;
     // The automatic turn can finish or become blocked before interruption.
     // Confirm the same goal after that transition, without retrying the write.
-    const current = await this.getThreadGoal(threadId).catch(() => null);
+    const current = await this.getThreadGoal(threadId, false).catch(() => null);
     return current?.objective === saved.objective ? current : null;
   }
 
-  async clearThreadGoal(threadId: string): Promise<boolean> {
+  async clearThreadGoal(threadId: string, origin?: 'user'): Promise<boolean> {
     const result: any = await this.request('thread/goal/clear', {
       threadId,
+      ...(origin ? { origin } : {}),
     }, { timeoutMs: 15_000 });
     return result?.cleared === true;
   }
@@ -795,6 +844,7 @@ export class CodexAppClient extends EventEmitter {
     interactive = false,
     inputText,
     input = null,
+    assertInputCurrent,
     cwd = null,
     model = null,
     effort = null,
@@ -815,6 +865,7 @@ export class CodexAppClient extends EventEmitter {
     inputText: string;
     interactive?: boolean;
     input?: CodexTurnInput[] | null;
+    assertInputCurrent?: () => void;
     cwd?: string | null;
     model?: string | null;
     effort?: string | null;
@@ -906,6 +957,10 @@ export class CodexAppClient extends EventEmitter {
     if (typeof personality === 'string' && personality.trim()) {
       requestPayload.personality = personality;
       (requestPayload.settings as Record<string, unknown>).personality = personality;
+    }
+    if (assertInputCurrent) {
+      if (!this.isTransportConnected()) throw new Error('Voice connection expired');
+      assertInputCurrent();
     }
     const control = interactive ? new CodexTurnControl(threadId, this) : null;
     // A whole stdio reply can race the turn/start acknowledgement or the
@@ -1023,8 +1078,23 @@ export class CodexAppClient extends EventEmitter {
   }
 
   async readUsage(): Promise<ProviderUsageReport | null> {
-    const result = await this.request('account/rateLimits/read', {}, { timeoutMs: 15_000 });
-    return mapAppServerRateLimits(result);
+    const generation = this.threadUsage.generation;
+    const [result, identity] = await Promise.all([
+      this.request('account/rateLimits/read', {}, { timeoutMs: 15_000 }),
+      this.request('account/read', { refreshToken: false }, { timeoutMs: 5000 }).catch(() => null),
+    ]);
+    if (generation !== this.threadUsage.generation) return null;
+    const report = mapAppServerRateLimits(result);
+    if (report && identity?.account?.type === 'chatgpt') {
+      report.email = normalizeNullableString(identity.account.email);
+      report.plan ??= normalizeNullableString(identity.account.planType);
+    }
+    return report;
+  }
+
+  async readThreadUsage(threadId: string) {
+    return this.threadUsage.read(threadId, () =>
+      this.request('account/usage/read', { threadId }, { timeoutMs: 7500 }));
   }
 
   async listSkills({
@@ -1570,8 +1640,12 @@ export class CodexAppClient extends EventEmitter {
     }
 
     if ('method' in message) {
+      this.threadUsage.observe(message.method, message.params);
       const threadId = message.params?.threadId;
       const turnId = extractNotificationTurnId(message.params);
+      if (threadId && ['turn/started', 'thread/settings/updated', 'thread/closed', 'thread/archived'].includes(message.method)) {
+        this.freshPermissions.delete(threadId);
+      }
       if (threadId && (message.method === 'thread/closed' || message.method === 'thread/archived')) {
         this.discardApprovals(threadId);
       } else if (threadId && turnId && message.method === 'turn/completed') {
@@ -1888,6 +1962,7 @@ export class CodexAppClient extends EventEmitter {
     let firstTerminalWithoutOutputAt = null;
     let lastTurnSnapshotKey = null;
     let stableTerminalReadCount = 0;
+    let emptyInterruptReads = 0;
     let pollCount = 0;
     let includeTurnsUnsupported = this.transportKind === 'stdio';
     let includeTurnsUnsupportedAt = includeTurnsUnsupported ? this.turnPollNow() : 0;
@@ -1903,6 +1978,7 @@ export class CodexAppClient extends EventEmitter {
     };
     const itemOutputKinds = new Map();
     let sawTerminalNotification = false;
+    let completedTurn: ReturnType<typeof mapTurn> | null = null;
     let interrupted = false;
     let terminalRuntimeError: string | null = null;
     const onNotification = (notification) => {
@@ -1912,6 +1988,7 @@ export class CodexAppClient extends EventEmitter {
         sawTerminalNotification = true;
         const turn = notification.params?.turn;
         const status = normalizeTurnStatusKey(turn?.status);
+        if (status === 'completed' && turn.id === turnId) completedTurn = mapTurn(turn);
         if (['interrupted', 'cancelled', 'canceled', 'aborted'].includes(status)) interrupted = true;
         if (status === 'failed') terminalRuntimeError = extractTextCandidate(turn?.error) || 'Codex turn failed';
       }
@@ -2089,7 +2166,7 @@ export class CodexAppClient extends EventEmitter {
             }
           }
         }
-        const turn = includeTurnsUnsupported
+        let turn = includeTurnsUnsupported
           ? null
           : thread?.turns?.find((entry) => entry.id === turnId) ?? null;
         this.logDebug('turn_poll_snapshot', {
@@ -2172,6 +2249,21 @@ export class CodexAppClient extends EventEmitter {
           }
           await this.turnPollSleep(250);
           continue;
+        }
+        // A just-acknowledged turn can appear as an empty interrupted row in
+        // the rollout before its first input is on disk. Read the same turn
+        // again without replaying it. An actual turn/completed interruption
+        // takes precedence above, including during a blocking question.
+        if (normalizeTurnStatusKey(turn?.status) === 'interrupted' && !turn.error && !turn.items.length) {
+          const pendingDecision = pendingApprovalCount > 0 || control?.questions().some(set => set.blocking);
+          if (completedTurn) {
+            turn = completedTurn;
+          } else if (pendingDecision || (++emptyInterruptReads <= 2 && this.turnPollNow() + 250 < deadline)) {
+            await this.turnPollSleep(250);
+            continue;
+          }
+        } else {
+          emptyInterruptReads = 0;
         }
         if (turn) {
           this.observeApprovedExecutionTurnSnapshot({
@@ -2948,6 +3040,7 @@ function normalizeFeatureList(features: string[]): string[] {
 
 function summarizeTurnInput(input: CodexTurnInput[]) {
   return input.map((item) => {
+    if (item.type === 'audio') return { type: 'audio' };
     if (item.type === 'text') {
       return {
         type: item.type,
@@ -3103,11 +3196,11 @@ function mapThreadGoal(raw: any, threadId: string): ProviderThreadGoal | null {
     threadId,
     objective,
     status: typeof raw.status === 'string' && raw.status.trim() ? raw.status.trim() : 'unknown',
-    tokenBudget: Number.isFinite(raw.tokenBudget) ? Number(raw.tokenBudget) : null,
-    tokensUsed: Number.isFinite(raw.tokensUsed) ? Number(raw.tokensUsed) : null,
-    timeUsedSeconds: Number.isFinite(raw.timeUsedSeconds) ? Number(raw.timeUsedSeconds) : null,
-    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : null,
-    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
+    tokenBudget: raw.tokenBudget === null ? null : (Number.isSafeInteger(raw.tokenBudget) && raw.tokenBudget > 0 ? raw.tokenBudget : undefined),
+    tokensUsed: Number.isSafeInteger(raw.tokensUsed) && raw.tokensUsed >= 0 ? raw.tokensUsed : null,
+    timeUsedSeconds: Number.isSafeInteger(raw.timeUsedSeconds) && raw.timeUsedSeconds >= 0 ? raw.timeUsedSeconds : null,
+    createdAt: typeof raw.createdAt === 'string' || Number.isSafeInteger(raw.createdAt) ? String(raw.createdAt) : null,
+    updatedAt: typeof raw.updatedAt === 'string' || Number.isSafeInteger(raw.updatedAt) ? String(raw.updatedAt) : null,
   };
 }
 
@@ -3319,6 +3412,8 @@ function mapTurnItem(raw) {
 
 function mapModel(raw) {
   return {
+    ...(Array.isArray(raw.inputModalities)
+      ? { inputModalities: raw.inputModalities.filter((v: unknown) => typeof v === 'string') } : {}),
     id: String(raw.id),
     model: String(raw.model),
     displayName: String(raw.displayName || raw.model),
@@ -3348,16 +3443,19 @@ function mapAppServerRateLimits(payload: CodexAppRateLimitsResponse | null | und
   };
   const snapshots: CodexAppRateLimitSnapshot[] = [];
   if (payload.rateLimitsByLimitId && typeof payload.rateLimitsByLimitId === 'object') {
-    const keys = Object.keys(payload.rateLimitsByLimitId).sort();
+    const keys = Object.keys(payload.rateLimitsByLimitId).sort((a, b) =>
+      Number(b === 'codex') - Number(a === 'codex') || a.localeCompare(b));
     for (const key of keys) {
       const snapshot = payload.rateLimitsByLimitId[key];
       if (snapshot && typeof snapshot === 'object') {
         snapshots.push(snapshot);
       }
     }
-  } else if (payload.rateLimits && typeof payload.rateLimits === 'object') {
+  }
+  if (payload.rateLimits && typeof payload.rateLimits === 'object' &&
+    !snapshots.some(item => item.limitId === payload.rateLimits.limitId && (item.primary || item.secondary))) {
     if (payload.rateLimits.limitId || payload.rateLimits.primary || payload.rateLimits.secondary || payload.rateLimits.credits) {
-      snapshots.push(payload.rateLimits);
+      snapshots.unshift(payload.rateLimits);
     }
   }
 
@@ -3630,41 +3728,22 @@ function appServerBucketName(snapshot: CodexAppRateLimitSnapshot): string {
 }
 
 function appServerUsageWindows(snapshot: CodexAppRateLimitSnapshot) {
-  const windows = [] as Array<{
-    name: string;
-    usedPercent: number;
-    windowSeconds: number;
-    resetAfterSeconds: number;
-    resetAtUnix: number;
-  }>;
-  if (snapshot.primary) {
-    windows.push(appServerUsageWindow('Primary', snapshot.primary));
-  }
-  if (snapshot.secondary) {
-    windows.push(appServerUsageWindow('Secondary', snapshot.secondary));
+  const windows: ProviderUsageWindow[] = [];
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  for (const [name, window] of [['Primary', snapshot.primary], ['Secondary', snapshot.secondary]] as const) {
+    const used = window?.usedPercent;
+    if (typeof used !== 'number' || !Number.isFinite(used) || used < 0) continue;
+    const duration = window.windowDurationMins;
+    const reset = window.resetsAt;
+    const resetAtUnix = Number.isSafeInteger(reset) && reset > nowSeconds && reset < 1e11 ? reset : null;
+    windows.push({
+      name, usedPercent: Math.min(100, used),
+      windowSeconds: Number.isSafeInteger(duration) && duration > 0 ? duration * 60 : 0,
+      resetAfterSeconds: resetAtUnix == null ? null : resetAtUnix - nowSeconds,
+      resetAtUnix,
+    });
   }
   return windows;
-}
-
-function appServerUsageWindow(name: string, window: CodexAppRateLimitWindow) {
-  const rawUsedPercent = Number(window?.usedPercent ?? 0);
-  const usedPercent = Number.isFinite(rawUsedPercent)
-    ? Math.max(0, Math.min(100, Math.round(rawUsedPercent)))
-    : 0;
-  const rawWindowMinutes = Number(window?.windowDurationMins ?? 0);
-  const windowSeconds = Number.isFinite(rawWindowMinutes)
-    ? Math.max(0, Math.round(rawWindowMinutes * 60))
-    : 0;
-  const resetAtUnix = Math.max(0, Math.floor(Number(window?.resetsAt ?? 0)));
-  const nowSeconds = Math.floor(Date.now() / 1000);
-  const resetAfterSeconds = resetAtUnix > 0 ? Math.max(0, resetAtUnix - nowSeconds) : 0;
-  return {
-    name,
-    usedPercent,
-    windowSeconds,
-    resetAfterSeconds,
-    resetAtUnix,
-  };
 }
 
 function mergeModelCatalog(baseModels, overlayModels) {

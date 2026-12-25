@@ -48,6 +48,7 @@ It borrows the most useful CLI help conventions while staying chat-friendly:
 | `/stop` | `/sp` |
 | `/steer` | `/su` |
 | `/answer` | `/an` |
+| `/voice` | `/vc` |
 | `/retry` | `/rt` |
 | `/delivery` | `/dl` |
 | `/helps` | `/h` |
@@ -226,6 +227,18 @@ Examples:
 /st
 ```
 
+### `/usage` and `/us`
+
+Use `/us` in a local DM. If you have a Cloud thread selected, return to the local thread with `/o -l`.
+
+| Section | How to read it |
+| --- | --- |
+| Local account quota | The host DM authorized for local login can see the account and the reported 5-hour or weekly limits. Reset times appear only when supplied. Other DMs cannot see the host identity or quota through `/us` or `/st`. |
+| Thread usage | Only the selected thread is queried. Credits and estimated USD describe the same estimate. Native USD is shown separately when reported. Do not add these amounts together. |
+| Goal budget | Codex reports tokens used, the total limit and elapsed time when available. The remaining count stops at zero even if the last turn used more. |
+
+If billing is unavailable, the bridge can show the latest cumulative token count reported for the thread on this connection. The local count expires on disconnect or account change. Missing prices and reset times stay unavailable. An account-wide total is never substituted for a thread estimate. If you switch accounts during a request, check the selection and send `/us` again.
+
 ### `/delivery`
 
 Show pending text replies and interrupted requests for this WeChat conversation. The bridge records incoming message IDs before advancing the poll cursor. After a restart it resumes unsent text chunks and skips chunks already acknowledged by WeChat.
@@ -330,6 +343,14 @@ If the directory is temporarily unavailable, the bridge can show its saved entri
 When the scanner’s WeChat ID is explicitly authorized for the host account, `/lg` in that DM manages the host Codex account pool. Use `/login list` to view the saved accounts, `/login <index>` to switch, and `/login cancel` to cancel an unfinished host login.
 
 In other DMs, `/lg` opens personal Cloud sign-in. Any DM user, including the QR scanner, can use the explicit `/lg -c` commands above. Personal logout affects the binding for that WeChat user. The Codex login on the host stays available to its operator.
+
+### `/voice`, `/vc` and `/语音`
+
+WeChat voice notes with a transcript send the text once, without downloading a recording. Speech that resembles a slash command or numeric answer is treated as conversation. Type commands and answers explicitly. Cloud accepts transcripts only.
+
+If WeChat did not provide text, open a local session with `/n` and send one voice note of up to 60 seconds in the same DM. The bridge checks that the selected Codex model advertises text and audio input. Check the thread and model, then send `/vc -ok <code>` within two minutes. Cancel with `/vc -x` or simply send text. A new note, a change of target, or a restart invalidates the old confirmation.
+
+Confirmation downloads and decodes the SILK recording in memory. The model service receives WAV audio and may retain it in thread history. The bridge does not save an audio file or include the recording in `/retry`. If processing fails, check the thread and send text as needed.
 
 ### `/steer`, `/su` and `/补充`
 
@@ -513,34 +534,24 @@ Notes:
 
 ### `/goal`
 
-Available when the current Codex CLI enables `goals`. Some releases enable it by default. Check `/experimental list` before changing the global setting.
+Check `/experimental list` for `goals`. Select a local persistent thread first with `/n` or `/open`. If the chat is routed to Cloud, return with `/o -l`.
 
-- `/goal` shows the native goal on the current bound Codex thread
-- `/goal <text>` sets the native thread goal directly
-- `/goal pause` pauses the thread goal without clearing it
-- `/goal resume` resumes a paused thread goal
-- `/goal clear` removes the thread goal
+| Send in the DM | Effect |
+| --- | --- |
+| `/goal` | Read the current objective, native status and reported token budget. |
+| `/goal Review failing tests` | Save the objective paused. Use `/goal -- start here` for text beginning with a command word. |
+| `/goal start -b 5000` | Let Codex work on the saved goal with a total budget of 5,000 tokens. |
+| `/gl -go -b 5000 Review failing tests` | Set the objective and start in one message. |
+| `/goal pause` | Stop further work and keep the objective. A running turn may finish. |
+| `/goal budget 8000` | Change the total token budget. Use `off` to remove the limit. This does not request a restart. |
+| `/goal resume` | Explicitly continue the saved goal. Use `/goal resume -b 8000` to set a new total at the same time. |
+| `/goal stop` or `/goal clear` | Remove the goal. Completed actions cannot be undone. |
 
-Examples:
+A budget applies to the whole goal. One turn can exceed the remaining tokens before the native service stops. Check the actual count with `/goal`. Omitting the budget can leave a goal unlimited. `budgetLimited` refers to the goal, while `usageLimited` refers to an upstream usage limit. For a blocked goal with a pending approval, inspect the request with `/allow`.
 
-```text
-/goal
-/goal 持续把 CodexBridge 的微信体验打磨到更稳定
-/goal pause
-/goal resume
-/goal clear
-```
+An active goal can be idle. After a restart the saved goal may have no loaded thread. Reading its status never starts a turn. Check `/perm` before resuming. When an update is unconfirmed, read `/goal` before trying again.
 
-Notes:
-
-- `/goal` now talks to the native Codex thread goal RPC instead of injecting bridge-only goal text
-- it operates on the current bound persistent Codex thread, so run `/new` or send a normal message first if no thread is bound yet
-- an active goal can be idle. Check `/st` for the current turn. A running turn may finish its current work after a pause
-- Codex can start work immediately when you set or resume a goal. The bridge requests an interruption and reads back the goal. Work already performed can persist
-- `blocked` means the goal cannot proceed. When this thread has a pending approval, send `/allow` without a number to inspect it
-- `usageLimited` indicates a usage limit, while `budgetLimited` means the goal reached its own budget
-- unknown or missing states appear as unconfirmed. If a change is unconfirmed, check `/goal` before retrying
-
+The bridge checks goals started from WeChat every ten seconds. A completion, pause from outside the chat, block, usage limit or unloaded thread produces a short update for the originating DM. It omits the objective. A result already reported in the start reply is not queued again. The delivery journal retains pending notices across restarts. Use `/delivery` to inspect uncertain deliveries.
 ### `/skills` and `/sk`
 
 Use `/skills` as the management and inspection surface for skills visible to Codex under the active session cwd. The normal way to use a skill is still to tell Codex in natural language which skill to use for which task.

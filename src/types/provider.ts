@@ -151,6 +151,7 @@ export interface ProviderThreadSummary {
 }
 
 export interface ProviderThreadGoal {
+  loaded?: boolean;
   threadId: string;
   objective: string;
   status: string;
@@ -182,6 +183,7 @@ export interface ProviderThreadListResult {
 }
 
 export interface ProviderModelInfo {
+  inputModalities?: string[];
   id: string;
   model: string;
   displayName: string;
@@ -191,12 +193,34 @@ export interface ProviderModelInfo {
   defaultReasoningEffort: string | null;
 }
 
+export interface VoiceTarget {
+  model: string;
+  account: string;
+  client: object;
+}
+
+export interface VoiceInput extends VoiceTarget {
+  sessionId: string;
+  threadId: string;
+  isCurrent: () => boolean;
+  read: () => Promise<Buffer>;
+}
+
 export interface ProviderUsageWindow {
   name: string;
   usedPercent: number;
   windowSeconds: number;
-  resetAfterSeconds: number;
-  resetAtUnix: number;
+  resetAfterSeconds: number | null;
+  resetAtUnix: number | null;
+}
+
+export interface ProviderThreadUsage {
+  threadId: string;
+  totalTokens?: number;
+  tokenSource?: 'groups' | 'notification';
+  estimatedUsageCreditsMicros?: number;
+  estimatedUsageUsdMicros?: number;
+  nativeUsageUsdMicros?: number;
 }
 
 export interface ProviderUsageBucket {
@@ -481,6 +505,7 @@ export interface ProviderPluginContract {
     threadId: string;
     includeTurns?: boolean;
   }): Promise<ProviderThreadSummary | null>;
+  accountBinding?(): string;
   getThreadGoal?(params: {
     providerProfile: ProviderProfile;
     threadId: string;
@@ -490,11 +515,19 @@ export interface ProviderPluginContract {
     threadId: string;
     objective?: string | null;
     status?: string | null;
+    origin?: 'user';
+    tokenBudget?: number | null;
     suppressAutoTurn?: boolean;
   }): Promise<ProviderThreadGoal | null>;
+  prepareGoalActivation?(params: {
+    providerProfile: ProviderProfile;
+    threadId: string;
+    sessionSettings: ProviderTurnSessionSettings | null;
+  }): Promise<boolean>;
   clearThreadGoal?(params: {
     providerProfile: ProviderProfile;
     threadId: string;
+    origin?: 'user';
   }): Promise<boolean>;
   compactThread?(params: {
     providerProfile: ProviderProfile;
@@ -516,7 +549,9 @@ export interface ProviderPluginContract {
     providerProfile: ProviderProfile;
     threadId: string;
   }): Promise<void>;
+  resolveVoiceTarget?(profile: ProviderProfile, requestedModel: string | null): Promise<VoiceTarget | null>;
   startTurn(params: {
+    voice?: VoiceInput;
     providerProfile: ProviderProfile;
     interactive?: boolean;
     bridgeSession: ProviderTurnSession;
@@ -557,6 +592,10 @@ export interface ProviderPluginContract {
   getUsage?(params: {
     providerProfile: ProviderProfile;
   }): Promise<ProviderUsageReport | null>;
+  getThreadUsage?(params: {
+    providerProfile: ProviderProfile;
+    threadId: string;
+  }): Promise<ProviderThreadUsage | null>;
   listSkills?(params: {
     providerProfile: ProviderProfile;
     cwd?: string | null;

@@ -359,7 +359,8 @@ async function runWeixinServe(args: string[]) {
     };
   });
   health = new WeixinServiceHealth(stateDir, platformPlugin.config.accountId, profiles, () => Boolean(
-    runtime.services.activeTurns.hasAnyActiveTurn() || cloudSessions.isBusy() || nativeApi?.activeRequests
+    runtime.services.activeTurns.hasAnyActiveTurn() || runtime.services.bridgeCoordinator.hasRunningGoals()
+    || cloudSessions.isBusy() || nativeApi?.activeRequests
     || bridgeRuntime.backgroundTasks.size || bridgeRuntime.scopeChains.size || bridgeRuntime.pendingInboundMerges.size
     || bridgeRuntime.scheduledAgentJobIds.size || bridgeRuntime.automationSweepInFlight || bridgeRuntime.internalThreadCleanupInFlight
   ));

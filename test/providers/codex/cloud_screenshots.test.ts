@@ -8,6 +8,7 @@ import { WeixinCloudSessions } from '../../../src/core/weixin_cloud_sessions.js'
 import { WeixinAccountStore } from '../../../src/platforms/weixin/account_store.js';
 import { loadWeixinConfig } from '../../../src/platforms/weixin/config.js';
 import { WeixinPlatformPlugin } from '../../../src/platforms/weixin/plugin.js';
+import { inboundJournalKey } from '../../../src/platforms/weixin/delivery_journal.js';
 import { WeixinBridgeRuntime } from '../../../src/runtime/weixin_bridge_runtime.js';
 import { inspectCloudExec } from '../../../src/providers/codex/cli_capabilities.js';
 import { directCodexCommand } from '../../../src/providers/codex/cli_command.js';
@@ -60,6 +61,8 @@ test('WeChat image download → Cloud consent → CLI stdin/argv → cleanup, on
     WEIXIN_ACCOUNT_ID: 'wxbot', WEIXIN_TOKEN: 'test', WEIXIN_ALLOWED_USERS: 'alice',
   } });
   const plugin = new WeixinPlatformPlugin({ accountStore: store, config });
+  const journal = plugin.openDeliveryJournal();
+  cleanup.push(async () => journal.close());
   const sent: string[] = [];
   t.mock.method(globalThis, 'fetch', async (url: string) => {
     assert.equal(String(url), 'https://cdn.invalid/shot');
@@ -88,8 +91,12 @@ test('WeChat image download → Cloud consent → CLI stdin/argv → cleanup, on
       ],
     });
     assert.ok(event);
-    const response = await runtime.dispatchInboundEvent(event);
+    journal.receive([event], String(order));
+    const [queued] = journal.received();
+    assert.ok(journal.begin(inboundJournalKey(queued)));
+    const response = await runtime.dispatchInboundEvent(queued);
     await response?.completion;
+    journal.finish(inboundJournalKey(queued));
     return sent.at(-1);
   };
   const code = (reply: string) => {

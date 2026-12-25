@@ -43,7 +43,10 @@ function fixtureMcpResult(method: string, released: boolean) {
 // The real app-server only sees an isolated home and a loopback Responses endpoint.
 export async function localCodex(t: TestContext, transport: 'stdio' | 'websocket',
   respond: (request: { input: any[]; extra: string }) => Promise<Action | void> | Action | void,
-  options: { updatePlan?: boolean; mcpTaskReleased?: () => boolean; fileChanges?: boolean } = {}) {
+  options: {
+    updatePlan?: boolean; mcpTaskReleased?: () => boolean; fileChanges?: boolean;
+    audio?: boolean; goals?: boolean; tokenUsage?: boolean; hostPeer?: string;
+  } = {}) {
   const command = directCodexCommand(path.resolve(realCli!), []);
   assert.ok(command);
   const home = mkdtempSync(path.join(os.tmpdir(), 'bridge-local-'));
@@ -102,7 +105,12 @@ export async function localCodex(t: TestContext, transport: 'stdio' | 'websocket
       { type: 'response.created', response: { id, status: 'in_progress', output: [] } },
       ...events,
       { type: 'response.output_item.done', output_index: 0, item },
-      { type: 'response.completed', response: { id, status: 'completed', output: [item] } },
+      { type: 'response.completed', response: { id, status: 'completed', output: [item],
+        ...(options.tokenUsage ? { usage: {
+          input_tokens: 200, input_tokens_details: { cached_tokens: 0 },
+          output_tokens: 100, output_tokens_details: { reasoning_tokens: 10 }, total_tokens: 300,
+        } } : {}),
+      } },
     ]) {
       res.write('event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n');
     }
@@ -113,7 +121,7 @@ export async function localCodex(t: TestContext, transport: 'stdio' | 'websocket
   const address = server.address();
   assert.ok(address && typeof address === 'object');
   const catalog = path.join(codexHome, 'models.json');
-  if (options.fileChanges) {
+  if (options.fileChanges || options.audio) {
     // The fallback catalog for a loopback provider omits apply_patch.
     const instructions = 'Use only the isolated temporary test workspace.';
     writeFileSync(catalog, JSON.stringify({ models: [{
@@ -123,16 +131,18 @@ export async function localCodex(t: TestContext, transport: 'stdio' | 'websocket
       apply_patch_tool_type: 'freeform', truncation_policy: { mode: 'tokens', limit: 10000 },
       supports_parallel_tool_calls: true, supports_reasoning_summaries: false, support_verbosity: false,
       base_instructions: instructions, model_messages: { instructions_template: instructions },
+      ...(options.audio ? { input_modalities: ['text', 'image', 'audio'] } : {}),
       experimental_supported_tools: [],
     }] }));
   }
   writeFileSync(path.join(codexHome, 'config.toml'), [
-    ...(options.fileChanges ? ['model_catalog_json = ' + JSON.stringify(catalog)] : []),
+    ...(options.fileChanges || options.audio ? ['model_catalog_json = ' + JSON.stringify(catalog)] : []),
     'model_provider = "fixture"',
     'model = "gpt-5.4"',
     ...(options.updatePlan ? ['tools.update_plan.enabled = true'] : []),
     '[features]',
     'request_permissions_tool = true',
+    ...(options.goals ? ['goals = true'] : []),
     ...(options.mcpTaskReleased ? [
       'mcp_2026_07_28 = true', '[mcp_servers.progress]', 'required = true',
       'url = "http://127.0.0.1:' + address.port + '/mcp"',
@@ -161,7 +171,11 @@ export async function localCodex(t: TestContext, transport: 'stdio' | 'websocket
   t.diagnostic('app-server ' + client.runningVersion);
   const provider = new OpenAINativeProviderPlugin({ clientFactory: () => client, readAuthState: () => null });
   const runtime = createCodexBridgeRuntime({
+    ...(options.goals ? { codexExperimentalFeaturesManager: {
+      listFeatures: async () => [{ name: 'goals', maturity: 'stable', enabled: true }],
+    } } : {}),
     defaultCwd: cwd, locale: 'en', defaultProviderProfileId: 'openai-default', providerPlugins: [provider],
+    weixinHostLoginPeer: options.hostPeer ?? null,
     providerProfiles: [{
       id: 'openai-default', providerKind: 'openai-native', displayName: 'Test',
       config: { cliBin: command.bin, defaultModel: 'gpt-5.4' }, createdAt: 0, updatedAt: 0,

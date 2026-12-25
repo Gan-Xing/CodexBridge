@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import { resolvePreferredModelFromCatalog } from '../shared/model_selection.js';
-import { CodexAppClient, createStderrLogger, readCodexAccountIdentity } from './app_client.js';
+import { CodexAppClient, createStderrLogger } from './app_client.js';
 import {
   extractCodexTokenIdentity,
   readCodexAuthState,
@@ -9,6 +10,7 @@ import { refreshOpenAITokens } from './oauth_device.js';
 import type { CodexTurnInput } from './app_client.js';
 import { CodexCliReviewRunner } from './review_runner.js';
 import { buildCodexPermissionRuntimeOverrides } from '../../core/permissions_mode.js';
+import { VoiceTargetChanged } from '../../core/weixin_voice.js';
 import { resolveReasoningEffortForProvider } from '../shared/thinking_policy.js';
 import { buildTurnArtifactDeveloperInstructions } from '../../core/turn_artifacts.js';
 import type {
@@ -38,6 +40,9 @@ import type {
   ProviderModelInfo,
   ProviderReviewTarget,
   ProviderUsageReport,
+  ProviderThreadUsage,
+  VoiceInput,
+  VoiceTarget,
 } from '../../types/provider.js';
 
 type CodexClientLike = any;
@@ -73,6 +78,7 @@ export class CodexProviderPlugin {
   clientFactory: any;
 
   clients: Map<string, any>;
+  private readonly clientAccounts = new WeakMap<object, string>();
 
   reviewRunner: any;
 
@@ -158,6 +164,19 @@ export class CodexProviderPlugin {
     return client.readThread(threadId, includeTurns);
   }
 
+  private assertGoalAccount(profile: ProviderProfile, client: object) {
+    const binding = this.clientAccounts.get(client);
+    if (binding && !this.sameAccount(profile, client, binding)) {
+      throw new Error('Codex account changed. Reconnect the local profile.');
+    }
+  }
+
+  private async goalClient(profile: ProviderProfile) {
+    const client = await this.ensureClient(profile);
+    this.assertGoalAccount(profile, client);
+    return client;
+  }
+
   async getThreadGoal({
     providerProfile,
     threadId,
@@ -165,8 +184,17 @@ export class CodexProviderPlugin {
     providerProfile: ProviderProfile;
     threadId: string;
   }): Promise<ProviderThreadGoal | null> {
-    const client = await this.ensureClient(providerProfile);
-    return client.getThreadGoal(threadId);
+    const client = await this.goalClient(providerProfile);
+    const goal = await client.getThreadGoal(threadId);
+    this.assertGoalAccount(providerProfile, client);
+    return goal;
+  }
+
+  async prepareGoalActivation({ providerProfile, threadId, sessionSettings }: {
+    providerProfile: ProviderProfile; threadId: string; sessionSettings: SessionSettings | null;
+  }) {
+    const client = await this.goalClient(providerProfile);
+    return client.prepareGoalActivation(threadId, buildCodexPermissionRuntimeOverrides(sessionSettings));
   }
 
   async setThreadGoal({
@@ -174,19 +202,25 @@ export class CodexProviderPlugin {
     threadId,
     objective = null,
     status = null,
+    origin,
+    tokenBudget,
     suppressAutoTurn = false,
   }: {
     providerProfile: ProviderProfile;
     threadId: string;
     objective?: string | null;
     status?: string | null;
+    origin?: 'user';
+    tokenBudget?: number | null;
     suppressAutoTurn?: boolean;
   }): Promise<ProviderThreadGoal | null> {
-    const client = await this.ensureClient(providerProfile);
+    const client = await this.goalClient(providerProfile);
     return client.setThreadGoal({
       threadId,
       objective,
       status,
+      ...(origin ? { origin } : {}),
+      ...(tokenBudget !== undefined ? { tokenBudget } : {}),
       suppressAutoTurn,
     });
   }
@@ -194,12 +228,14 @@ export class CodexProviderPlugin {
   async clearThreadGoal({
     providerProfile,
     threadId,
+    origin,
   }: {
     providerProfile: ProviderProfile;
     threadId: string;
+    origin?: 'user';
   }): Promise<boolean> {
-    const client = await this.ensureClient(providerProfile);
-    return client.clearThreadGoal(threadId);
+    const client = await this.goalClient(providerProfile);
+    return client.clearThreadGoal(threadId, origin);
   }
 
   async compactThread({
@@ -281,10 +317,11 @@ export class CodexProviderPlugin {
     }
     const client = this.clientFactory(providerProfile);
     this.clients.set(providerProfile.id, client);
+    this.bindClientAccount(client);
     await client.start();
     return {
       connected: client.isConnected(),
-      accountIdentity: readCodexAccountIdentity(),
+      accountIdentity: this.readAuthState()?.identity ?? null,
     };
   }
 
@@ -316,7 +353,40 @@ export class CodexProviderPlugin {
     return true;
   }
 
+  async resolveVoiceTarget(providerProfile: ProviderProfile, requestedModel: string | null): Promise<VoiceTarget | null> {
+    if (!['openai-native', 'codex'].includes(this.kind)) return null;
+    const client = await this.ensureClient(providerProfile);
+    const account = this.accountBinding();
+    const defaultModel = (providerProfile.config as CodexProviderProfileConfig).defaultModel?.trim() || null;
+    const model = resolvePreferredModelFromCatalog({ models: await client.listModels(), requestedModel, defaultModel });
+    const token = (requestedModel?.trim() || defaultModel)?.toLowerCase();
+    if (!model?.model || !model.inputModalities?.includes('audio') || !model.inputModalities.includes('text')
+      || (token && ![model.id, model.model, model.displayName].some(v => v?.trim().toLowerCase() === token))
+      || !this.sameAccount(providerProfile, client, account)) return null;
+    return { client, model: model.model, account };
+  }
+
+  accountBinding() {
+    const state = this.readAuthState();
+    const id = state?.identity;
+    return createHash('sha256').update(JSON.stringify([
+      id?.authMode, id?.accountId, id?.email,
+      !id?.accountId && !id?.email ? state?.raw?.OPENAI_API_KEY ?? state?.tokens?.accessToken : null,
+    ])).digest('hex');
+  }
+
+  private bindClientAccount(client: object) {
+    if (this.clientAccounts.has(client) || !['openai-native', 'codex'].includes(this.kind)) return;
+    this.clientAccounts.set(client, this.accountBinding());
+  }
+
+  private sameAccount(profile: ProviderProfile, client: object, binding: string) {
+    return this.clients.get(profile.id) === client && this.clientAccounts.get(client) === binding
+      && this.accountBinding() === binding;
+  }
+
   async startTurn({
+    voice,
     providerProfile,
     interactive = false,
     bridgeSession,
@@ -328,6 +398,7 @@ export class CodexProviderPlugin {
     onApprovalRequest = null,
   }: {
     providerProfile: ProviderProfile;
+    voice?: VoiceInput;
     bridgeSession: BridgeSession;
     sessionSettings: SessionSettings | null;
     event: InboundTextEvent;
@@ -349,6 +420,20 @@ export class CodexProviderPlugin {
       sessionSettings?.reasoningEffort ?? null,
     );
     const turnInput = buildCodexTurnInput(event, inputText);
+    if (voice) {
+      const verify = async () => {
+        const current = await this.resolveVoiceTarget(providerProfile, sessionSettings?.model ?? null);
+        if (!voice.isCurrent() || !current || current.client !== client || current.client !== voice.client
+          || current.account !== voice.account || current.model !== voice.model || modelInfo?.model !== voice.model
+          || bridgeSession.id !== voice.sessionId || bridgeSession.codexThreadId !== voice.threadId) {
+          throw new VoiceTargetChanged('Voice target changed');
+        }
+      };
+      await verify();
+      const wav = await voice.read();
+      await verify();
+      turnInput.push({ type: 'audio', url: 'data:audio/wav;base64,' + wav.toString('base64') });
+    }
     const developerInstructions = buildDeveloperInstructions(event, interactive);
     const personality = normalizeCodexPersonality(sessionSettings?.personality ?? null);
     const permissionOverrides = buildCodexPermissionRuntimeOverrides(sessionSettings);
@@ -357,6 +442,13 @@ export class CodexProviderPlugin {
       interactive,
       inputText: turnInput[0]?.type === 'text' ? turnInput[0].text : inputText,
       input: turnInput,
+      ...(voice ? { assertInputCurrent: () => {
+        // Reviewer confirmation can await RPCs after decoding. Recheck consent
+        // on the same connection immediately before handing audio to Codex.
+        if (!voice.isCurrent() || !this.sameAccount(providerProfile, client, voice.account)) {
+          throw new VoiceTargetChanged('Voice target changed');
+        }
+      } } : {}),
       cwd: bridgeSession.cwd ?? event.cwd ?? null,
       model: modelInfo?.model ?? null,
       effort,
@@ -472,33 +564,38 @@ export class CodexProviderPlugin {
     return client.listModels();
   }
 
-  async getUsage({
-    providerProfile,
-  }: {
-    providerProfile: ProviderProfile;
-  }): Promise<ProviderUsageReport | null> {
+  async getUsage({ providerProfile }: { providerProfile: ProviderProfile }): Promise<ProviderUsageReport | null> {
+    if (!['openai-native', 'codex'].includes(this.kind)) return null;
+    const binding = this.accountBinding();
     const client = await this.ensureClient(providerProfile);
-    let report = null;
-    if (typeof client.readUsage === 'function') {
-      try {
-        report = await client.readUsage();
-      } catch {
-        report = null;
-      }
-    }
-    const identity = readCodexAccountIdentity();
-    if (!report && !identity) {
-      return null;
-    }
+    if (!this.sameAccount(providerProfile, client, binding) || !client.readUsage) return null;
+    const report = await client.readUsage();
+    if (!report || !this.sameAccount(providerProfile, client, binding)) return null;
+    // Never combine this client's quota with a different global auth.json.
+    const identity = this.readAuthState()?.identity;
+    if ((report.accountId && identity?.accountId && report.accountId !== identity.accountId)
+      || (report.email && identity?.email && report.email.toLowerCase() !== identity.email.toLowerCase())) return null;
     return {
-      provider: report?.provider ?? 'codex',
-      accountId: report?.accountId ?? identity?.accountId ?? null,
-      userId: report?.userId ?? null,
-      email: report?.email ?? identity?.email ?? null,
-      plan: report?.plan ?? null,
-      buckets: Array.isArray(report?.buckets) ? report.buckets : [],
-      credits: report?.credits ?? null,
+      provider: report.provider ?? 'codex',
+      accountId: report.accountId ?? identity?.accountId ?? null,
+      userId: report.userId ?? null,
+      email: report.email ?? identity?.email ?? null,
+      plan: report.plan ?? identity?.plan ?? null,
+      buckets: Array.isArray(report.buckets) ? report.buckets : [],
+      credits: report.credits ?? null,
     };
+  }
+
+  async getThreadUsage({ providerProfile, threadId }: {
+    providerProfile: ProviderProfile; threadId: string;
+  }): Promise<ProviderThreadUsage | null> {
+    if (!['openai-native', 'codex'].includes(this.kind) || !threadId?.trim()) return null;
+    const binding = this.accountBinding();
+    const client = await this.ensureClient(providerProfile);
+    if (!this.sameAccount(providerProfile, client, binding) || !client.readThreadUsage) return null;
+    const usage = await client.readThreadUsage(threadId);
+    if (!this.sameAccount(providerProfile, client, binding) || usage?.threadId !== threadId) return null;
+    return usage;
   }
 
   async listSkills({
@@ -690,6 +787,7 @@ export class CodexProviderPlugin {
       client = this.clientFactory(providerProfile as CodexProviderProfile);
       this.clients.set(providerProfile.id, client);
     }
+    this.bindClientAccount(client);
     await client.start();
     return client;
   }
