@@ -10,14 +10,20 @@ import { WeixinAccountStore } from '../../../src/platforms/weixin/account_store.
 import { loadWeixinConfig } from '../../../src/platforms/weixin/config.js';
 import { WeixinPoller } from '../../../src/platforms/weixin/poller.js';
 
-function setup(t) {
+function setup(t, { openJournal = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-delivery-'));
   const rootDir = path.join(root, 'accounts');
   const accountStore = new WeixinAccountStore({ rootDir });
   const config = loadWeixinConfig({ env: { WEIXIN_ACCOUNT_ID: 'test' }, accountStore, stateDir: root });
   const plugin = new WeixinPlatformPlugin({ accountStore, config, chunkIntervalMs: 0 });
-  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
-  return { plugin, rootDir };
+  const journal = openJournal ? plugin.openDeliveryJournal() : null;
+  t.after(() => {
+    // Node runs after hooks in registration order. Windows requires the
+    // SQLite handle to be closed before removing its directory.
+    journal?.close();
+    fs.rmSync(root, { force: true, recursive: true });
+  });
+  return { plugin, rootDir, journal };
 }
 
 test('iLink preserves adjacent 64-bit message IDs including outbound receipts', () => {
@@ -173,9 +179,7 @@ test('pruning completed deliveries preserves the highest issued confirmation num
 });
 
 test('expired or interrupted questions cannot reappear after late delivery, recovery or a retry', t => {
-  const { rootDir } = setup(t);
-  const store = new WeixinDeliveryJournal(rootDir, 'test');
-  t.after(() => store.close());
+  const { journal: store } = setup(t, { openJournal: true });
   const first = store.enqueue('task', 'question:a', 'dm', ['first', 'second']);
   const late = store.read(first);
   store.save(late, 'sending');
@@ -197,9 +201,7 @@ test('expired or interrupted questions cannot reappear after late delivery, reco
 });
 
 test('a question that expires while waiting for the WeChat send gate is dropped before network I/O', async t => {
-  const { plugin } = setup(t);
-  const journal = plugin.openDeliveryJournal();
-  t.after(() => journal.close());
+  const { plugin, journal } = setup(t, { openJournal: true });
   const sends: string[] = [];
   plugin.client = { async sendMessage({ text }) {
     sends.push(text);
@@ -220,9 +222,7 @@ test('a question that expires while waiting for the WeChat send gate is dropped 
 
 test('a rate-limited WeChat question can be resolved while its final reply is delivered exactly once', async t => {
   const { WeixinBridgeRuntime } = await import('../../../src/runtime/weixin_bridge_runtime.js');
-  const { plugin } = setup(t);
-  const journal = plugin.openDeliveryJournal();
-  t.after(() => journal.close());
+  const { plugin, journal } = setup(t, { openJournal: true });
   const event = { platform: 'weixin', externalScopeId: 'u', text: 'work', metadata: { weixinDeliveryKey: 'limited' } };
   const sends: string[] = [];
   const prompt = new AbortController();
