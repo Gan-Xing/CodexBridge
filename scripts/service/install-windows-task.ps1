@@ -72,7 +72,8 @@ function Resolve-ServiceAppData([string]$ResolvedHomeDir) {
   return Join-Path $ResolvedHomeDir "AppData\Roaming"
 }
 
-$NodeBin = Find-CommandPath @("node.exe", "node")
+$NodeBin = $env:NODE_EXE
+if (-not $NodeBin) { $NodeBin = Find-CommandPath @("node.exe", "node") }
 if (-not $NodeBin) {
   throw "node was not found in PATH"
 }
@@ -85,7 +86,8 @@ if (-not $EnvFile) {
   $EnvFile = Join-Path (Resolve-ServiceAppData $HomeDir) "codexbridge\weixin.service.env"
 }
 
-$CodexBin = Find-CommandPath @("codex.exe", "codex.cmd", "codex.bat", "codex")
+$CodexBin = $env:CODEX_REAL_BIN
+if (-not $CodexBin) { $CodexBin = Find-CommandPath @("codex.exe", "codex.cmd", "codex.bat", "codex") }
 $ConfigDir = Split-Path -Parent $EnvFile
 $LogDir = Join-Path $StateDir "logs"
 $StdoutLog = Join-Path $LogDir "weixin-bridge.out.log"
