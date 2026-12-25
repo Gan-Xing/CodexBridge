@@ -208,6 +208,14 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
     for (const id of this.journal?.due() ?? []) await this.deliverStoredReply(id);
   }
 
+  async resumePendingNotifications(scope?: string) {
+    for (const id of this.journal?.dueNotifications(scope) ?? []) {
+      if (!this.running) break;
+      // Another drain (timer or fresh DM) may have finished this row while we awaited earlier IDs.
+      if (this.journal.isNotificationDue(id)) await this.deliverStoredReply(id);
+    }
+  }
+
   private deliverStoredReply(id: number) {
     const active = this.activeDeliveries.get(id);
     if (active) return active;
@@ -222,6 +230,15 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       if (chunk.state === 'sent') continue;
       if (chunk.state !== 'pending') return { success: false, error: this.i18n.t('weixin.delivery.uncertain') };
       const token = getStoredContextToken(this.config.accountsDir, this.config.accountId, reply.scope);
+      if (reply.notification && !this.isScopeAllowed({ chatType: 'dm', externalScopeId: reply.scope })) {
+        for (const part of reply.chunks) part.text = '';
+        this.journal.save(reply, 'failed');
+        return { success: false, error: 'DM delivery disabled' };
+      }
+      if (reply.notification && !token) {
+        this.journal.save(reply, 'waiting');
+        return { success: false, error: 'Waiting for a fresh DM' };
+      }
       if (!this.client || isSessionPaused(this.config.accountId)) {
         this.journal.save(reply, 'pending', 60_000);
         return { success: false, error: this.i18n.t('weixin.delivery.offline'), errorCode: SESSION_EXPIRED_ERRCODE };
@@ -235,7 +252,20 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       const result = await this.sendDeliveryWithRetry({ externalScopeId: reply.scope, delivery, maxAttempts: 1, requireReceipt: true });
       if (!result.success) {
         chunk.state = result.uncertain ? 'unknown' : 'pending';
-        this.journal.save(reply, chunk.state, 60_000);
+        if (reply.notification && !result.uncertain && result.errorCode === -2) {
+          const current = getStoredContextToken(this.config.accountsDir, this.config.accountId, reply.scope);
+          this.journal.save(reply, current && current !== token ? 'pending' : 'waiting');
+        } else if (reply.notification && !result.uncertain && result.errorCode !== SESSION_EXPIRED_ERRCODE) {
+          chunk.rejections = (chunk.rejections ?? 0) + 1;
+          if (chunk.rejections >= 3) {
+            for (const part of reply.chunks) part.text = '';
+            this.journal.save(reply, 'failed');
+          } else {
+            this.journal.save(reply, 'pending', 60_000);
+          }
+        } else {
+          this.journal.save(reply, chunk.state, 60_000);
+        }
         return result;
       }
       chunk.state = 'sent';
@@ -306,10 +336,8 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
     }
     const contextToken = stringValue(payload.context_token);
     if (contextToken) {
-      setStoredContextToken(this.config.accountsDir, this.config.accountId, senderId, contextToken);
-      if (scope.externalScopeId !== senderId) {
-        setStoredContextToken(this.config.accountsDir, this.config.accountId, scope.externalScopeId, contextToken);
-      }
+      // A group token must never replace the sender's private reply context.
+      setStoredContextToken(this.config.accountsDir, this.config.accountId, scope.externalScopeId, contextToken);
     }
     this.onActivity?.({ kind: 'inbound', messageId: stringValue(payload.message_id) });
     debugWeixin('accept_message', {

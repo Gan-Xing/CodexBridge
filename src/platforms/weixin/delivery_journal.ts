@@ -1,7 +1,8 @@
 import { createI18n } from '../../i18n/index.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { chmodSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
+import { weixinDirectMessageSender } from './direct_message.js';
 import { DatabaseSync } from 'node:sqlite';
 import type { InboundTextEvent } from '../../types/platform.js';
 
@@ -10,11 +11,13 @@ export interface TextChunk {
   text: string;
   state: 'pending' | 'sending' | 'unknown' | 'sent';
   receipt?: string;
+  rejections?: number;
 }
 
 interface Reply {
   id: number;
   scope: string;
+  notification: boolean;
   chunks: TextChunk[];
 }
 
@@ -30,11 +33,14 @@ export class WeixinDeliveryJournal {
   constructor(accountsDir: string, accountId: string) {
     const dir = path.resolve(accountsDir, '..', 'deliveries', createHash('sha256').update(accountId).digest('hex'));
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(path.join(dir, 'journal.sqlite'));
+    const file = path.join(dir, 'journal.sqlite');
+    this.db = new DatabaseSync(file);
+    if (process.platform !== 'win32') chmodSync(file, 0o600);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = FULL;
       PRAGMA busy_timeout = 5000;
+      CREATE TABLE IF NOT EXISTS notification_peers (scope TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS inbound (
         key TEXT PRIMARY KEY, scope TEXT NOT NULL, event TEXT, state TEXT NOT NULL,
         updated INTEGER NOT NULL
@@ -66,25 +72,34 @@ export class WeixinDeliveryJournal {
     if (now - this.lastPrunedAt < 86400_000) return;
     const cutoff = now - 30 * 86400_000;
     // The highest row keeps SQLite's next reply number monotonic even when all old replies expire.
-    this.db.prepare("DELETE FROM replies WHERE state='sent' AND updated < ? AND id < (SELECT MAX(id) FROM replies)").run(cutoff);
+    this.db.prepare("DELETE FROM replies WHERE state IN ('sent','failed') AND updated < ? AND id < (SELECT MAX(id) FROM replies)").run(cutoff);
     this.db.prepare("DELETE FROM inbound WHERE state='done' AND updated < ? AND key NOT IN (SELECT inbound_key FROM replies)").run(cutoff);
     this.lastPrunedAt = now;
   }
 
   receive(events: InboundTextEvent[], cursor: string | null) {
     this.prune(Date.now());
-    if (!events.length) return;
+    const refreshed = new Set<string>();
+    if (!events.length) return refreshed;
     const add = this.db.prepare("INSERT OR IGNORE INTO inbound VALUES (?, ?, ?, 'received', ?)");
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const [index, event] of events.entries()) {
-        const weixin = event.metadata?.weixin as { messageId?: string } | undefined;
+        const weixin = event.metadata?.weixin as { messageId?: string; contextTokenPresent?: boolean } | undefined;
         const identity = weixin?.messageId ? ['id', weixin.messageId] : ['batch', cursor, index, event.text];
         const key = createHash('sha256').update(JSON.stringify([event.externalScopeId, identity])).digest('hex');
         const stored = { ...event, metadata: { ...event.metadata, weixinDeliveryKey: key } };
-        add.run(key, event.externalScopeId, JSON.stringify(stored), Date.now());
+        const inserted = add.run(key, event.externalScopeId, JSON.stringify(stored), Date.now());
+        const peer = weixinDirectMessageSender(stored);
+        if (inserted.changes && peer && weixin?.contextTokenPresent) {
+          this.db.prepare('INSERT OR IGNORE INTO notification_peers VALUES (?)').run(peer);
+          const resumed = this.db.prepare(`UPDATE replies SET state='pending', next_attempt=0, updated=?
+            WHERE scope=? AND part='notify' AND state='waiting'`).run(Date.now(), peer);
+          if (resumed.changes) refreshed.add(peer);
+        }
       }
       this.db.exec('COMMIT');
+      return refreshed;
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
@@ -119,8 +134,35 @@ export class WeixinDeliveryJournal {
     return Number(this.db.prepare('SELECT id FROM replies WHERE inbound_key=? AND part=?').get(key, part).id);
   }
 
+  notificationPeers(): string[] {
+    return this.db.prepare('SELECT scope FROM notification_peers ORDER BY scope').all().map(row => String(row.scope));
+  }
+
+  enqueueNotification(scope: string, texts: string[]): number {
+    if (!texts.length || !this.notificationPeers().includes(scope)) throw new Error('Unknown DM or empty notification.');
+    return this.enqueue('notify:' + randomUUID(), 'notify', scope, texts);
+  }
+
+  outbox(scope?: string) {
+    return this.db.prepare(`SELECT id, scope, state, updated FROM replies WHERE part='notify'
+      AND (? IS NULL OR scope=?) ORDER BY id DESC LIMIT 100`).all(scope ?? null, scope ?? null)
+      .map(row => ({ id: Number(row.id), scope: String(row.scope),
+        state: row.state === 'sent' ? 'delivered' : String(row.state), updatedAt: new Date(Number(row.updated)).toISOString() }));
+  }
+
+  isNotificationDue(id: number): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM replies WHERE id=? AND part='notify'
+      AND state='pending' AND next_attempt <= ?`).get(id, Date.now()));
+  }
+
+  dueNotifications(scope?: string) {
+    return this.db.prepare(`SELECT id FROM replies WHERE part='notify' AND state='pending'
+      AND next_attempt <= ? AND (? IS NULL OR scope=?) ORDER BY id LIMIT 32`)
+      .all(Date.now(), scope ?? null, scope ?? null).map(row => Number(row.id));
+  }
+
   due(): number[] {
-    return this.db.prepare("SELECT id FROM replies WHERE state='pending' AND next_attempt <= ? ORDER BY id LIMIT 32")
+    return this.db.prepare("SELECT id FROM replies WHERE part!='notify' AND state='pending' AND next_attempt <= ? ORDER BY id LIMIT 32")
       .all(Date.now()).map(row => Number(row.id));
   }
 
@@ -134,7 +176,7 @@ export class WeixinDeliveryJournal {
   }
 
   status(scope: string, i18n = createI18n()): string {
-    const pending = this.db.prepare("SELECT id, state, chunks, updated FROM replies WHERE scope=? AND state!='sent' ORDER BY id LIMIT 20").all(scope);
+    const pending = this.db.prepare("SELECT id, state, chunks, updated FROM replies WHERE scope=? AND state NOT IN ('sent','failed') ORDER BY id LIMIT 20").all(scope);
     const interrupted = this.db.prepare(`SELECT key, updated, state FROM inbound WHERE scope=? AND state IN ('interrupted','media_interrupted') ORDER BY updated DESC LIMIT 10`).all(scope);
     const lines = pending.map(row => {
       const chunks: TextChunk[] = JSON.parse(String(row.chunks));
@@ -172,5 +214,5 @@ export class WeixinDeliveryJournal {
 }
 
 function decodeReply(row: Record<string, unknown>): Reply {
-  return { id: Number(row.id), scope: String(row.scope), chunks: JSON.parse(String(row.chunks)) };
+  return { id: Number(row.id), notification: row.part === 'notify', scope: String(row.scope), chunks: JSON.parse(String(row.chunks)) };
 }

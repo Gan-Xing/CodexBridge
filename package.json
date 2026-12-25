@@ -33,6 +33,8 @@
     "codex-provider:test": "tsx --test packages/codex-provider-relay/test/*.test.ts",
     "codex-provider:typecheck": "tsc -p packages/codex-provider-relay/tsconfig.json --noEmit",
     "weixin:login": "tsx src/cli.ts weixin login",
+    "weixin:notify": "tsx src/cli.ts weixin notify",
+    "weixin:outbox": "tsx src/cli.ts weixin outbox",
     "weixin:status": "tsx src/cli.ts weixin status",
     "weixin:clear-context": "tsx src/cli.ts weixin clear-context",
     "weixin:serve": "tsx src/cli.ts weixin serve",

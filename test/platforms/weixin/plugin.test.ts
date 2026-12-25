@@ -274,7 +274,7 @@ test('WeixinPlatformPlugin normalizes inbound group text and persists context to
   assert.equal(event?.externalScopeId, 'wxid_group');
   assert.equal(event?.text, 'group hello');
   assert.equal(accountStore.getContextToken('bot-account', 'wxid_group'), 'ctx-group');
-  assert.equal(accountStore.getContextToken('bot-account', 'wxid_sender'), 'ctx-group');
+  assert.equal(accountStore.getContextToken('bot-account', 'wxid_sender'), null);
 });
 
 test('WeixinPlatformPlugin enforces DM allowlist when configured', async () => {

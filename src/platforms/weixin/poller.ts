@@ -13,6 +13,7 @@ interface EventOutcome {
 
 interface WeixinPollerPlugin {
   openDeliveryJournal?: () => WeixinDeliveryJournal;
+  resumePendingNotifications?: (scope?: string) => Promise<void>;
   resumePendingReplies?: () => Promise<void>;
   loadSyncCursor?: () => string | null;
   pollOnce(params: { syncCursor: string | null }): Promise<{ syncCursor?: string | null; events?: unknown[] }>;
@@ -49,11 +50,25 @@ export class WeixinPoller {
   nextSyncCursor: string | null;
   journal?: WeixinDeliveryJournal;
 
+  private timer?: ReturnType<typeof setInterval>;
+  private notifications?: Promise<void>;
+
+  private tickNotifications() {
+    if (!this.running || this.notifications || !this.plugin.resumePendingNotifications) return;
+    this.notifications = this.plugin.resumePendingNotifications().catch(this.onError)
+      .finally(() => { this.notifications = undefined; });
+  }
+
   async start() {
     this.running = true;
     this.nextSyncCursor = this.plugin.loadSyncCursor?.() ?? null;
     this.journal = this.plugin.openDeliveryJournal?.();
     this.journal?.recover();
+    if (this.plugin.resumePendingNotifications) {
+      this.timer = setInterval(() => this.tickNotifications(), 2000);
+      this.timer.unref();
+      this.tickNotifications();
+    }
     let initial = Boolean(this.journal);
     const background = new Set<Promise<void>>();
     let recovery: Promise<void> | null = null;
@@ -64,7 +79,8 @@ export class WeixinPoller {
           : await this.plugin.pollOnce({ syncCursor: this.nextSyncCursor });
         initial = false;
         const events = collapseRestartEvents(result?.events ?? []);
-        this.journal?.receive(events as InboundTextEvent[], this.nextSyncCursor);
+        const refreshed = this.journal?.receive(events as InboundTextEvent[], this.nextSyncCursor);
+        for (const scope of refreshed ?? []) await this.plugin.resumePendingNotifications?.(scope);
         const cursor = result?.syncCursor ?? this.nextSyncCursor;
         if (this.journal) {
           await this.plugin.commitSyncCursor?.(cursor);
@@ -89,9 +105,11 @@ export class WeixinPoller {
     }
     await Promise.allSettled(background);
     await recovery;
+    await this.notifications;
   }
 
   stop() {
+    clearInterval(this.timer);
     this.running = false;
   }
 

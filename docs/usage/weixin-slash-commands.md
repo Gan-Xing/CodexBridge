@@ -233,6 +233,23 @@ Show pending text replies and interrupted requests for this WeChat conversation.
 
 While a reply is generated, WeChat shows the typing indicator. Check the visible reply before requesting a resend. If a request was interrupted during execution, check its effects before sending it again.
 
+### Local notifications
+
+Use these commands on the bridge host. Restart the updated service and send a DM to the bot first. Run the CLI as the same OS user, with the same state directory and bot account as the service.
+
+```bash
+npm run weixin:outbox
+npm run weixin:notify -- --scope <DM_ID> --title "Build" --text "Tests passed"
+npm run weixin:notify -- --scope <DM_ID> --file ./report.txt
+npm run weixin:outbox -- --account <BOT_ID> --state-dir /path/to/state --scope <DM_ID>
+```
+
+- Replace the placeholders with the values from your installation. `outbox` lists known DM identifiers and the last 100 notification records without message bodies. Treat the output as private. Use `--account` when switching bots. The CLI accepts `--state-dir` or `CODEXBRIDGE_STATE_DIR`.
+- Only DMs seen with a context token after upgrading are eligible. Group messages cannot register a recipient. Omit `--scope` only when the sole known DM is the QR scanner or the sole allowlisted user. The running service rechecks its DM policy before sending.
+- Use either `--text` or a regular UTF-8 `--file` (up to 16 KiB). The title and body together may contain up to 4000 Unicode code points. Slash commands inside notifications are sent as text. Prefer a private file for sensitive content because command arguments may appear in process listings.
+- The CLI writes to the account's existing SQLite journal. It does not start another bot, take the service lock or open a network listener. A successful enqueue returns an ID and `pending`. The running service checks every two seconds, even during long polls. If it is stopped, queued work resumes on startup. Keep the state directory private.
+- `delivered` means the chunks were acknowledged or manually confirmed. Missing context or an explicit -2 puts a notification in `waiting` until a fresh DM. Session expiry requires reauthorization. Other explicit rejections retry after a minute and stop at three attempts. Disallowed recipients and exhausted retries become `failed`. An uncertain receipt becomes `unknown`. Check the chat and use `/delivery confirm <id>` or `/delivery resend <id>` there. Sending a new notify command creates a separate request.
+
 ### `/cloud`
 
 From a WeChat DM accepted by the bot, send `/lg -c` and complete device sign-in with the Codex account you want to use. The bridge can reuse its host Codex login in the original QR scanner’s DM when the operator has explicitly granted that WeChat ID shared access. Each other user, including a scanner without this grant, signs in independently. Send `/lg -c -s` to check the active account for your DM.
