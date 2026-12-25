@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
 import { WeixinAccountStore } from './platforms/weixin/account_store.js';
-import { WEIXIN_DEFAULT_BASE_URL, defaultCodexBridgeStateDir } from './platforms/weixin/config.js';
+import { WEIXIN_DEFAULT_BASE_URL, defaultCodexBridgeStateDir, loadWeixinConfig } from './platforms/weixin/config.js';
 import { WeixinPlatformPlugin } from './platforms/weixin/plugin.js';
 import { DEFAULT_ILINK_BOT_TYPE, officialQrLogin } from './platforms/weixin/official/login.js';
 import { clearContextTokensForAccount } from './platforms/weixin/official/context_tokens.js';
@@ -97,23 +97,14 @@ async function main(argv: string[] = process.argv.slice(2)) {
   if (group === 'weixin' && command === 'login') {
     return runWeixinLogin(args);
   }
-  if (group === 'weixin' && command === 'status') {
-    const { stateDir } = parseWeixinServeArgs(args);
-    const directory = path.resolve(stateDir ?? defaultCodexBridgeStateDir());
-    const health = readHealthSnapshot(directory);
-    const lock = readServeLock(path.join(directory, 'runtime', 'weixin-serve.lock'));
-    const running = Boolean(lock && isProcessAlive(lock.pid));
-    const current = running && health?.pid === lock?.pid;
-    const heartbeatAgeMs = current ? Date.now() - Date.parse(health.updatedAt) : null;
-    const status = !running ? 'stopped' : !current ? 'starting' : heartbeatAgeMs > 120_000 ? 'stale' : 'running';
-    process.stdout.write(JSON.stringify({ service: status, heartbeatAgeMs, health }, null, 2) + '\n');
-    return;
-  }
   if (group === 'weixin' && command === 'serve') {
     return runWeixinServe(args);
   }
   if (group === 'weixin' && command === 'clear-context') {
     return runWeixinClearContext(args);
+  }
+  if (group === 'weixin' && command === 'status') {
+    return runWeixinStatus(args);
   }
   if (group === 'codex' && command === 'cleanup-internal-threads') {
     return runCodexCleanupInternalThreads(args);
@@ -213,6 +204,22 @@ async function runWeixinClearContext(args: string[]) {
   process.stdout.write(`${i18n.t('cli.clearContext.account', { value: accountId })}\n`);
 }
 
+function runWeixinStatus(args: string[]) {
+  const { stateDir } = parseWeixinStatusArgs(args);
+  const directory = path.resolve(stateDir ?? defaultCodexBridgeStateDir());
+  const health = readHealthSnapshot(directory);
+  const lock = readServeLock(path.join(directory, 'runtime', 'weixin-serve.lock'));
+  const running = Boolean(lock && isProcessAlive(lock.pid));
+  const current = running && health?.pid === lock?.pid;
+  const heartbeatAgeMs = current ? Date.now() - Date.parse(health.updatedAt) : null;
+  const status = !running ? 'stopped' : !current ? 'starting' : heartbeatAgeMs > 120_000 ? 'stale' : 'running';
+  const accountStore = new WeixinAccountStore({ rootDir: path.join(directory, 'weixin', 'accounts') });
+  const config = loadWeixinConfig({ stateDir: directory, accountStore });
+  const account = { activeAccountId: accountStore.getActiveAccount(), configuredAccountId: config.accountId,
+    savedAccountIds: accountStore.listAccounts() };
+  process.stdout.write(JSON.stringify({ service: status, heartbeatAgeMs, health, account }, null, 2) + '\n');
+}
+
 async function runWeixinServe(args: string[]) {
   const i18n = createI18n();
   const options = parseWeixinServeArgs(args);
@@ -228,6 +235,7 @@ async function runWeixinServe(args: string[]) {
   const providers = [new OpenAINativeProviderPlugin(), new OpenAICompatibleProviderPlugin()];
   const platformPlugin = new WeixinPlatformPlugin({
     accountStore,
+    config: loadWeixinConfig({ stateDir, accountStore }),
     beforePoll: () => health?.beforePoll(),
     onActivity: event => health?.record(event),
   });
@@ -600,6 +608,17 @@ function parseWeixinLoginArgs(args: string[]): WeixinLoginArgs {
       }
       index += 1;
       continue;
+    }
+  }
+  return options;
+}
+
+function parseWeixinStatusArgs(args: string[]) {
+  const options: { stateDir: string | null } = { stateDir: null };
+  for (let index = 0; index < args.length; index += 1) {
+    if (args[index] === '--state-dir' && args[index + 1]) {
+      options.stateDir = args[index + 1] ?? null;
+      index += 1;
     }
   }
   return options;
@@ -1019,9 +1038,9 @@ function printUsage() {
   process.stdout.write([
     createI18n().t('cli.usage.title'),
     createI18n().t('cli.usage.login'),
+    createI18n().t('cli.usage.status'),
     createI18n().t('cli.usage.clearContext'),
     createI18n().t('cli.usage.serve'),
-    '  node --import tsx src/cli.ts weixin status [--state-dir DIR]',
     createI18n().t('cli.usage.cleanupInternalThreads'),
     createI18n().t('cli.usage.nativeApiServe'),
   ].join('\n'));
@@ -1186,6 +1205,7 @@ export {
   resolveEmbeddedCodexNativeApiOptions,
   parseWeixinClearContextArgs,
   parseWeixinLoginArgs,
+  parseWeixinStatusArgs,
   parseWeixinServeArgs,
   readPendingRestartNotifications,
   resolveClearContextAccountId,
