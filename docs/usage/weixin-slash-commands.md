@@ -227,6 +227,18 @@ Examples:
 /st
 ```
 
+### `/usage` and `/us`
+
+Use `/us` in a local DM. If you have a Cloud thread selected, return to the local thread with `/o -l`.
+
+| Section | How to read it |
+| --- | --- |
+| Local account quota | The host DM authorized for local login can see the account and the reported 5-hour or weekly limits. Reset times appear only when supplied. Other DMs cannot see the host identity or quota through `/us` or `/st`. |
+| Thread usage | Only the selected thread is queried. Credits and estimated USD describe the same estimate. Native USD is shown separately when reported. Do not add these amounts together. |
+| Goal budget | Codex reports tokens used, the total limit and elapsed time when available. The remaining count stops at zero even if the last turn used more. |
+
+If billing is unavailable, the bridge can show the latest cumulative token count reported for the thread on this connection. The local count expires on disconnect or account change. Missing prices and reset times stay unavailable. An account-wide total is never substituted for a thread estimate. If you switch accounts during a request, check the selection and send `/us` again.
+
 ### `/delivery`
 
 Show pending text replies and interrupted requests for this WeChat conversation. The bridge records incoming message IDs before advancing the poll cursor. After a restart it resumes unsent text chunks and skips chunks already acknowledged by WeChat.

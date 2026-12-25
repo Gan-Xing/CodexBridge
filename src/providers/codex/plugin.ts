@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { resolvePreferredModelFromCatalog } from '../shared/model_selection.js';
-import { CodexAppClient, createStderrLogger, readCodexAccountIdentity } from './app_client.js';
+import { CodexAppClient, createStderrLogger } from './app_client.js';
 import {
   extractCodexTokenIdentity,
   readCodexAuthState,
@@ -40,6 +40,7 @@ import type {
   ProviderModelInfo,
   ProviderReviewTarget,
   ProviderUsageReport,
+  ProviderThreadUsage,
   VoiceInput,
   VoiceTarget,
 } from '../../types/provider.js';
@@ -77,6 +78,7 @@ export class CodexProviderPlugin {
   clientFactory: any;
 
   clients: Map<string, any>;
+  private readonly clientAccounts = new WeakMap<object, string>();
 
   reviewRunner: any;
 
@@ -300,10 +302,11 @@ export class CodexProviderPlugin {
     }
     const client = this.clientFactory(providerProfile);
     this.clients.set(providerProfile.id, client);
+    this.bindClientAccount(client);
     await client.start();
     return {
       connected: client.isConnected(),
-      accountIdentity: readCodexAccountIdentity(),
+      accountIdentity: this.readAuthState()?.identity ?? null,
     };
   }
 
@@ -355,6 +358,16 @@ export class CodexProviderPlugin {
       id?.authMode, id?.accountId, id?.email,
       !id?.accountId && !id?.email ? state?.raw?.OPENAI_API_KEY ?? state?.tokens?.accessToken : null,
     ])).digest('hex');
+  }
+
+  private bindClientAccount(client: object) {
+    if (this.clientAccounts.has(client) || !['openai-native', 'codex'].includes(this.kind)) return;
+    this.clientAccounts.set(client, this.accountBinding());
+  }
+
+  private sameAccount(profile: ProviderProfile, client: object, binding: string) {
+    return this.clients.get(profile.id) === client && this.clientAccounts.get(client) === binding
+      && this.accountBinding() === binding;
   }
 
   async startTurn({
@@ -529,35 +542,39 @@ export class CodexProviderPlugin {
     return client.listModels();
   }
 
-  async getUsage({
-    providerProfile,
-  }: {
-    providerProfile: ProviderProfile;
-  }): Promise<ProviderUsageReport | null> {
+  async getUsage({ providerProfile }: { providerProfile: ProviderProfile }): Promise<ProviderUsageReport | null> {
+    if (!['openai-native', 'codex'].includes(this.kind)) return null;
+    const binding = this.accountBinding();
     const client = await this.ensureClient(providerProfile);
-    let report = null;
-    if (typeof client.readUsage === 'function') {
-      try {
-        report = await client.readUsage();
-      } catch {
-        report = null;
-      }
-    }
-    const identity = readCodexAccountIdentity();
-    if (!report && !identity) {
-      return null;
-    }
+    if (!this.sameAccount(providerProfile, client, binding) || !client.readUsage) return null;
+    const report = await client.readUsage();
+    if (!report || !this.sameAccount(providerProfile, client, binding)) return null;
+    // Never combine this client's quota with a different global auth.json.
+    const identity = this.readAuthState()?.identity;
+    if ((report.accountId && identity?.accountId && report.accountId !== identity.accountId)
+      || (report.email && identity?.email && report.email.toLowerCase() !== identity.email.toLowerCase())) return null;
     return {
-      provider: report?.provider ?? 'codex',
-      accountId: report?.accountId ?? identity?.accountId ?? null,
-      userId: report?.userId ?? null,
-      email: report?.email ?? identity?.email ?? null,
-      plan: report?.plan ?? null,
-      buckets: Array.isArray(report?.buckets) ? report.buckets : [],
-      credits: report?.credits ?? null,
+      provider: report.provider ?? 'codex',
+      accountId: report.accountId ?? identity?.accountId ?? null,
+      userId: report.userId ?? null,
+      email: report.email ?? identity?.email ?? null,
+      plan: report.plan ?? identity?.plan ?? null,
+      buckets: Array.isArray(report.buckets) ? report.buckets : [],
+      credits: report.credits ?? null,
     };
   }
 
+  async getThreadUsage({ providerProfile, threadId }: {
+    providerProfile: ProviderProfile; threadId: string;
+  }): Promise<ProviderThreadUsage | null> {
+    if (!['openai-native', 'codex'].includes(this.kind) || !threadId?.trim()) return null;
+    const binding = this.accountBinding();
+    const client = await this.ensureClient(providerProfile);
+    if (!this.sameAccount(providerProfile, client, binding) || !client.readThreadUsage) return null;
+    const usage = await client.readThreadUsage(threadId);
+    if (!this.sameAccount(providerProfile, client, binding) || usage?.threadId !== threadId) return null;
+    return usage;
+  }
   async listSkills({
     providerProfile,
     cwd = null,
@@ -747,6 +764,7 @@ export class CodexProviderPlugin {
       client = this.clientFactory(providerProfile as CodexProviderProfile);
       this.clients.set(providerProfile.id, client);
     }
+    this.bindClientAccount(client);
     await client.start();
     return client;
   }

@@ -10,6 +10,7 @@ import { answerTurnQuestion, renderTurnQuestions } from './turn_questions.js';
 import { WeixinVoiceRequests, restoreVoiceText, voiceKind, VoiceTargetChanged } from './weixin_voice.js';
 import { goalBudget, goalIntent, goalStateKey, isCount, type GoalIntent } from './thread_goals.js';
 import { WeixinGoalMonitor } from './weixin_goal_monitor.js';
+import { readOptional, renderThreadUsage, selectUsageWindows } from './usage.js';
 import type { WeixinDeliveryJournal } from '../platforms/weixin/delivery_journal.js';
 import type { VoiceInput } from '../types/provider.js';
 import type { ActiveTurnRegistry } from './active_turn_registry.js';
@@ -1534,10 +1535,10 @@ export class BridgeCoordinator {
     const providerProfile = session
       ? this.requireProviderProfile(session.providerProfileId)
       : this.resolveScopeProviderProfile(scopeRef);
-    const usageReport = await this.resolveProviderUsage(providerProfile);
     const settings = session ? this.bridgeSessions.getSessionSettings(session.id) : null;
     const instructionsSnapshot = await this.codexInstructionsManager.readInstructions();
     const modelValue = await this.resolveStatusModelValue(providerProfile, settings);
+    const usageReport = this.canReadAccountUsage(event) ? await this.resolveProviderUsage(providerProfile) : null;
     const lastArtifactDelivery = resolveStoredArtifactDelivery(settings);
     if (!session) {
       const lines = [
@@ -1610,20 +1611,55 @@ export class BridgeCoordinator {
     return messageResponse(lines, buildSessionMeta(session));
   }
 
-  async handleUsageCommand(event) {
+  private canReadAccountUsage(event: InboundTextEvent) {
+    if (event.metadata?.codexbridge) return false;
+    if (event.platform !== 'weixin' || (!event.metadata?.weixin && !this.goalMonitor)) return true;
+    return Boolean(this.weixinHostLoginPeer && weixinDirectMessageSender(event) === this.weixinHostLoginPeer);
+  }
+
+  async handleUsageCommand(event: InboundTextEvent) {
     const scopeRef = toScopeRef(event);
-    const providerProfile = this.resolveScopeProviderProfile(scopeRef);
-    const report = await this.resolveProviderUsage(providerProfile);
-    if (!report) {
-      return messageResponse([
-        this.t('coordinator.usage.title', { providerProfileId: providerProfile.id }),
-        this.t('coordinator.usage.unavailable'),
-      ], this.resolveScopedSessionMeta(scopeRef));
+    const reply = (lines: string[]) => messageResponse(lines, this.resolveScopedSessionMeta(scopeRef));
+    if (event.metadata?.codexbridge || (event.platform === 'weixin'
+      && (this.goalMonitor || event.metadata?.weixin) && !weixinDirectMessageIdentity(event))) {
+      return reply([this.t('weixin.turn.privateOnly')]);
     }
-    return messageResponse([
-      this.t('coordinator.usage.title', { providerProfileId: providerProfile.id }),
-      ...this.renderUsageDetailLines(report),
-    ], this.resolveScopedSessionMeta(scopeRef));
+    const session = this.bridgeSessions.resolveScopeSession(scopeRef);
+    const threadId = session?.codexThreadId;
+    const providerProfile = this.resolveScopeProviderProfile(scopeRef);
+    const plugin: ProviderPluginContract = this.providerRegistry.getProvider(providerProfile.providerKind);
+    const showAccount = this.canReadAccountUsage(event);
+    const say = (zh: string, en: string) => this.currentI18n.locale === 'en' ? en : zh;
+    const changed = () => reply([this.t('coordinator.usage.changed')]);
+    try {
+      const account = plugin.accountBinding?.();
+      const target = { providerProfile, threadId };
+      const [report, usage, goal] = await Promise.all([
+        showAccount ? this.resolveProviderUsage(providerProfile) : null,
+        threadId && plugin.getThreadUsage ? readOptional(() => plugin.getThreadUsage(target)) : null,
+        threadId && plugin.getThreadGoal ? readOptional(() => plugin.getThreadGoal(target)) : null,
+      ]);
+      const current = this.bridgeSessions.resolveScopeSession(scopeRef);
+      if (current?.id !== session?.id || current?.codexThreadId !== threadId
+        || this.resolveScopeProviderProfile(scopeRef).id !== providerProfile.id
+        || account !== plugin.accountBinding?.()) return changed();
+      const lines = [this.t('coordinator.usage.title', { providerProfileId: providerProfile.id })];
+      if (showAccount) {
+        lines.push(say('本地账号额度', 'Local account quota'));
+        lines.push(...(report ? this.renderUsageSummaryLines(report) : [this.t('coordinator.usage.unavailable')]));
+      } else {
+        lines.push(say('此私聊不显示本机账号额度。', 'Host account quota is private in this chat.'));
+      }
+      if (threadId) {
+        lines.push(...renderThreadUsage(usage?.threadId === threadId ? usage : null, say));
+        const budget = goal?.threadId === threadId ? goalBudget(goal, say) : '';
+        lines.push(budget || say('目标预算 · 未提供', 'Goal budget · unavailable'));
+      } else {
+        lines.push(say('尚未绑定本地线程。用 /n 新建或 /open 打开已有线程。',
+          'No local thread selected. Use /n or /open to select a thread.'));
+      }
+      return reply(lines);
+    } catch { return changed(); }
   }
 
   async handleLoginCommand(event, args = []) {
@@ -11059,9 +11095,9 @@ export class BridgeCoordinator {
       return null;
     }
     try {
-      return await providerPlugin.getUsage({
-        providerProfile,
-      });
+      const account = providerPlugin.accountBinding?.();
+      const report = await providerPlugin.getUsage({ providerProfile });
+      return account === providerPlugin.accountBinding?.() ? report : null;
     } catch {
       return null;
     }
@@ -11072,15 +11108,11 @@ export class BridgeCoordinator {
       return [];
     }
     const [primaryWindow, weeklyWindow] = selectUsageWindows(report);
-    return [
-      this.t('coordinator.status.account', { value: this.formatUsageAccount(report) }),
-      this.t('coordinator.status.usage5h', { value: this.formatUsageWindowValue(primaryWindow) }),
-      this.t('coordinator.status.usageWeek', { value: this.formatUsageWindowValue(weeklyWindow) }),
-    ];
-  }
-
-  renderUsageDetailLines(report) {
-    return this.renderUsageSummaryLines(report);
+    const lines = [this.t('coordinator.status.account', { value: this.formatUsageAccount(report) })];
+    if (primaryWindow) lines.push(this.t('coordinator.status.usage5h', { value: this.formatUsageWindowValue(primaryWindow) }));
+    if (weeklyWindow) lines.push(this.t('coordinator.status.usageWeek', { value: this.formatUsageWindowValue(weeklyWindow) }));
+    if (!primaryWindow && !weeklyWindow) lines.push(this.t('coordinator.usage.unavailable'));
+    return lines;
   }
 
   async reconcileActiveTurn(scopeRef) {
@@ -11191,13 +11223,13 @@ export class BridgeCoordinator {
   }
 
   formatUsageWindowValue(window) {
-    if (!window) {
+    if (!window || !Number.isFinite(window.usedPercent) || window.usedPercent < 0) {
       return this.t('common.unknown');
     }
-    const usedPercent = Number(window.usedPercent ?? 0);
+    const usedPercent = window.usedPercent;
     const remaining = Math.max(0, Math.min(100, Math.round(100 - usedPercent)));
     const value = `${remaining}%`;
-    const reset = this.formatUsageResetPhrase(window.resetAfterSeconds ?? 0);
+    const reset = this.formatUsageResetPhrase(window.resetAfterSeconds);
     if (!reset) {
       return value;
     }
@@ -11205,12 +11237,9 @@ export class BridgeCoordinator {
   }
 
   formatUsageResetPhrase(seconds) {
-    const numericSeconds = Math.max(0, Math.floor(Number(seconds ?? 0)));
-    if (numericSeconds <= 0) {
-      return this.t('coordinator.usage.resetSoon');
-    }
+    if (!Number.isSafeInteger(seconds) || seconds <= 0) return '';
     return this.t('coordinator.usage.resetIn', {
-      value: this.formatUsageDuration(numericSeconds),
+      value: this.formatUsageDuration(seconds),
     });
   }
 
@@ -12324,29 +12353,6 @@ function hasPendingApproval(activeTurn): boolean {
   return Array.isArray(activeTurn?.pendingApprovals) && activeTurn.pendingApprovals.length > 0;
 }
 
-function selectUsageWindows(report) {
-  for (const bucket of report?.buckets ?? []) {
-    if (!Array.isArray(bucket?.windows) || bucket.windows.length === 0) {
-      continue;
-    }
-    let primaryWindow = null;
-    let weeklyWindow = null;
-    for (const window of bucket.windows) {
-      if (!primaryWindow && Number(window?.windowSeconds ?? 0) === 18_000) {
-        primaryWindow = window;
-      }
-      if (!weeklyWindow && Number(window?.windowSeconds ?? 0) === 604_800) {
-        weeklyWindow = window;
-      }
-    }
-    primaryWindow ??= bucket.windows[0] ?? null;
-    weeklyWindow ??= bucket.windows[1] ?? null;
-    if (primaryWindow || weeklyWindow) {
-      return [primaryWindow, weeklyWindow];
-    }
-  }
-  return [null, null];
-}
 
 function normalizeCwd(value) {
   const normalized = typeof value === 'string' ? value.trim() : '';

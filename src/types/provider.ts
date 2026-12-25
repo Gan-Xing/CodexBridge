@@ -210,8 +210,17 @@ export interface ProviderUsageWindow {
   name: string;
   usedPercent: number;
   windowSeconds: number;
-  resetAfterSeconds: number;
-  resetAtUnix: number;
+  resetAfterSeconds: number | null;
+  resetAtUnix: number | null;
+}
+
+export interface ProviderThreadUsage {
+  threadId: string;
+  totalTokens?: number;
+  tokenSource?: 'groups' | 'notification';
+  estimatedUsageCreditsMicros?: number;
+  estimatedUsageUsdMicros?: number;
+  nativeUsageUsdMicros?: number;
 }
 
 export interface ProviderUsageBucket {
@@ -583,6 +592,10 @@ export interface ProviderPluginContract {
   getUsage?(params: {
     providerProfile: ProviderProfile;
   }): Promise<ProviderUsageReport | null>;
+  getThreadUsage?(params: {
+    providerProfile: ProviderProfile;
+    threadId: string;
+  }): Promise<ProviderThreadUsage | null>;
   listSkills?(params: {
     providerProfile: ProviderProfile;
     cwd?: string | null;

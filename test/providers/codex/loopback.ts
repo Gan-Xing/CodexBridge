@@ -43,7 +43,10 @@ function fixtureMcpResult(method: string, released: boolean) {
 // The real app-server only sees an isolated home and a loopback Responses endpoint.
 export async function localCodex(t: TestContext, transport: 'stdio' | 'websocket',
   respond: (request: { input: any[]; extra: string }) => Promise<Action | void> | Action | void,
-  options: { updatePlan?: boolean; mcpTaskReleased?: () => boolean; fileChanges?: boolean; audio?: boolean; goals?: boolean; tokenUsage?: boolean } = {}) {
+  options: {
+    updatePlan?: boolean; mcpTaskReleased?: () => boolean; fileChanges?: boolean;
+    audio?: boolean; goals?: boolean; tokenUsage?: boolean; hostPeer?: string;
+  } = {}) {
   const command = directCodexCommand(path.resolve(realCli!), []);
   assert.ok(command);
   const home = mkdtempSync(path.join(os.tmpdir(), 'bridge-local-'));
@@ -172,6 +175,7 @@ export async function localCodex(t: TestContext, transport: 'stdio' | 'websocket
       listFeatures: async () => [{ name: 'goals', maturity: 'stable', enabled: true }],
     } } : {}),
     defaultCwd: cwd, locale: 'en', defaultProviderProfileId: 'openai-default', providerPlugins: [provider],
+    weixinHostLoginPeer: options.hostPeer ?? null,
     providerProfiles: [{
       id: 'openai-default', providerKind: 'openai-native', displayName: 'Test',
       config: { cliBin: command.bin, defaultModel: 'gpt-5.4' }, createdAt: 0, updatedAt: 0,

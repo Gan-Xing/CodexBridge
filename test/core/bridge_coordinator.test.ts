@@ -13704,3 +13704,81 @@ test('explicit goal lifecycle confirms the saved budget, never restarts on statu
   assert.equal(openai.threadGoals.size,0);
   assert.equal(openai.startTurnCalls.length,0);
 });
+
+test('WeChat /usage separates host quota, precise thread estimates and goal budget without sharing identity', async () => {
+  const { runtime, openai } = makeRuntime({ locale:'en', weixinHostLoginPeer:'host' });
+  let seq = 0;
+  const send = async (text: string, peer = 'host') => (await runtime.services.bridgeCoordinator.handleInboundEvent({
+    platform:'weixin', externalScopeId:peer, text,
+    metadata:{ weixin:{ accountId:'bot', senderId:peer, messageId:String(++seq), chatType:'dm' } },
+  })).messages.map(m => m.text).join('\n');
+  let accounts = 0;
+  const report = makeUsageReport();
+  report.buckets[0].windows = [{ ...report.buckets[0].windows[1], resetAfterSeconds:null }];
+  openai.getUsage = async () => { accounts++; return report; };
+  openai.getThreadUsage = async ({ threadId }) => ({
+    threadId, totalTokens:340, tokenSource:'groups', estimatedUsageCreditsMicros:1450000,
+    estimatedUsageUsdMicros:3200, nativeUsageUsdMicros:123,
+  });
+  openai.getThreadGoal = async ({ threadId }) => ({
+    threadId, status:'active', objective:'private prompt', tokenBudget:620, tokensUsed:250, timeUsedSeconds:5,
+  });
+  await send('/n');
+  const answer = await send('/us');
+  assert.match(answer, /Local account quota.*ganxing@example.com.*Weekly remaining: 58%/s);
+  assert.match(answer, /340 tokens.*1.45 credits \/ USD 0.0032.*separate.*USD 0.000123/is);
+  assert.match(answer, /Goal budget.*250 used.*limit 620.*370 remaining.*5s elapsed/s);
+  assert.doesNotMatch(answer, /5h remaining|reset|private prompt|100%/i);
+  const before = accounts;
+  await send('/n', 'other');
+  const guest = await send('/usage','other');
+  assert.match(guest, /quota is private.*340 tokens.*370 remaining/s);
+  assert.doesNotMatch(guest, /ganxing|58%|private prompt/);
+  assert.doesNotMatch(await send('/st', 'other'), /ganxing|58%/);
+  assert.equal(accounts, before);
+  assert.match(await send('/st'), /Weekly remaining: 58%/);
+});
+
+test('usage discards replies after a login or thread switch and tolerates unsupported sources independently', async () => {
+  const { runtime, openai } = makeRuntime({ locale:'en', weixinHostLoginPeer:'host' });
+  let seq = 0;
+  const send = async (text: string) => (await runtime.services.bridgeCoordinator.handleInboundEvent({
+    platform:'weixin', externalScopeId:'host', text,
+    metadata:{ weixin:{ accountId:'bot', senderId:'host', messageId:String(++seq), chatType:'dm' } },
+  })).messages.map(m => m.text).join('\n');
+  await send('/n');
+  let owner = 'a';
+  openai.accountBinding = () => owner;
+  openai.usageReport = makeUsageReport();
+  openai.getThreadUsage = async ({threadId}) => {
+    owner = 'b';
+    return { threadId, totalTokens:672 };
+  };
+  const changed = await send('/usage');
+  assert.match(changed, /verify.*account/i);
+  assert.doesNotMatch(changed, /ganxing|672|58%/);
+  let release: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  let ready: () => void;
+  const reading = new Promise<void>(resolve => { ready = resolve; });
+  openai.getThreadUsage = async ({threadId}) => {
+    ready();
+    await pending;
+    return { threadId, totalTokens:333 };
+  };
+  const stale = send('/us');
+  await reading;
+  try { await send('/n'); } finally { release(); }
+  assert.match(await stale, /verify.*thread/i);
+  openai.getThreadUsage = async () => ({ threadId:'other', totalTokens:888 });
+  openai.getThreadGoal = async () => ({ threadId:'other', tokenBudget:999 });
+  const isolated = await send('/us');
+  assert.match(isolated, /58%.*estimate.*unavailable.*Goal budget.*unavailable/is);
+  assert.doesNotMatch(isolated, /888|999/);
+  openai.getUsage = undefined;
+  openai.getThreadGoal = async () => { throw new Error('private details'); };
+  openai.getThreadUsage = undefined;
+  const missing = await send('/usage');
+  assert.match(missing, /did not report.*thread cost estimate.*unavailable.*goal budget.*unavailable/is);
+  assert.doesNotMatch(missing, /reset|100%|private details|USD|credits/);
+});

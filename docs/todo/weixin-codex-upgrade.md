@@ -1,8 +1,8 @@
 # 微信端 Codex 适配计划
 
-更新于 2026-12-25。[第一阶段 PR #35](https://github.com/Gan-Xing/CodexBridge/pull/35)、[第二阶段 PR #36](https://github.com/Gan-Xing/CodexBridge/pull/36) 和[第三阶段 PR #37](https://github.com/Gan-Xing/CodexBridge/pull/37) 已完成代码与隔离验证。真实微信私聊和云端测试账号尚未联调。第四阶段已完成 4.1 和 4.2 的隔离验证。
+更新于 2026-12-25。[第一阶段 PR #35](https://github.com/Gan-Xing/CodexBridge/pull/35)、[第二阶段 PR #36](https://github.com/Gan-Xing/CodexBridge/pull/36) 和[第三阶段 PR #37](https://github.com/Gan-Xing/CodexBridge/pull/37) 已完成代码与隔离验证。真实微信私聊和云端测试账号尚未联调。第四阶段语音、持续目标和用量已完成代码与隔离验证。
 
-**下一项开发是 4.3 用量。** 第三阶段和第四阶段仍需真机验收。每完成一项，在本文件勾选并记录验证范围、提交或 PR、未验证项和下一步。
+**下一步是按阶段做真机验收。** 先在隔离测试账号里核对权限、审批和消息投递，再验收云端和本地新能力。逐项记录 CLI 版本、系统、验证范围和剩余风险，验收后再决定是否部署。
 
 ## 1. 兼容性与可信状态
 
@@ -118,7 +118,23 @@ CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/code
 
 - [x] **4.1 语音。** 优先复用微信转写。无转写时检查模型的 `inputModalities`、音频格式和用户意愿。验证 SILK 转码、超长音频、模型拒收和隐私处理。失败时保留文字补充方式。
 - [x] **4.2 持续任务。** 在现有 `/goal` 上明确启动、暂停、继续、终止和预算。仅在用户明确启动后持续执行。验证预算耗尽、服务重启和完成通知去重。
-- [ ] **4.3 用量。** 在 `/usage` 区分账号额度、线程估算和目标预算。仅在上游提供时展示恢复时间。验证多账号隔离、缺失值和服务商不支持的情况。
+- [x] **4.3 用量。** 在 `/usage` 区分账号额度、线程估算和目标预算。仅在上游提供时展示恢复时间。验证多账号隔离、缺失值和服务商不支持的情况。
+
+### 第四阶段回归步骤
+
+```bash
+npm test -- test/platforms/weixin/voice.test.ts test/core/thread_goals.test.ts test/core/weixin_goal_monitor.test.ts test/providers/codex/thread_usage.test.ts test/core/bridge_coordinator.test.ts
+CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/codex/weixin_voice_integration.test.ts test/providers/codex/weixin_goal_integration.test.ts test/providers/codex/weixin_usage_integration.test.ts
+```
+
+第二条命令使用真实 CLI 的 stdio 和 WebSocket，测试目录、微信消息与本机模型服务相互隔离。模拟模型声明支持音频，单轮上报 300 token。未登录时账号和费用接口会拒绝查询，线程 token 仍可从实时通知读取。用模拟回执另测精确费用、周窗口、缺失字段和换号。
+
+### 第四阶段真机验收
+
+- [ ] **语音。** 在测试私聊发送一条带转写的随机编号，确认只收到一次文字。无转写时先用 `/n` 创建本地线程，发送不含个人信息的短语音。核对模型和线程，取消一次再重新发送，用 `/vc -ok <本次码>` 确认。验证旧码、换号、重启和不支持音频的模型均不会发送录音。云端只可接收转写。[命令说明](../usage/weixin-slash-commands.md#voice-vc-and-语音)
+- [ ] **持续目标。** 在可丢弃的本地目录核对 `/perm` 和 `/experimental list`。先发 `/goal 只列出目录中的测试文件` 确认暂停，核准测试额度后再发 `/goal start -b <总预算>`。检查首轮可能超出预算，验证 `/goal pause`、`/goal budget <总预算>`、`/goal resume` 和 `/goal stop`。重启后只查 `/goal`，核对没有自动继续。确认完成或受限只提醒一次，断线后用 `/delivery` 查回执。[命令说明](../usage/weixin-slash-commands.md#goal)
+- [ ] **用量。** 对照宿主账号的官方界面核对 `/us` 的 5 小时或周额度、恢复时间、线程估算和目标预算。用第二个私聊验证 `/st`、`/us` 不显示宿主邮箱和额度。切换账号或线程后重新查询，缺失费用不能显示为零。云端路由下不得误查本机账号。[命令说明](../usage/weixin-slash-commands.md#usage-and-us)
+- [ ] **验收记录。** 只记日期、系统、CLI 版本、能力和结论。避免写入真实语音、任务正文、账单、私聊标识和凭据。还未完成的项目保留复选框。
 
 ## 记录规则
 
@@ -138,3 +154,4 @@ CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/code
 | 2026-12-25 | 3.2 云端模型与推理强度 | `c5d1041` 按当前账号读取模型目录和指定线程的设置，核对新建模型、已有会话推理强度及修改后的实际值。模拟账号切换和服务端变更，验证重复消息和读取失败不会触发二次提交。两版 CLI 各跑 18 项测试，含前两阶段回归、模拟微信收图、临时文件清理、体积检查和空登录目录的真实 CLI 解析。下一项为真机验收，后续开发从 4.1 开始。 |
 | 2026-12-25 | 第三阶段最终回归 | [#37](https://github.com/Gan-Xing/CodexBridge/pull/37) 的 `71d9b46` 绑定共享登录并提前清理临时截图，`f24ca59` 修复首次核对模型时选回本地仍会提交的问题。Linux、Node.js 24 下构建、两项类型检查及四个子包的边界与类型检查通过。主项目 767 项通过、52 项跳过，子包共 336 项通过、1 项跳过，零失败。两版 CLI 各复验 18 项，均通过。尚未部署，保留真机检查清单。下一项开发是 4.1。 |
 | 2026-12-25 | 4.1 微信语音 | `d93b100` 优先发送转写文字，无转写时核对私聊、模型和本地线程，明确确认后在内存解码并发送 WAV。两版真实 CLI 的 stdio、WebSocket 均把一条转写和一次确认后的录音交给本机模拟模型。另测投递日志、换号、重启、错误及超长录音。未接真实微信或生产模型。下一项 4.2。 |
+| 2026-12-25 | 4.2 持续目标 | `0de4002` 保存为暂停，明确启动才运行，实际回读预算及权限。两版真实 CLI 的 stdio 和 WebSocket 都验证了直接启动、执行中暂停、预算耗尽、服务重启和显式继续。用 SQLite 验证了通知去重、账号隔离、过期回执和中断恢复。示例总预算 50，模拟首轮实际使用 300 token，需告知用户单轮可能超限。未做真实微信回执验收。下一项 4.3。 |

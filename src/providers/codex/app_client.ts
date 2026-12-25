@@ -10,6 +10,7 @@ import { writeSequencedStderrLine } from '../../core/sequenced_stderr.js';
 import { readCodexAccountIdentity } from './auth_state.js';
 import { createCodexCliLaunchSpec } from './cli_command.js';
 import { CodexTurnControl } from './turn_control.js';
+import { ThreadUsageMeter } from './thread_usage.js';
 import type {
   ProviderAppInfo,
   ProviderApprovalRequest,
@@ -29,6 +30,7 @@ import type {
   ProviderSkillToolDependency,
   ProviderThreadCompactResult,
   ProviderUsageReport,
+  ProviderUsageWindow,
   ProviderThreadListResult,
   ProviderThreadGoal,
   ProviderThreadStartResult,
@@ -379,8 +381,10 @@ export class CodexAppClient extends EventEmitter {
   // Before its first turn a thread may not have a resumable rollout.
   private readonly freshPermissions = new Map<string, { approvalPolicy: unknown; sandbox: unknown }>();
   private readonly turnControls = new Set<CodexTurnControl>();
+  private readonly threadUsage = new ThreadUsageMeter();
 
   private invalidateConnection() {
+    this.threadUsage.clear();
     this.threadReviewers.clear();
     this.freshPermissions.clear();
     this.discardApprovals();
@@ -1068,8 +1072,23 @@ export class CodexAppClient extends EventEmitter {
   }
 
   async readUsage(): Promise<ProviderUsageReport | null> {
-    const result = await this.request('account/rateLimits/read', {}, { timeoutMs: 15_000 });
-    return mapAppServerRateLimits(result);
+    const generation = this.threadUsage.generation;
+    const [result, identity] = await Promise.all([
+      this.request('account/rateLimits/read', {}, { timeoutMs: 15_000 }),
+      this.request('account/read', { refreshToken: false }, { timeoutMs: 5000 }).catch(() => null),
+    ]);
+    if (generation !== this.threadUsage.generation) return null;
+    const report = mapAppServerRateLimits(result);
+    if (report && identity?.account?.type === 'chatgpt') {
+      report.email = normalizeNullableString(identity.account.email);
+      report.plan ??= normalizeNullableString(identity.account.planType);
+    }
+    return report;
+  }
+
+  async readThreadUsage(threadId: string) {
+    return this.threadUsage.read(threadId, () =>
+      this.request('account/usage/read', { threadId }, { timeoutMs: 7500 }));
   }
 
   async listSkills({
@@ -1615,6 +1634,7 @@ export class CodexAppClient extends EventEmitter {
     }
 
     if ('method' in message) {
+      this.threadUsage.observe(message.method, message.params);
       const threadId = message.params?.threadId;
       const turnId = extractNotificationTurnId(message.params);
       if (threadId && ['turn/started', 'thread/settings/updated', 'thread/closed', 'thread/archived'].includes(message.method)) {
@@ -3399,16 +3419,19 @@ function mapAppServerRateLimits(payload: CodexAppRateLimitsResponse | null | und
   };
   const snapshots: CodexAppRateLimitSnapshot[] = [];
   if (payload.rateLimitsByLimitId && typeof payload.rateLimitsByLimitId === 'object') {
-    const keys = Object.keys(payload.rateLimitsByLimitId).sort();
+    const keys = Object.keys(payload.rateLimitsByLimitId).sort((a, b) =>
+      Number(b === 'codex') - Number(a === 'codex') || a.localeCompare(b));
     for (const key of keys) {
       const snapshot = payload.rateLimitsByLimitId[key];
       if (snapshot && typeof snapshot === 'object') {
         snapshots.push(snapshot);
       }
     }
-  } else if (payload.rateLimits && typeof payload.rateLimits === 'object') {
+  }
+  if (payload.rateLimits && typeof payload.rateLimits === 'object' &&
+    !snapshots.some(item => item.limitId === payload.rateLimits.limitId && (item.primary || item.secondary))) {
     if (payload.rateLimits.limitId || payload.rateLimits.primary || payload.rateLimits.secondary || payload.rateLimits.credits) {
-      snapshots.push(payload.rateLimits);
+      snapshots.unshift(payload.rateLimits);
     }
   }
 
@@ -3681,43 +3704,23 @@ function appServerBucketName(snapshot: CodexAppRateLimitSnapshot): string {
 }
 
 function appServerUsageWindows(snapshot: CodexAppRateLimitSnapshot) {
-  const windows = [] as Array<{
-    name: string;
-    usedPercent: number;
-    windowSeconds: number;
-    resetAfterSeconds: number;
-    resetAtUnix: number;
-  }>;
-  if (snapshot.primary) {
-    windows.push(appServerUsageWindow('Primary', snapshot.primary));
-  }
-  if (snapshot.secondary) {
-    windows.push(appServerUsageWindow('Secondary', snapshot.secondary));
+  const windows: ProviderUsageWindow[] = [];
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  for (const [name, window] of [['Primary', snapshot.primary], ['Secondary', snapshot.secondary]] as const) {
+    const used = window?.usedPercent;
+    if (typeof used !== 'number' || !Number.isFinite(used) || used < 0) continue;
+    const duration = window.windowDurationMins;
+    const reset = window.resetsAt;
+    const resetAtUnix = Number.isSafeInteger(reset) && reset > nowSeconds && reset < 1e11 ? reset : null;
+    windows.push({
+      name, usedPercent: Math.min(100, used),
+      windowSeconds: Number.isSafeInteger(duration) && duration > 0 ? duration * 60 : 0,
+      resetAfterSeconds: resetAtUnix == null ? null : resetAtUnix - nowSeconds,
+      resetAtUnix,
+    });
   }
   return windows;
 }
-
-function appServerUsageWindow(name: string, window: CodexAppRateLimitWindow) {
-  const rawUsedPercent = Number(window?.usedPercent ?? 0);
-  const usedPercent = Number.isFinite(rawUsedPercent)
-    ? Math.max(0, Math.min(100, Math.round(rawUsedPercent)))
-    : 0;
-  const rawWindowMinutes = Number(window?.windowDurationMins ?? 0);
-  const windowSeconds = Number.isFinite(rawWindowMinutes)
-    ? Math.max(0, Math.round(rawWindowMinutes * 60))
-    : 0;
-  const resetAtUnix = Math.max(0, Math.floor(Number(window?.resetsAt ?? 0)));
-  const nowSeconds = Math.floor(Date.now() / 1000);
-  const resetAfterSeconds = resetAtUnix > 0 ? Math.max(0, resetAtUnix - nowSeconds) : 0;
-  return {
-    name,
-    usedPercent,
-    windowSeconds,
-    resetAfterSeconds,
-    resetAtUnix,
-  };
-}
-
 function mergeModelCatalog(baseModels, overlayModels) {
   if (overlayModels.length === 0) {
     return baseModels;

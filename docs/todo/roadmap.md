@@ -55,7 +55,7 @@ Rules:
 
 Use these files for detailed implementation work:
 
-- [微信端 Codex 适配计划与验收步骤](./weixin-codex-upgrade.md) · 第三阶段已完成隔离验证，待真机核对云端截图和模型设置。下一项开发是 4.1 微信语音
+- [微信端 Codex 适配计划与验收步骤](./weixin-codex-upgrade.md) · 第四阶段语音、持续目标和用量已完成隔离验证。下一步按阶段核对真实微信、云端账号及模型回执，验收后再决定部署
 - [Codex Native API TODO](./codex-native-api.md) - retained for later
 - [Codex Gateway TODO](./codex-gateway.md) - paused
 - [Mission Control TODO](./mission-control.md) - paused
