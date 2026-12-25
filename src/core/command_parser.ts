@@ -42,6 +42,9 @@ export interface ParsedBridgeCommand extends ParsedSlashCommand {
   environmentId: string | null;
   environmentError: boolean;
   imageRequested?: boolean;
+  cloudModel?: string;
+  cloudEffort?: string;
+  cloudOptionError?: string;
 }
 
 const helpFlags = new Set(['-h', '--help', '-help', '-helps']);
@@ -86,13 +89,22 @@ export function parseBridgeCommand(text: string, options: { weixin?: boolean } =
   let environmentId: string | null = null;
   let environmentError = false;
   let imageRequested = false;
+  let cloudModel: string | undefined;
+  let cloudEffort: string | undefined;
+  let cloudOptionError: string | undefined;
   const seen = new Set<string>();
   while (selectedAction?.options) {
     const option = selectedAction.options.find(item => item.name === key() || item.shortcut === key());
-    if (!option) break;
+    if (!option) {
+      // Do not pass a misplaced selector (especially resume --model) to
+      // the agent as a text prompt. Use -- for a literal flag example.
+      const misplaced = /^(--(?:model|effort|env|image)|-[mrei])(?:=|$)/u.exec(key() ?? '');
+      if (misplaced) cloudOptionError = misplaced[1];
+      break;
+    }
     index++;
     prefix.push(option.name);
-    if (seen.has(option.name)) environmentError = true;
+    if (seen.has(option.name)) cloudOptionError = option.name;
     seen.add(option.name);
     if (option.name === '--image') {
       imageRequested = true;
@@ -100,10 +112,13 @@ export function parseBridgeCommand(text: string, options: { weixin?: boolean } =
     }
     const value = next();
     if (!value || value.startsWith('-') || value.length > 256 || /[\u0000-\u001f\u007f]/u.test(value)) {
-      environmentError = true;
+      if (option.name === '--env') environmentError = true;
+      else cloudOptionError = option.name;
       break;
     }
-    environmentId = value;
+    if (option.name === '--model') cloudModel = value;
+    else if (option.name === '--effort') cloudEffort = value;
+    else environmentId = value;
     prefix.push(value);
     index++;
   }
@@ -154,5 +169,8 @@ export function parseBridgeCommand(text: string, options: { weixin?: boolean } =
     bodyText: name === 'cloud' ? suffix : [...prefix.slice(action ? 1 : 0), suffix].filter(Boolean).join(' '),
     nestedAction, nestedParameters, tailText: suffix, target, helpRequested, literal, environmentId, environmentError,
     ...(imageRequested ? { imageRequested } : {}),
+    ...(cloudModel ? { cloudModel } : {}),
+    ...(cloudEffort ? { cloudEffort } : {}),
+    ...(cloudOptionError ? { cloudOptionError } : {}),
   };
 }

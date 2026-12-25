@@ -68,6 +68,9 @@ export async function inspectCloudExec(bin: string) {
     cloud, cloudEnvironment: /(?:^|\s)--env(?=\s|=|$)/u.test(exec),
     cloudImages: cloud && flag(exec, 'image'),
     cloudResumeImages: cloud && flag(resume, 'image'),
+    cloudModel: cloud && flag(exec, 'model'),
+    cloudEffort: cloud && flag(exec, 'effort'),
+    cloudResumeEffort: cloud && flag(resume, 'effort'),
   };
 }
 

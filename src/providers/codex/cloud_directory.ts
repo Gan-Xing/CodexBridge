@@ -1,11 +1,12 @@
 import http2, { type IncomingHttpHeaders } from 'node:http2';
 import { cloudIdentityFromAuth, readCloudAuth } from './cloud_identity.js';
 import { decodeJwtPayload, extractCodexTokenIdentity } from './auth_state.js';
+import { parseCloudModels, validCloudModel, validCloudEffort, type CloudModel, type CloudThreadSettings } from './cloud_models.js';
 
-// Only the unary ListThreads RPC. Protocol and field numbers from openai/codex
-// rust-v0.177.4 and rust-v0.180.0: cloud-client/src/{discovery,activation_wire}.rs.
+// Read-only calls from openai/codex rust-v0.180.0, cloud-client/src/
+// {lib,discovery,wire,activation_wire}.rs. No redirects or dynamic origins.
 const origin = 'https://codex-cloud-backend.chatgpt.com';
-const rpc = '/oaiproto.codex_app_server_backend.ThreadService/ListThreads';
+const rpc = '/oaiproto.codex_app_server_backend.ThreadService/';
 const maxBytes = 8 * 1024 * 1024;
 const maxCursorBytes = 4096;
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/iu;
@@ -19,12 +20,15 @@ export class CloudDirectoryError extends Error {
   }
 }
 
-export interface ListCloudThreadsOptions {
+export interface CloudMetadataOptions {
   authPath: string;
   expectedIdentity: string;
+  signal?: AbortSignal;
+}
+
+export interface ListCloudThreadsOptions extends CloudMetadataOptions {
   cursor?: string | null;
   limit: number;
-  signal?: AbortSignal;
 }
 
 export interface CloudDirectoryPage {
@@ -32,7 +36,7 @@ export interface CloudDirectoryPage {
   nextCursor: string | null;
 }
 
-function credentials({ authPath, expectedIdentity }: ListCloudThreadsOptions) {
+function credentials({ authPath, expectedIdentity }: CloudMetadataOptions) {
   if (!authPath || !expectedIdentity) throw new CloudDirectoryError('auth');
   const state = readCloudAuth(authPath);
   const identity = state?.identity;
@@ -78,6 +82,10 @@ function listRequest(limit: number, cursor?: string | null): Buffer {
   const message = cursorBytes.length
     ? Buffer.concat([Buffer.from([0x0a, ...varint(cursorBytes.length)]), cursorBytes, Buffer.from(fields)])
     : Buffer.from(fields);
+  return grpcFrame(message);
+}
+
+function grpcFrame(message: Buffer) {
   const frame = Buffer.alloc(5);
   frame.writeUInt32BE(message.length, 1);
   return Buffer.concat([frame, message]);
@@ -166,7 +174,10 @@ function grpcError(status: string): CloudDirectoryError {
   return new CloudDirectoryError('network');
 }
 
-function requestPage({ accessToken, accountId }: ReturnType<typeof credentials>, payload: Buffer, signal?: AbortSignal): Promise<Buffer> {
+type ReadRequest = { rpc: 'ListThreads' | 'ReadThread'; payload: Buffer } | { models: string | null };
+
+function requestPage({ accessToken, accountId }: ReturnType<typeof credentials>, request: ReadRequest, signal?: AbortSignal): Promise<Buffer> {
+  const models = 'models' in request;
   if (signal?.aborted) return Promise.reject(new CloudDirectoryError('interrupted'));
   return new Promise<Buffer>((resolve, reject) => {
     // This connection never follows redirects or accepts a caller-provided host or TLS configuration.
@@ -174,7 +185,7 @@ function requestPage({ accessToken, accountId }: ReturnType<typeof credentials>,
     try { session = http2.connect(origin, { rejectUnauthorized: true, minVersion: 'TLSv1.2' }); }
     catch { return reject(new CloudDirectoryError('network')); }
     let finished = false;
-    const timer = setTimeout(() => fail(new CloudDirectoryError('timeout')), 30_000);
+    const timer = setTimeout(() => fail(new CloudDirectoryError('timeout')), models ? 10_000 : 30_000);
     const aborted = () => fail(new CloudDirectoryError('interrupted'));
     function close() {
       finished = true;
@@ -194,8 +205,13 @@ function requestPage({ accessToken, accountId }: ReturnType<typeof credentials>,
       if (finished) return;
       try {
         const stream = session.request({
-          ':method': 'POST', ':path': rpc,
-          'content-type': 'application/grpc', 'te': 'trailers', 'grpc-accept-encoding': 'identity',
+          ...(models ? {
+            ':method': 'GET', ':path': '/v2/models?limit=100&includeHidden=false' + (request.models ? '&cursor=' + encodeURIComponent(request.models) : ''),
+            accept: 'application/json',
+          } : {
+            ':method': 'POST', ':path': rpc + request.rpc,
+            'content-type': 'application/grpc', 'te': 'trailers', 'grpc-accept-encoding': 'identity',
+          }),
           authorization: 'Bearer ' + accessToken, 'chatgpt-account-id': accountId,
           [http2.sensitiveHeaders]: ['authorization', 'chatgpt-account-id'],
         });
@@ -210,7 +226,8 @@ function requestPage({ accessToken, accountId }: ReturnType<typeof credentials>,
           const httpStatus = headers[':status'];
           if (httpStatus === 401) return fail(new CloudDirectoryError('auth'));
           if (httpStatus === 403) return fail(new CloudDirectoryError('forbidden'));
-          if (httpStatus !== 200 || !/^application\/grpc(?:\+\w+|;|$)/i.test(String(headers['content-type']))) {
+          const contentType = models ? /^application\/json(?:;|$)/i : /^application\/grpc(?:\+\w+|;|$)/i;
+          if (httpStatus !== 200 || !contentType.test(String(headers['content-type']))) {
             return fail(new CloudDirectoryError('network'));
           }
           validResponse = true;
@@ -222,27 +239,26 @@ function requestPage({ accessToken, accountId }: ReturnType<typeof credentials>,
         stream.on('data', (chunk: Buffer) => {
           if (finished) return;
           bytes += chunk.length;
-          if (bytes > maxBytes) return fail(new CloudDirectoryError('protocol'));
+          if (bytes > (models ? 1024 * 1024 : maxBytes)) return fail(new CloudDirectoryError('protocol'));
           chunks.push(chunk);
         });
         stream.once('end', () => {
           if (finished) return;
-          if (!validResponse || status == null) return fail(new CloudDirectoryError('protocol'));
-          if (status !== '0') return fail(grpcError(status));
+          if (!validResponse || (!models && status == null)) return fail(new CloudDirectoryError('protocol'));
+          if (!models && status !== '0') return fail(grpcError(status));
           close();
           resolve(Buffer.concat(chunks, bytes));
         });
-        stream.end(payload);
+        stream.end(models ? undefined : request.payload);
       } catch { fail(new CloudDirectoryError('network')); }
     });
   });
 }
 
-export async function listCloudThreads(options: ListCloudThreadsOptions): Promise<CloudDirectoryPage> {
-  const payload = listRequest(options.limit, options.cursor);
+async function readMetadata(options: CloudMetadataOptions, request: ReadRequest): Promise<Buffer> {
   const initial = credentials(options);
   let response: Buffer;
-  try { response = await requestPage(initial, payload, options.signal); }
+  try { response = await requestPage(initial, request, options.signal); }
   catch (error) {
     // A host login refresh can race a read. Retry once only if that exact user now has a newer credential.
     if (!(error instanceof CloudDirectoryError) || error.code !== 'auth') {
@@ -250,8 +266,60 @@ export async function listCloudThreads(options: ListCloudThreadsOptions): Promis
     }
     const updated = credentials(options);
     if (updated.accessToken === initial.accessToken) throw error;
-    response = await requestPage(updated, payload, options.signal);
+    response = await requestPage(updated, request, options.signal);
   }
   credentials(options);
-  return decodePage(response, options.limit);
+  return response;
+}
+
+export async function listCloudThreads(options: ListCloudThreadsOptions): Promise<CloudDirectoryPage> {
+  const payload = listRequest(options.limit, options.cursor);
+  return decodePage(await readMetadata(options, { rpc: 'ListThreads', payload }), options.limit);
+}
+
+export async function readCloudThreadSettings(options: CloudMetadataOptions & { threadId: string }): Promise<CloudThreadSettings> {
+  if (!uuid.test(options.threadId)) throw new CloudDirectoryError('input');
+  const payload = grpcFrame(Buffer.concat([Buffer.from([0x0a, 36]), Buffer.from(options.threadId)]));
+  const response = await readMetadata(options, { rpc: 'ReadThread', payload });
+  if (response.length < 5 || response[0] !== 0 || response.readUInt32BE(1) !== response.length - 5) {
+    throw new CloudDirectoryError('protocol');
+  }
+  let id: string | undefined;
+  let model: string | undefined;
+  let effort: string | null = null;
+  let seen = false;
+  for (const [tag, snapshot] of byteFields(response.subarray(5))) {
+    if (tag !== 1) continue;
+    if (seen) throw new CloudDirectoryError('protocol');
+    seen = true;
+    for (const [field, value] of byteFields(snapshot)) {
+      if (field === 14) id = textField(value, 36);
+      if (field === 15) model = textField(value, 128);
+      if (field === 23) effort = textField(value, 32);
+    }
+  }
+  if (id?.toLowerCase() !== options.threadId.toLowerCase() || !validCloudModel(model)
+    || (effort !== null && !validCloudEffort(effort))) throw new CloudDirectoryError('protocol');
+  return { model, effort };
+}
+
+export async function listCloudModels(options: CloudMetadataOptions): Promise<CloudModel[]> {
+  const entries = new Map<string, CloudModel>();
+  const cursors = new Set<string>();
+  let cursor: string | null = null;
+  for (let page = 0; page < 10; ++page) {
+    const response = await readMetadata(options, { models: cursor });
+    try {
+      const { models, next } = parseCloudModels(JSON.parse(utf8.decode(response)));
+      for (const item of models) {
+        if (entries.has(item.model)) throw new CloudDirectoryError('protocol');
+        entries.set(item.model, item);
+      }
+      if (!next) return Array.from(entries.values());
+      if (Buffer.byteLength(next) > maxCursorBytes || cursors.has(next)) throw new CloudDirectoryError('protocol');
+      cursors.add(next);
+      cursor = next;
+    } catch { throw new CloudDirectoryError('protocol'); }
+  }
+  throw new CloudDirectoryError('protocol');
 }

@@ -1,12 +1,13 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import path from 'node:path';
+import { validCloudModel, validCloudEffort, type CloudSelection } from './cloud_models.js';
 import { stageCloudImages, type CloudImage } from './cloud_images.js';
 import { directCodexCommand } from './cli_command.js';
 import { cloudFileAuthArgs, cloudLoginEnv, readCloudIdentity } from './cloud_identity.js';
 
 export { checkCodexCli } from './cli_capabilities.js';
 
-export interface CloudTurnOptions {
+export interface CloudTurnOptions extends CloudSelection {
   bin: string;
   cwd: string;
   prompt: string;
@@ -29,6 +30,7 @@ export interface CloudTurnResult {
 
 const errors = {
   unsupported_cli: 'This Codex CLI does not support the requested Cloud options. Check codex exec --help.',
+  selection: 'Cloud rejected the model or reasoning effort.',
   image: 'Unable to prepare Cloud screenshots.',
   image_limit: 'Cloud screenshots exceed the attachment limit.',
   launch: 'Could not start the Codex Cloud CLI.',
@@ -54,8 +56,11 @@ const maxFrameBytes = 4 * 1024 * 1024;
 const defaultTimeoutMs = 60 * 60_000;
 
 function classify(message: string): CloudTurnError {
-  if (/(unexpected argument|unknown (argument|option)|unrecognized option)[^\n]*--(cloud|env|image)\b/i.test(message)) {
+  if (/(unexpected argument|unknown (argument|option)|unrecognized option)[^\n]*--(cloud|env|image|model|effort)\b/i.test(message)) {
     return new CloudTurnError('unsupported_cli');
+  }
+  if (/unsupported --effort|cloud resume uses|(?:invalid|unsupported|unknown) (?:cloud )?(?:model|reasoning effort)|model (?:not found|is not available)/i.test(message)) {
+    return new CloudTurnError('selection');
   }
   if (/waiting for approval|waiting for user input|requires (an? )?(approval|user input)|request_user_input/i.test(message)) {
     return new CloudTurnError('needs_input');
@@ -94,6 +99,10 @@ export async function runCloudTurn(options: CloudTurnOptions): Promise<CloudTurn
   if (environmentId != null && (threadId || !/^[a-z0-9][a-z0-9._-]{0,255}$/i.test(environmentId))) {
     throw new CloudTurnError('environment');
   }
+  const { model, effort } = options;
+  if ((model != null && (threadId || !validCloudModel(model))) || (effort != null && !validCloudEffort(effort))) {
+    throw new CloudTurnError('selection');
+  }
   const { codexHome, authPath, expectedIdentity } = options;
   const personal = [codexHome, authPath, expectedIdentity].some(value => value !== undefined);
   const checkIdentity = () => {
@@ -104,6 +113,8 @@ export async function runCloudTurn(options: CloudTurnOptions): Promise<CloudTurn
   };
   checkIdentity();
   const args = ['exec', ...(personal ? cloudFileAuthArgs : []), '--cloud', '--json'];
+  if (model) args.push('--model', model);
+  if (effort) args.push('--effort', effort);
   if (threadId) args.push('resume', threadId);
   else if (environmentId) args.push('--env', environmentId);
   if (!options.images?.length) return execute(options, [...args, '-'], checkIdentity);

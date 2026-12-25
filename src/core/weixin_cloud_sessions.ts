@@ -5,6 +5,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { CloudTurnError, runCloudTurn } from '../providers/codex/cloud_exec.js';
 import { inspectCloudExec } from '../providers/codex/cli_capabilities.js';
 import { cleanCloudImageFiles, CloudImageError, prepareCloudImages, type CloudImage } from '../providers/codex/cloud_images.js';
+import { validCloudModel, validCloudEffort, type CloudSelection } from '../providers/codex/cloud_models.js';
+import { bindCloudModels, formatCatalog, formatSettings, modelLoginHint, modelReadError, modelUsage, selectionReceipt,
+  validateCloudSelection, type CloudModelDirectory } from './weixin_cloud_models.js';
 import { cloudAccountLabel, cloudProject, uploadPreview, WeixinCloudUploads } from './weixin_cloud_uploads.js';
 import type { InboundTextEvent } from '../types/platform.js';
 import { parseBridgeCommand } from './command_parser.js';
@@ -22,7 +25,7 @@ interface Options {
   allowedScopes: string[];
   getCodexAccountId: (event: InboundTextEvent) => string | null;
   resolveAccount?: (event: InboundTextEvent) => WeixinCloudAccount | null;
-  accountDirectory?: { list: (options: DirectoryQuery) => Promise<DirectoryPage> };
+  accountDirectory?: CloudModelDirectory & { list: (options: DirectoryQuery) => Promise<DirectoryPage> };
   bin: string;
   cwd: string;
   environmentId?: string | null;
@@ -306,6 +309,7 @@ export class WeixinCloudSessions {
     }
     if (!account) return say('无法识别已登录的 Codex Cloud 账号。请用 /lg -c 登录，然后发 /th -c。', 'Cloud account identity is unavailable. Use /lg -c to sign in, then /th -c to list threads.');
     const owner = key(scope, account.identity);
+    const reader = bindCloudModels(this.options.accountDirectory, account.personal);
     const binding = this.binding(owner, account);
     const draft = this.uploads.get(scope, binding);
     const guarded = this.guarded(scope);
@@ -328,6 +332,31 @@ export class WeixinCloudSessions {
         const local = action === 'stop' ? '/sp -l' : '/rt -l';
         return status + '\n' + say('用 /st -c 查看状态，/cl -r 查看已有答复。如需操作本地请求，请用 ' + local + '。',
           'Use /st -c for status or /cl -r for a saved reply. To act on a local request, use ' + local + '.');
+      }
+      case 'models':
+      case 'model': {
+        if (hasMedia || arg.trim() || command?.literal) return modelUsage(say);
+        if (!reader || !request) return modelLoginHint(say);
+        if (action === 'model' && !selected?.thread) {
+          return say('请先用 /o -c <编号> 选择云端会话。', 'Select a Cloud thread first with /o -c <number>.');
+        }
+        const controller = new AbortController();
+        this.controllers.add(controller);
+        const signal = controller.signal;
+        const changed = say('账号或会话改变，请重新查询。', 'The account or session changed. Check again.');
+        const current = () => !signal.aborted && this.sameAccount(event, account)
+          && (action === 'models' || (this.route(scope)?.owner === owner && this.route(scope)?.n === selected.n));
+        try {
+          if (action === 'model') {
+            const settings = await reader.settings(selected.thread, signal);
+            return current() ? formatSettings(selected.n, settings, say) : changed;
+          }
+          const [catalog, cli] = await Promise.all([
+            reader.models(signal), (this.options.inspectCli ?? inspectCloudExec)(this.options.bin),
+          ]);
+          return current() ? formatCatalog(catalog, cli, say) : changed;
+        } catch (error) { return current() ? modelReadError(error, say) : changed; }
+        finally { this.controllers.delete(controller); }
       }
       case 'list':
         return this.listSessions(event, owner, account, command!, label);
@@ -365,6 +394,13 @@ export class WeixinCloudSessions {
     const explicitNew = command?.action === 'new';
     const previous = explicitNew ? null : draft;
     const staging = hasMedia || command?.imageRequested || (!!previous && !confirming);
+    if (command?.cloudOptionError) {
+      if (action === 'reply' && ['--model', '-m'].includes(command.cloudOptionError)) {
+        return say('已有云端会话沿用保存的模型。请用 /nc -m <模型> <任务> 新建会话。',
+          'Resume keeps the saved model. Start a new Cloud thread with /nc -m <model> <task>.');
+      }
+      return modelUsage(say);
+    }
     if (command?.environmentError || (command?.environmentId && !arg.trim() && !staging)
       || (environmentId && !/^[a-z0-9][a-z0-9._-]{0,255}$/i.test(environmentId) && (explicitNew || waiting))) {
       return say('用 /nc -e <环境ID> <任务> 指定云端环境。', 'Use /nc -e <environment-id> <prompt>.');
@@ -385,6 +421,17 @@ export class WeixinCloudSessions {
       return lost;
     }
     if (waiting && action === 'reply') action = 'new';
+    const selection: CloudSelection = {
+      model: command?.cloudModel ?? previous?.model,
+      effort: command?.cloudEffort ?? previous?.effort,
+    };
+    const changingSettings = !!(selection.model || selection.effort);
+    if (changingSettings) {
+      if ((selection.model && (!validCloudModel(selection.model) || action !== 'new'))
+        || (selection.effort && !validCloudEffort(selection.effort))
+        || (action === 'new' && !selection.model) || (!arg.trim() && !staging)) return modelUsage(say);
+      if (!reader) return modelLoginHint(say);
+    }
     const arm = explicitNew && !arg.trim() && !staging && !command.literal;
     if (!arm && !arg.trim() && !staging) return say('请发送文字任务。', 'Please send a text prompt.');
     if (action === 'reply' && !selected) {
@@ -422,7 +469,7 @@ export class WeixinCloudSessions {
         const staged = this.uploads.stage(scope, {
           binding, account: cloudAccountLabel(account.identity, !account.personal, say),
           n: action === 'new' ? waitingForTask : selected.n, threadId: expectedThread ?? undefined,
-          environmentId: env, project,
+          environmentId: env, project, ...selection,
         }, event, arg, previous);
         return uploadPreview(staged, say);
       } catch (error) {
@@ -431,25 +478,39 @@ export class WeixinCloudSessions {
       }
     }
     let images: CloudImage[] | undefined;
-    if (confirming) {
+    if (confirming || changingSettings) {
       const controller = new AbortController();
+      const signal = controller.signal;
       this.preparing.set(scope, controller);
       this.controllers.add(controller);
+      const changed = say('账号或目标已改变，未提交任务。请核对 /st。', 'The account or destination changed. No task sent. Check /st.');
+      const current = () => !signal.aborted && this.sameAccount(event, account)
+        && (!confirming || this.uploads.get(scope, binding) === draft);
       try {
         const cli = await (this.options.inspectCli ?? inspectCloudExec)(this.options.bin);
-        if (!cli.cloud || (environmentId && !cli.cloudEnvironment) || !(expectedThread ? cli.cloudResumeImages : cli.cloudImages)) {
+        if (!current()) return changed;
+        if (!cli.cloud || (!expectedThread && environmentId && !cli.cloudEnvironment)
+          || (confirming && !(expectedThread ? cli.cloudResumeImages : cli.cloudImages))
+          || (selection.model && !cli.cloudModel)
+          || (selection.effort && !(expectedThread ? cli.cloudResumeEffort : cli.cloudEffort))) {
           throw new CloudTurnError('unsupported_cli');
         }
-        images = await prepareCloudImages(draft.images, arg, controller.signal);
-        if (controller.signal.aborted || !this.sameAccount(event, account) || this.uploads.get(scope, binding) !== draft
-          || (draft.project && cloudProject(this.options.cwd) !== draft.project)) return lost;
+        if (confirming) images = await prepareCloudImages(draft.images, arg, signal);
+        if (!current()) return changed;
+        if (changingSettings || (reader && confirming && expectedThread)) {
+          const problem = await validateCloudSelection(reader, selection, expectedThread, confirming, signal, say);
+          if (!current()) return changed;
+          if (problem) return problem + '\n' + say('任务未提交。', 'No task was sent.');
+        }
+        if (confirming && draft.project && cloudProject(this.options.cwd) !== draft.project) return lost;
       } catch (error) {
-        if (controller.signal.aborted) return lost;
-        return describeError(error instanceof CloudImageError || error instanceof CloudTurnError ? error.code : 'image', english);
+        if (!current()) return changed;
+        if (error instanceof CloudImageError || error instanceof CloudTurnError) return describeError(error.code, english);
+        return modelReadError(error, say) + '\n' + say('任务未提交。', 'No task was sent.');
       } finally {
         this.preparing.delete(scope);
         this.controllers.delete(controller);
-        if (this.uploads.get(scope, binding) === draft) this.uploads.clear(scope);
+        if (confirming && this.uploads.get(scope, binding) === draft) this.uploads.clear(scope);
       }
     }
     let n: number, runId: number;
@@ -487,15 +548,18 @@ export class WeixinCloudSessions {
         ...(account.personal ? { authPath: account.personal.authPath, codexHome: account.personal.codexHome, expectedIdentity: account.identity } : {}),
         ...(expectedThread ? {threadId: expectedThread} : {environmentId}),
         ...(images ? { images, imageRoot: this.imageRoot } : {}),
+        ...(changingSettings ? selection : {}),
       });
       recordThread(result.threadId);
       if (!result.text?.trim()) throw new Error('No Cloud reply');
       this.db.prepare("UPDATE runs SET state='done', reply=? WHERE id=?").run(result.text, runId);
-      if (!this.sameAccount(event, account)) return say('云端请求已结束。切回提交时的账号后用 /cloud result 查看。', 'The Cloud request finished. Switch back to its account and use /cloud result.');
+      const receipt = changingSettings && this.sameAccount(event, account)
+        ? await selectionReceipt(reader, selection, result.threadId, controller.signal, say) : '';
+      if (controller.signal.aborted || !this.sameAccount(event, account)) return say('云端请求已结束。切回提交时的账号后用 /cloud result 查看。', 'The Cloud request finished. Switch back to its account and use /cloud result.');
       const current = action === 'new' ? this.route(scope) : null;
       const followup = current?.owner === owner && current.n === n
         ? say('。直接发文字可继续此云端会话。', '. Send plain text to continue this Cloud session.') : '';
-      return say(`云端会话 #${n}`, `Cloud #${n}`) + followup + '\n' + result.text;
+      return say(`云端会话 #${n}`, `Cloud #${n}`) + followup + (receipt ? '\n' + receipt : '') + '\n' + result.text;
     } catch (err) {
       const code = controller.signal.aborted ? 'interrupted' : typeof err === 'object' && err && 'code' in err ? String(err.code) : 'failed';
       if (!controller.signal.aborted) this.db.prepare("UPDATE runs SET state=?,error=? WHERE id=?").run(
@@ -639,11 +703,12 @@ export class WeixinCloudSessions {
 }
 
 function safeCode(code: string) {
-  return ['timeout','interrupted','needs_input','auth','environment','failed','protocol','output_limit','launch','unsupported_cli','image','image_limit'].includes(code) ? code : 'failed';
+  return ['timeout','interrupted','needs_input','auth','environment','failed','protocol','output_limit','launch','unsupported_cli','image','image_limit','selection'].includes(code) ? code : 'failed';
 }
 
 function describeError(code: string, english: boolean): string {
   const descriptions: Record<string, [string,string]> = {
+    selection: ['云端未接受模型或推理强度。用 /ms -c 查看可选项，并核对云端会话。', 'Cloud rejected the model or effort. Check /ms -c and the Cloud thread.'],
     image: ['附件和说明均未提交。请重发静态 PNG 或 JPEG 截图，或用 /cl -x 取消。', 'Attachments were not submitted. Resend static PNG or JPEG screenshots, or cancel with /cl -x.'],
     image_limit: ['附件和说明均未提交。最多 4 张，请压缩截图或缩短说明后重发，或用 /cl -x 取消。', 'Attachments were not submitted. Send up to 4 smaller images or a shorter prompt, or cancel with /cl -x.'],
     timeout: ['等待云端回复超时，请先在 Codex Cloud 核对进度。', 'Timed out waiting for Cloud. Check Codex Cloud before resubmitting.'],

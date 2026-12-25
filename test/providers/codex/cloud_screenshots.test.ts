@@ -178,6 +178,13 @@ test('installed CLI parses new and resumed Cloud images in an empty, isolated lo
     const imagesSupported = target.threadId ? flags.cloudResumeImages : flags.cloudImages;
     await assert.rejects(runCloudTurn({ ...base, ...target }), { code: imagesSupported ? 'auth' : 'unsupported_cli' });
     assert.deepEqual(readdirSync(imageRoot), []);
+    if (!flags.cloud) continue;
+    const advanced = target.threadId ? flags.cloudResumeEffort : (flags.cloudModel && flags.cloudEffort);
+    if (advanced) {
+      await assert.rejects(runCloudTurn({ ...base, ...target, effort: 'high',
+        ...(target.threadId ? {} : { model: 'example-model' }) }), { code: 'auth' });
+      assert.deepEqual(readdirSync(imageRoot), []);
+    }
   }
   assert.equal(existsSync(path.join(home, 'auth.json')), false);
 });

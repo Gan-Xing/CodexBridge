@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { CodexAppClient } from './app_client.js';
-import { CloudDirectoryError, listCloudThreads, type ListCloudThreadsOptions } from './cloud_directory.js';
+import { CloudDirectoryError, listCloudThreads, listCloudModels, readCloudThreadSettings, type CloudMetadataOptions } from './cloud_directory.js';
 import { cloudFileAuthArgs, cloudIdentityFromAuth, cloudLoginEnv, readCloudAuth } from './cloud_identity.js';
 
 interface RefreshClient {
@@ -12,6 +12,8 @@ interface RefreshClient {
 
 interface Dependencies {
   list?: typeof listCloudThreads;
+  models?: typeof listCloudModels;
+  settings?: typeof readCloudThreadSettings;
   createClient?: (home: string) => RefreshClient;
   timeoutMs?: number;
   refreshTimeoutMs?: number;
@@ -38,7 +40,7 @@ function waitFor<T>(task: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-function snapshot(query: ListCloudThreadsOptions) {
+function snapshot(query: CloudMetadataOptions) {
   const state = readCloudAuth(query.authPath);
   if (!query.expectedIdentity || cloudIdentityFromAuth(state) !== query.expectedIdentity) throw new CloudDirectoryError('auth');
   return {
@@ -48,9 +50,12 @@ function snapshot(query: ListCloudThreadsOptions) {
   };
 }
 
-/** Create one directory reader per running bridge so all callers share refreshes for the same login. */
 export function createCloudDirectoryList(bin: string, dependencies: Dependencies = {}): typeof listCloudThreads {
-  const list = dependencies.list ?? listCloudThreads;
+  return createCloudDirectory(bin, dependencies).list;
+}
+
+/** All read-only metadata requests for the same login share an official token refresh. */
+export function createCloudDirectory(bin: string, dependencies: Dependencies = {}) {
   const timeoutMs = dependencies.timeoutMs ?? 50_000;
   const refreshTimeoutMs = dependencies.refreshTimeoutMs ?? 18_000;
   const createClient = dependencies.createClient ?? (home => new CodexAppClient({
@@ -60,7 +65,7 @@ export function createCloudDirectoryList(bin: string, dependencies: Dependencies
   const running = new Map<string, Refresh>();
   const cooldown = new Set<string>();
 
-  async function refresh(query: ListCloudThreadsOptions, old: string, controller: AbortController) {
+  async function refresh(query: CloudMetadataOptions, old: string, controller: AbortController) {
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(refreshTimeoutMs)]);
     checkSignal(signal);
     const current = snapshot(query);
@@ -85,7 +90,7 @@ export function createCloudDirectoryList(bin: string, dependencies: Dependencies
     }
   }
 
-  async function refreshOnce(query: ListCloudThreadsOptions, old: string, signal: AbortSignal) {
+  async function refreshOnce(query: CloudMetadataOptions, old: string, signal: AbortSignal) {
     checkSignal(signal);
     const key = JSON.stringify([query.authPath, query.expectedIdentity]);
     let pending = running.get(key);
@@ -106,14 +111,14 @@ export function createCloudDirectoryList(bin: string, dependencies: Dependencies
     }
   }
 
-  return async options => {
+  const reader = <T extends CloudMetadataOptions, R>(read: (query: T) => Promise<R>) => async (options: T) => {
     const deadline = AbortSignal.timeout(timeoutMs);
     const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
     const query = { ...options, signal };
     checkSignal(signal);
     const before = snapshot(query);
     try {
-      return await waitFor(list(query), signal);
+      return await waitFor(read(query), signal);
     } catch (error) {
       checkSignal(signal);
       if (!(error instanceof CloudDirectoryError) || error.code !== 'auth') throw error;
@@ -122,6 +127,11 @@ export function createCloudDirectoryList(bin: string, dependencies: Dependencies
     if (current.fingerprint === before.fingerprint) await refreshOnce(query, before.fingerprint, signal);
     checkSignal(signal);
     snapshot(query);
-    return waitFor(list(query), signal);
+    return waitFor(read(query), signal);
+  };
+  return {
+    list: reader(dependencies.list ?? listCloudThreads),
+    models: reader(dependencies.models ?? listCloudModels),
+    settings: reader(dependencies.settings ?? readCloudThreadSettings),
   };
 }

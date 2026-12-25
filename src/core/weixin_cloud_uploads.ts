@@ -2,10 +2,11 @@ import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { checkCloudImageBudget, CloudImageError, maxCloudImages, snapshotCloudImage, type CloudImage } from '../providers/codex/cloud_images.js';
+import type { CloudSelection } from '../providers/codex/cloud_models.js';
 import type { InboundTextEvent } from '../types/platform.js';
 
 type Say = (zh: string, en: string) => string;
-export interface UploadTarget {
+export interface UploadTarget extends CloudSelection {
   binding: string;
   account: string;
   n: number;
@@ -50,6 +51,9 @@ export function uploadPreview(upload: CloudUpload, say: Say) {
     : say('新建云端会话 · ', 'New Cloud session · ') + (upload.environmentId ?? upload.project);
   const summary = [upload.account, destination,
     say('已暂存 ' + count + ' 张截图，尚未上传。', count + (count === 1 ? ' image' : ' images') + ' staged locally. Nothing uploaded.')];
+  if (upload.model || upload.effort) {
+    summary.push(say('云端会保留 ', 'Cloud saves ') + [upload.model, upload.effort].filter(Boolean).join(' · '));
+  }
   if (upload.prompt.trim()) {
     const preview = [...upload.prompt.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim()];
     summary.push(say('说明 · ', 'Prompt · ') + preview.slice(0, 120).join('') + (preview.length > 120 ? '…' : ''));

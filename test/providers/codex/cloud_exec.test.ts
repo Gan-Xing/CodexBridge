@@ -194,8 +194,23 @@ test('CLI check detects Cloud support independently when a schema export is unav
     `);
     assert.deepEqual(await checkCodexCli(bin), {
       version: '0.180.0', appServer: true, deviceLogin: true, cloud, cloudEnvironment: cloud,
-      cloudImages: false, cloudResumeImages: false, protocol: null,
+      cloudImages: false, cloudResumeImages: false, cloudModel: false, cloudEffort: false, cloudResumeEffort: false, protocol: null,
     });
   }
   assert.equal((await checkCodexCli(path.join(cwd, 'missing'))).version, null);
+});
+
+test('CLI passes explicit Cloud settings only as separate flags, and only permits model selection at creation', async t => {
+  const options = fixture(t, success);
+  const args = () => JSON.parse(readFileSync(path.join(options.cwd, 'invocation'), 'utf8')).args;
+  await assert.rejects(runCloudTurn({ ...options, threadId, model: 'example' }), { code: 'selection' });
+  await assert.rejects(runCloudTurn({ ...options, model: '--env=other' }), { code: 'selection' });
+  await assert.rejects(runCloudTurn({ ...options, effort: 'high --another-option' }), { code: 'selection' });
+  assert.equal(existsSync(path.join(options.cwd, 'invocation')), false);
+  await runCloudTurn({ ...options, model: 'example-model', effort: 'high', environmentId: 'env-id' });
+  assert.deepEqual(args(), ['exec', '--cloud', '--json', '--model', 'example-model', '--effort', 'high', '--env', 'env-id', '-']);
+  await runCloudTurn({ ...options, threadId, effort: 'low' });
+  assert.deepEqual(args(), ['exec', '--cloud', '--json', '--effort', 'low', 'resume', threadId, '-']);
+  await runCloudTurn({ ...options, threadId });
+  assert.deepEqual(args(), ['exec', '--cloud', '--json', 'resume', threadId, '-']);
 });

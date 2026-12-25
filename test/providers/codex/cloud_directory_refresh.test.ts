@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { CloudDirectoryError, listCloudThreads } from '../../../src/providers/codex/cloud_directory.js';
-import { createCloudDirectoryList } from '../../../src/providers/codex/cloud_directory_refresh.js';
+import { createCloudDirectory, createCloudDirectoryList } from '../../../src/providers/codex/cloud_directory_refresh.js';
 
 const page = { items: [], nextCursor: 'opaque-next' };
 const auth = () => new CloudDirectoryError('auth');
@@ -157,4 +157,34 @@ test('shutdown cancels an abandoned refresh, timeout bounds the RPC, and account
     await closed.promise;
     assert.equal(lists, 1);
   }
+});
+
+test('directory, model catalog and settings reads share one token refresh for a personal login', async t => {
+  const f = fixture(t);
+  const gate = deferred();
+  let count = 0;
+  let refreshed = false;
+  const read = async <T>(data: T) => {
+    if (!refreshed) throw auth();
+    return data;
+  };
+  const settings = { model: 'model-1', effort: 'low' };
+  const client = createCloudDirectory('codex', {
+    list: () => read(page), models: () => read([]), settings: () => read(settings),
+    createClient: () => ({
+      async start() {}, async stop() {},
+      async request(method) {
+        assert.equal(method, 'account/read');
+        count++;
+        await gate.promise;
+        f.save('refreshed');
+        refreshed = true;
+      },
+    }),
+  });
+  const waiting = Promise.all([client.list(f), client.models(f), client.settings({ ...f, threadId: 'test-id' })]);
+  await new Promise(resolve => setImmediate(resolve));
+  gate.resolve();
+  assert.deepEqual(await waiting, [page, [], settings]);
+  assert.equal(count, 1);
 });
