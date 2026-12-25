@@ -6041,7 +6041,7 @@ test('permissions help after a mode leaves the access setting unchanged', async 
   assert.deepEqual(runtime.services.bridgeSessions.getSessionSettings(session.id), settings);
 });
 
-test('/allow -h and /deny -h mention the full-access workaround for approval issues', async () => {
+test('/allow and /deny help recommend checking status without raising permissions', async () => {
   const { runtime } = makeRuntime();
 
   const allowResult = await runtime.services.bridgeCoordinator.handleInboundEvent({
@@ -6057,10 +6057,10 @@ test('/allow -h and /deny -h mention the full-access workaround for approval iss
 
   const allowText = allowResult.messages[0]?.text ?? '';
   const denyText = denyResult.messages[0]?.text ?? '';
-  assert.match(allowText, /\/perm full-access/);
-  assert.match(allowText, /只对下一轮生效/);
-  assert.match(denyText, /\/perm full-access/);
-  assert.match(denyText, /只对下一轮生效/);
+  for (const help of [allowText, denyText]) {
+    assert.match(help, /\/st 核对状态/);
+    assert.doesNotMatch(help, /full-access|只对下一轮生效/);
+  }
 });
 
 test('/stop reports when there is no active turn to interrupt', async () => {
@@ -13300,6 +13300,7 @@ test('/permissions supports auto-review and custom official modes', async () => 
   });
   assert.equal(autoReview.messages[0]?.text ?? '', '已切换权限模式：替我审批');
   assert.equal(autoReview.messages[3]?.text ?? '', '审查人：auto_review');
+  assert.match(autoReview.messages[4]?.text ?? '', /待确认/);
 
   await runtime.services.bridgeCoordinator.handleInboundEvent({
     platform: 'weixin',
@@ -13319,6 +13320,46 @@ test('/permissions supports auto-review and custom official modes', async () => 
   assert.equal(custom.messages[1]?.text ?? '', '审批策略：由配置文件决定');
   assert.equal(custom.messages[2]?.text ?? '', '沙箱模式：由配置文件决定');
   assert.equal(custom.messages[3]?.text ?? '', '审查人：由配置文件决定');
+});
+
+test('/new preserves explicit reviewer intent while a fresh scope starts with manual review', async () => {
+  const { runtime } = makeRuntime();
+  const scope = { platform: 'weixin', externalScopeId: 'wx-reviewer-rebind' };
+  const send = (text: string) => runtime.services.bridgeCoordinator.handleInboundEvent({ ...scope, text });
+  const open = async () => {
+    const { session } = await send('/new');
+    return runtime.services.bridgeSessions.getSessionSettings(session.bridgeSessionId);
+  };
+  assert.equal((await open()).approvalsReviewer, 'user');
+  await send('/permissions auto-review');
+  const automatic = await open();
+  assert.equal(automatic.permissionsMode, 'auto-review');
+  assert.equal(automatic.approvalsReviewer, 'auto_review');
+  await send('/permissions default-permissions');
+  assert.equal((await open()).approvalsReviewer, 'user');
+  await send('/permissions custom');
+  const custom = await open();
+  assert.equal(custom.permissionsMode, 'custom');
+  assert.equal(custom.approvalsReviewer, null);
+});
+
+test('an unconfirmed approval reviewer is explained without retrying or leaking policy details', async () => {
+  for (const locale of ['zh-CN', 'en']) {
+    const { runtime, openai } = makeRuntime({ locale });
+    let attempts = 0;
+    openai.startTurn = async () => {
+      attempts++;
+      throw Object.assign(new Error('private policy details'), { code: 'CODEX_REVIEWER_UNCONFIRMED' });
+    };
+    const result = await runtime.services.bridgeCoordinator.handleInboundEvent({
+      platform: 'weixin', externalScopeId: 'wx-reviewer-failure', text: 'hello',
+    });
+    assert.equal(attempts, 1);
+    assert.equal(result.meta?.codexTurn?.outputState, 'provider_error');
+    const text = result.meta.codexTurn.errorMessage;
+    assert.match(text, locale === 'en' ? /prompt was not sent/ : /本轮消息未提交/);
+    assert.doesNotMatch(text, /private policy details|full-access/);
+  }
 });
 
 test('bridge coordinator converts Codex turn timeout into a user-visible timeout state', async () => {
@@ -13476,7 +13517,7 @@ test('bridge coordinator rewrites approved execution stalls into a workaround hi
   assert.equal(result.meta?.codexTurn?.outputState, 'provider_error');
   assert.equal(
     result.meta?.codexTurn?.errorMessage,
-    '审批已通过，但 Codex 未继续执行。可先 /stop，再发送 /perm full-access，然后 /retry 重新执行；该设置仅对下一轮生效。',
+    '审批已通过，但 Codex 未继续执行。请用 /st 查看状态，核对已执行的操作后再决定是否用 /retry 重试。',
   );
 });
 

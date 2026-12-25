@@ -1617,9 +1617,7 @@ test('CodexProviderPlugin maps official four-mode permissions into runtime overr
   });
   assert.equal(seenThreadStarts[0]?.approvalPolicy, 'on-request');
   assert.equal(seenThreadStarts[0]?.sandboxMode, 'workspace-write');
-  assert.deepEqual(seenThreadStarts[0]?.configOverrides, {
-    approvals_reviewer: 'auto_review',
-  });
+  assert.equal(seenThreadStarts[0]?.approvalsReviewer, 'auto_review');
 
   await plugin.startTurn({
     providerProfile: makeProfile(),
@@ -1640,5 +1638,21 @@ test('CodexProviderPlugin maps official four-mode permissions into runtime overr
   });
   assert.equal(seenTurnStarts[0]?.approvalPolicy, null);
   assert.equal(seenTurnStarts[0]?.sandboxMode, null);
-  assert.equal(seenTurnStarts[0]?.configOverrides, null);
+  assert.equal(seenTurnStarts[0]?.approvalsReviewer, null);
+
+  for (const [mode, reviewer] of [
+    ['default-permissions', 'user'], ['auto-review', 'auto_review'], ['full-access', null],
+  ]) {
+    await plugin.startTurn({
+      providerProfile: makeProfile(),
+      bridgeSession: makeBridgeSession(),
+      sessionSettings: makeSessionSettings({ permissionsMode: mode }),
+      event: { platform: 'weixin', externalScopeId: 'wxid_1', text: 'hello' },
+      inputText: 'hello',
+    });
+    const turn = seenTurnStarts.at(-1);
+    assert.equal(turn.approvalsReviewer, reviewer);
+    assert.equal(turn.approvalPolicy, mode === 'full-access' ? 'never' : 'on-request');
+    assert.equal(turn.sandboxMode, mode === 'full-access' ? 'danger-full-access' : 'workspace-write');
+  }
 });

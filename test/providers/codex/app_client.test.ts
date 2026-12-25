@@ -548,7 +548,7 @@ test('CodexAppClient startTurn sends explicit default collaboration settings pay
   assert.equal('personality' in turnStart, false);
 });
 
-test('CodexAppClient startTurn omits permission overrides when none are provided and forwards config overrides', async () => {
+test('CodexAppClient migrates a legacy reviewer to the native turn field and preserves other overrides', async () => {
   const client = new CodexAppClient({
     codexCliBin: 'codex',
   });
@@ -556,6 +556,9 @@ test('CodexAppClient startTurn omits permission overrides when none are provided
   const calls = [];
   client.request = async (method, params) => {
     calls.push([method, params]);
+    if (method === 'thread/resume') {
+      return { thread: { id: 'thread-1' }, approvalsReviewer: 'auto_review' };
+    }
     if (method === 'turn/start') {
       return { turn: { id: 'turn-2' } };
     }
@@ -584,6 +587,7 @@ test('CodexAppClient startTurn omits permission overrides when none are provided
     model: 'gpt-5.4',
     configOverrides: {
       approvals_reviewer: 'auto_review',
+      other: true,
     },
     timeoutMs: 10,
   });
@@ -591,9 +595,8 @@ test('CodexAppClient startTurn omits permission overrides when none are provided
   const turnStart = calls.find(([method]) => method === 'turn/start')?.[1];
   assert.equal('approvalPolicy' in turnStart, false);
   assert.equal('sandboxPolicy' in turnStart, false);
-  assert.deepEqual(turnStart.config, {
-    approvals_reviewer: 'auto_review',
-  });
+  assert.equal(turnStart.approvalsReviewer, 'auto_review');
+  assert.deepEqual(turnStart.config, { other: true });
   assert.deepEqual(turnStart.settings, {
     model: 'gpt-5.4',
   });

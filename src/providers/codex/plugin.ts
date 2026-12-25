@@ -136,7 +136,7 @@ export class CodexProviderPlugin {
       model: modelInfo?.model ?? null,
       approvalPolicy: permissionOverrides.approvalPolicy,
       sandboxMode: permissionOverrides.sandboxMode,
-      configOverrides: permissionOverrides.configOverrides,
+      approvalsReviewer: permissionOverrides.approvalsReviewer,
       ephemeral,
     });
   }
@@ -361,7 +361,7 @@ export class CodexProviderPlugin {
       personality,
       approvalPolicy: permissionOverrides.approvalPolicy,
       sandboxMode: permissionOverrides.sandboxMode,
-      configOverrides: permissionOverrides.configOverrides,
+      approvalsReviewer: permissionOverrides.approvalsReviewer,
       collaborationMode: normalizeCodexCollaborationMode(sessionSettings?.collaborationMode ?? null),
       developerInstructions,
       onProgress,

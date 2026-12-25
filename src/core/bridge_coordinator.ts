@@ -5908,7 +5908,9 @@ export class BridgeCoordinator {
       this.t('coordinator.status.approvalPolicy', { value: formatApprovalPolicyValue(resolved, this.currentI18n) }),
       this.t('coordinator.status.sandboxMode', { value: formatSandboxModeValue(resolved, this.currentI18n) }),
       this.t('coordinator.status.approvalsReviewer', { value: formatApprovalsReviewerValue(resolved, this.currentI18n) }),
-      this.t('coordinator.permissions.nextTurn'),
+      this.t(resolved.permissionsMode === 'default-permissions' || resolved.permissionsMode === 'auto-review'
+        ? 'coordinator.permissions.reviewerPending'
+        : 'coordinator.permissions.nextTurn'),
     ], buildSessionMeta(session));
   }
 
@@ -12118,6 +12120,8 @@ export class BridgeCoordinator {
       serviceTier: currentSettings?.serviceTier ?? null,
       collaborationMode: currentSettings?.collaborationMode ?? null,
       personality: currentSettings?.personality ?? null,
+      permissionsMode: currentSettings?.permissionsMode ?? null,
+      approvalsReviewer: currentSettings?.approvalsReviewer ?? null,
       accessPreset: currentSettings?.accessPreset ?? null,
       approvalPolicy: currentSettings?.approvalPolicy ?? null,
       sandboxMode: currentSettings?.sandboxMode ?? null,
@@ -20605,6 +20609,12 @@ function classifyTurnFailure(error, i18n: Translator) {
     return {
       outputState: 'provider_error',
       errorMessage: i18n.t('runtime.error.unsupportedChatgptModel'),
+    };
+  }
+  if (error?.code === 'CODEX_REVIEWER_UNCONFIRMED') {
+    return {
+      outputState: 'provider_error',
+      errorMessage: i18n.t('runtime.error.reviewerUnconfirmed'),
     };
   }
   if (isApprovedExecutionStallError(error)) {
