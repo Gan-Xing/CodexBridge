@@ -463,6 +463,7 @@ Notes:
 - `/goal` now talks to the native Codex thread goal RPC instead of injecting bridge-only goal text
 - it operates on the current bound persistent Codex thread, so run `/new` or send a normal message first if no thread is bound yet
 - an active goal can be idle. Check `/st` for the current turn. A running turn may finish its current work after a pause
+- Codex can start work immediately when you set or resume a goal. The bridge requests an interruption and reads back the goal. Work already performed can persist
 - `blocked` means the goal cannot proceed. When this thread has a pending approval, send `/allow` without a number to inspect it
 - `usageLimited` indicates a usage limit, while `budgetLimited` means the goal reached its own budget
 - unknown or missing states appear as unconfirmed. If a change is unconfirmed, check `/goal` before retrying

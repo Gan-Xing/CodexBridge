@@ -16,6 +16,49 @@ test('CodexAppClient does not invent an active state for an incomplete thread go
   }
 });
 
+test('goal updates read the state after stopping the automatic turn, without repeating the mutation', async () => {
+  for (const scenario of ['active', 'blocked', 'usageLimited', 'other-thread', 'replacement', 'unavailable', 'cleared']) {
+    const client = new CodexAppClient({ codexCliBin: 'codex' });
+    const calls: string[] = [];
+    const goal = { threadId: 'thread-1', objective: 'test', status: 'active' };
+    client.request = async (method, params) => {
+      calls.push(method);
+      assert.equal(params.threadId, 'thread-1');
+      if (method === 'thread/goal/set') {
+        client.handleMessage(JSON.stringify({
+          method: 'turn/started', params: { threadId: 'thread-1', turn: { id: 'automatic' } },
+        }));
+        return { goal };
+      }
+      if (method === 'turn/interrupt') {
+        assert.equal(params.turnId, 'automatic');
+        if (scenario === 'blocked') throw new Error('already finished');
+        return {};
+      }
+      assert.equal(method, 'thread/goal/get');
+      if (scenario === 'unavailable') throw new Error('private transport error');
+      if (scenario === 'other-thread') return { goal: { ...goal, threadId: 'thread-2' } };
+      if (scenario === 'replacement') return { goal: { ...goal, objective: 'another goal' } };
+      if (scenario === 'cleared') return { goal: null };
+      return { goal: { ...goal, status: scenario } };
+    };
+    const result = await client.setThreadGoal({ threadId: 'thread-1', status: 'active', suppressAutoTurn: true });
+    const expected = ['active', 'blocked', 'usageLimited'].includes(scenario) ? scenario : null;
+    assert.equal(result?.status ?? null, expected, scenario);
+    assert.deepEqual(calls, ['thread/goal/set', 'turn/interrupt', 'thread/goal/get']);
+    assert.equal(client.listenerCount('notification'), 0);
+  }
+});
+
+test('goals from a different thread or objective never confirm a change', async () => {
+  const client = new CodexAppClient({ codexCliBin: 'codex' });
+  client.request = async () => ({ goal: { threadId: 'other', objective: 'private', status: 'active' } });
+  assert.equal(await client.getThreadGoal('thread-1'), null);
+  assert.equal(await client.setThreadGoal({ threadId: 'thread-1', status: 'active' }), null);
+  client.request = async () => ({ goal: { threadId: 'thread-1', objective: 'old', status: 'active' } });
+  assert.equal(await client.setThreadGoal({ threadId: 'thread-1', objective: 'new' }), null);
+});
+
 function expectedProviderNativeImageArtifact(imagePath: string, sizeBytes: number) {
   return {
     kind: 'image',

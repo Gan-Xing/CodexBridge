@@ -664,7 +664,7 @@ export class CodexAppClient extends EventEmitter {
     const result: any = await this.request('thread/goal/get', {
       threadId,
     }, { timeoutMs: 10_000 });
-    return mapThreadGoal(result?.goal ?? null);
+    return mapThreadGoal(result?.goal, threadId);
   }
 
   async setThreadGoal({
@@ -698,7 +698,13 @@ export class CodexAppClient extends EventEmitter {
         });
       }
     }
-    return mapThreadGoal(result?.goal ?? null);
+    const saved = mapThreadGoal(result?.goal, threadId);
+    if (!saved || (objective != null && saved.objective !== objective.trim())) return null;
+    if (!suppressAutoTurn) return saved;
+    // The automatic turn can finish or become blocked before interruption.
+    // Confirm the same goal after that transition, without retrying the write.
+    const current = await this.getThreadGoal(threadId).catch(() => null);
+    return current?.objective === saved.objective ? current : null;
   }
 
   async clearThreadGoal(threadId: string): Promise<boolean> {
@@ -2889,7 +2895,7 @@ function summarizeRpcParams(method: string, params: any) {
     case 'thread/goal/set':
       return {
         threadId: String(params?.threadId ?? ''),
-        objective: typeof params?.objective === 'string' ? params.objective : null,
+        hasObjective: typeof params?.objective === 'string',
         status: typeof params?.status === 'string' ? params.status : null,
       };
     case 'thread/compact/start':
@@ -2938,7 +2944,10 @@ function summarizeRpcResult(method: string, result: any) {
   switch (method) {
     case 'thread/goal/get':
     case 'thread/goal/set':
-      return mapThreadGoal(result?.goal ?? null);
+      return result?.goal ? {
+        threadId: result.goal.threadId ?? result.goal.thread_id ?? null,
+        status: typeof result.goal.status === 'string' ? result.goal.status : 'unknown',
+      } : null;
     case 'thread/goal/clear':
       return {
         cleared: result?.cleared === true,
@@ -3002,8 +3011,8 @@ function summarizeThreadReadResult(thread: any) {
   };
 }
 
-function mapThreadGoal(raw: any): ProviderThreadGoal | null {
-  if (!raw || typeof raw !== 'object') {
+function mapThreadGoal(raw: any, threadId: string): ProviderThreadGoal | null {
+  if (!raw || typeof raw !== 'object' || (raw.threadId ?? raw.thread_id) !== threadId) {
     return null;
   }
   const objective = typeof raw.objective === 'string' ? raw.objective.trim() : '';
@@ -3011,7 +3020,7 @@ function mapThreadGoal(raw: any): ProviderThreadGoal | null {
     return null;
   }
   return {
-    threadId: String(raw.threadId ?? raw.thread_id ?? ''),
+    threadId,
     objective,
     status: typeof raw.status === 'string' && raw.status.trim() ? raw.status.trim() : 'unknown',
     tokenBudget: Number.isFinite(raw.tokenBudget) ? Number(raw.tokenBudget) : null,
