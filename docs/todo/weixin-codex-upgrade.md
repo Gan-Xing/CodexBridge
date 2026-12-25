@@ -14,9 +14,9 @@
 
 ### 回归步骤
 
-1. 使用 Node.js 24 或仓库支持的更新版本。首次安装运行 `npm ci`。执行 `npm run typecheck`、`npm run build` 和 `npm test`。
+1. 使用 Node.js 24 或仓库支持的更新版本。首次安装运行 `npm ci`。执行 `npm run typecheck`、`npm run typecheck:js`、`npm run build` 和 `npm test`。
 2. 在服务使用的环境中执行 `npm run codex:check -- --local`。需要云端时再执行 `npm run codex:check`。检查会导出临时接口定义并清理，不能代替账号登录或仓库授权检查。
-3. 更新 CLI 时运行下列可选集成测试。指定实际可执行文件的绝对路径。测试隔离用户目录，通过本机模拟模型响应验证真实 app-server，普通测试默认跳过这项。
+3. 更新 CLI 时运行下列可选集成测试。指定实际可执行文件的绝对路径。测试从模拟私聊进入微信命令路由，经过 `/new`、`/perm` 和提供方，再回读真实 app-server。测试隔离用户目录，使用本机模拟模型响应，普通测试默认跳过这项。
 
 ```bash
 CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/codex/approval_reviewer_integration.test.ts
@@ -27,7 +27,7 @@ CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/code
 | 0.172.0-alpha.2 | 通过 | 缺少 `--cloud`、`--env` | stdio 与 WebSocket 均通过 |
 | 0.180.0 | 通过 | 通过 | stdio 与 WebSocket 均通过 |
 
-每种连接分别从人工和自动模式开始，依次验证首次发消息前切换、已有会话切换、反向切换、保持设置及断开后恢复。每轮检查实际审查人、审批策略和沙箱。两版合计 40 轮。模拟响应没有发起需要授权的操作。
+每种连接分别从人工和自动模式开始，依次验证首次发消息前切换、已有会话切换、反向切换、保持设置及断开后恢复。每轮检查实际审查人、审批策略和沙箱。两版合计 40 轮。另有回归测试覆盖核对期间断线、会话关闭、归档和审查人数据缺失。模拟响应没有发起需要授权的操作。
 
 ### 上线前的真机核对
 
@@ -76,3 +76,4 @@ CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/code
 | 日期 | 进展 | 证据与接续点 |
 | --- | --- | --- |
 | 2026-12-25 | 第一阶段开发 | 目标状态 `0a698d5`、审批切换 `edad371`、CLI 适配 `f65a22c`。已进行隔离验证，待真机验收。下一项 2.1。 |
+| 2026-12-25 | 第一阶段复验 | 可选集成测试 `c16985b`，经微信命令路由复验和断线保护 `67ce4a9`。Linux、Node.js 24 下构建和两项类型检查通过。主测试 715 项通过、39 项跳过。四个子包合计 336 项通过、1 项跳过，依赖边界与类型检查通过。两版 CLI 的可选测试另行通过。未部署生产服务。 |
