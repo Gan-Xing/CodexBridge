@@ -63,6 +63,7 @@ interface WeixinInboundPayload extends WeixinMessage {
 
 interface WeixinInboundMetadata extends Record<string, unknown> {
   weixin: {
+    accountId: string;
     senderId: string;
     roomId: string | null;
     chatType: 'group' | 'dm';
@@ -355,6 +356,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       attachments,
       metadata: {
         weixin: {
+          accountId: this.config.accountId,
           senderId,
           roomId: scope.chatType === 'group' ? scope.externalScopeId : null,
           chatType: scope.chatType,

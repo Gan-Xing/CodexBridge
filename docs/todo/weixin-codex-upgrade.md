@@ -1,8 +1,8 @@
 # 微信端 Codex 适配计划
 
-更新于 2026-12-25。[第一阶段 PR #35](https://github.com/Gan-Xing/CodexBridge/pull/35) 已完成代码和自动化回归，真实微信私聊和生产账号还没有联调。第二至第四阶段均为计划，文中的交互示例尚未上线。
+更新于 2026-12-25。[第一阶段 PR #35](https://github.com/Gan-Xing/CodexBridge/pull/35) 已完成代码和自动化回归，真实微信私聊和生产账号还没有联调。第二阶段正在开发。第三、第四阶段为计划。
 
-**下次从 2.1 开始。** 先在同一私聊有本地任务运行时复现“补充要求被当作忙碌消息拒收”，再接 `turn/steer`。保留现有 `/stop`、审批、投递恢复和云端路由。每完成一项，在本文件勾选并记录验证范围、提交或 PR、未验证项和下一步。
+**下一步是 2.2。** 接入计划模式追问和微信回答。每完成一项，在本文件勾选并记录验证范围、提交或 PR、未验证项和下一步。
 
 ## 1. 兼容性与可信状态
 
@@ -46,9 +46,9 @@ CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/code
 
 ### 2.1 中途补充要求
 
-- [ ] 从 [微信消息调度](../../src/runtime/weixin_bridge_runtime.ts) 的 `scheduleInboundEvent` 入手。先写测试，再在忙碌拒收之前识别明确的“补充”意图。普通消息保持原行为。区分“补充这轮”和“下一轮再做”。
-- [ ] 经过 [会话协调器](../../src/core/bridge_coordinator.ts) 和 [活动任务记录](../../src/core/active_turn_registry.ts) 取得当前私聊的提供方、会话及回合。通过提供方接口接入 [turn/steer](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/schema/json/v2/TurnSteerParams.json)，传入 `threadId`、`expectedTurnId` 和文本。
-- [ ] 验收同轮只送一次，错回合、刚结束、已停止、重连中以及切换会话时不误投。消息回执不确定时不自动重复提交。说明补充无法撤销已执行操作。云端不走本地接口。
+- [x] 从 [微信消息调度](../../src/runtime/weixin_bridge_runtime.ts) 的 `scheduleInboundEvent` 入手。先写测试，再在忙碌拒收之前识别明确的“补充”意图。普通消息保持原行为。区分“补充这轮”和“下一轮再做”。
+- [x] 经过 [会话协调器](../../src/core/bridge_coordinator.ts) 和 [活动任务记录](../../src/core/active_turn_registry.ts) 取得当前私聊的提供方、会话及回合。通过提供方接口接入 [turn/steer](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/schema/json/v2/TurnSteerParams.json)，传入 `threadId`、`expectedTurnId` 和文本。
+- [x] 验收同轮只送一次，错回合、刚结束、已停止、重连中以及切换会话时不误投。消息回执不确定时不自动重复提交。说明补充无法撤销已执行操作。云端不走本地接口。
 
 ### 2.2 在微信回答 Codex 的问题
 
@@ -82,3 +82,4 @@ CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/code
 | 2026-12-25 | 第一阶段开发 | 目标状态 `0a698d5`、审批切换 `edad371`、CLI 适配 `f65a22c`。已进行隔离验证，待真机验收。下一项 2.1。 |
 | 2026-12-25 | 提前到达的审批 | 可选集成测试 `c16985b`，微信命令路由复验和断线保护 `67ce4a9`。`320e5ae` 修复任务启动期间漏掉的审批提示。两版 CLI 的 40 轮回读及 4 轮拒绝测试通过。 |
 | 2026-12-25 | 目标回读与最终回归 | [#35](https://github.com/Gan-Xing/CodexBridge/pull/35) 在两版真实 CLI 的两种连接上分别模拟恢复后立刻受阻，4 次均正确提示。Linux、Node.js 24 构建、两项类型检查及四个子包的边界与类型检查通过。主测试 718 项通过、39 项跳过，子包合计 336 项通过、1 项跳过，零失败。尚未部署。下次从 2.1 开始。 |
+| 2026-12-25 | 2.1 本地任务补充 | `/补充`、`/steer` 和 `/su` 只发往当前私聊绑定的回合。旧版 WebSocket 偶发 `list_turns is not supported yet`，现改为继续监听同轮通知。修复后两版 CLI 共 28 次隔离补充测试通过，未接生产微信。下一项 2.2。 |

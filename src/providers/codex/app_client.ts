@@ -9,6 +9,7 @@ import type { ApprovalsReviewer } from '../../types/core.js';
 import { writeSequencedStderrLine } from '../../core/sequenced_stderr.js';
 import { readCodexAccountIdentity } from './auth_state.js';
 import { createCodexCliLaunchSpec } from './cli_command.js';
+import { CodexTurnControl } from './turn_control.js';
 import type {
   ProviderAppInfo,
   ProviderApprovalRequest,
@@ -374,6 +375,13 @@ export class CodexAppClient extends EventEmitter {
 
   // Only observations from the current app-server connection, never a requested value.
   private readonly threadReviewers = new Map<string, ApprovalsReviewer | null>();
+  private readonly turnControls = new Set<CodexTurnControl>();
+
+  private invalidateConnection() {
+    this.threadReviewers.clear();
+    for (const control of this.turnControls) control.close();
+    this.turnControls.clear();
+  }
 
   startPromise: Promise<void> | null;
 
@@ -477,7 +485,7 @@ export class CodexAppClient extends EventEmitter {
   }
 
   async stop(): Promise<void> {
-    this.threadReviewers.clear();
+    this.invalidateConnection();
     this.connected = false;
     this.socket?.close();
     this.socket = null;
@@ -772,6 +780,7 @@ export class CodexAppClient extends EventEmitter {
 
   async startTurn({
     threadId,
+    interactive = false,
     inputText,
     input = null,
     cwd = null,
@@ -792,6 +801,7 @@ export class CodexAppClient extends EventEmitter {
   }: {
     threadId: string;
     inputText: string;
+    interactive?: boolean;
     input?: CodexTurnInput[] | null;
     cwd?: string | null;
     model?: string | null;
@@ -884,29 +894,23 @@ export class CodexAppClient extends EventEmitter {
       requestPayload.personality = personality;
       (requestPayload.settings as Record<string, unknown>).personality = personality;
     }
-    const result: any = await this.request('turn/start', requestPayload, { timeoutMs: 30_000 });
-    const turn = result?.turn;
-    if (!turn?.id) {
-      throw new Error('Codex turn/start returned no turn id');
+    const control = interactive ? new CodexTurnControl(threadId, this) : null;
+    if (control) this.turnControls.add(control);
+    try {
+      const result = await this.request('turn/start', requestPayload, { timeoutMs: 30_000 });
+      const turn = result?.turn;
+      if (!turn?.id) throw new Error('Codex turn/start returned no turn id');
+      const turnId = String(turn.id);
+      control?.bind(turnId);
+      this.logDebug('turn_start_acknowledged', { threadId, turnId, status: String(turn.status ?? '') });
+      await onTurnStarted?.({ turnId, threadId, ...(control ? { control } : {}) });
+      return await this.waitForTurnResult({ threadId, turnId, onProgress, onApprovalRequest, timeoutMs });
+    } finally {
+      if (control) {
+        control.close();
+        this.turnControls.delete(control);
+      }
     }
-    this.logDebug('turn_start_acknowledged', {
-      threadId,
-      turnId: String(turn.id),
-      status: String(turn.status ?? ''),
-    });
-    if (typeof onTurnStarted === 'function') {
-      await onTurnStarted({
-        turnId: String(turn.id),
-        threadId,
-      });
-    }
-    return this.waitForTurnResult({
-      threadId,
-      turnId: String(turn.id),
-      onProgress,
-      onApprovalRequest,
-      timeoutMs,
-    });
   }
 
   async interruptTurn({ threadId, turnId }: { threadId: string; turnId: string }): Promise<void> {
@@ -1319,7 +1323,7 @@ export class CodexAppClient extends EventEmitter {
       });
     });
     this.child.on('exit', () => {
-      this.threadReviewers.clear();
+      this.invalidateConnection();
       this.connected = false;
       this.socket = null;
       this.transportKind = null;
@@ -1391,7 +1395,7 @@ export class CodexAppClient extends EventEmitter {
             this.connected = true;
             ws.addEventListener('message', (message) => this.handleMessage(String(message.data)));
             ws.addEventListener('close', () => {
-              this.threadReviewers.clear();
+              this.invalidateConnection();
               this.connected = false;
               this.socket = null;
             });
@@ -1415,7 +1419,7 @@ export class CodexAppClient extends EventEmitter {
   }
 
   async initialize(): Promise<void> {
-    this.threadReviewers.clear();
+    this.invalidateConnection();
     const handshake = await this.request('initialize', {
       clientInfo: this.clientInfo,
       capabilities: {
@@ -1481,7 +1485,13 @@ export class CodexAppClient extends EventEmitter {
           reject(error);
         },
       });
-      this.send({ jsonrpc: '2.0', id, method, params });
+      try {
+        this.send({ jsonrpc: '2.0', id, method, params });
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error);
+      }
     });
   }
 
@@ -1513,7 +1523,7 @@ export class CodexAppClient extends EventEmitter {
       }
       this.pending.delete(String(message.id));
       if (message.error) {
-        pending.reject(new Error(message.error.message || 'JSON-RPC error'));
+        pending.reject(Object.assign(new Error(message.error.message || 'JSON-RPC error'), { code: 'CODEX_RPC_REJECTED' }));
         return;
       }
       pending.resolve(message.result);
@@ -1521,6 +1531,7 @@ export class CodexAppClient extends EventEmitter {
     }
 
     if ('method' in message) {
+      for (const control of this.turnControls) control.handle(message);
       const threadId = message.params?.threadId;
       if (message.method === 'thread/settings/updated' && this.threadReviewers.has(threadId)) {
         this.recordReviewer(threadId, message.params.threadSettings?.approvalsReviewer);
@@ -2885,6 +2896,8 @@ function summarizeTurnInput(input: CodexTurnInput[]) {
 
 function summarizeRpcParams(method: string, params: any) {
   switch (method) {
+    case 'turn/steer':
+      return { threadId: params.threadId, expectedTurnId: params.expectedTurnId };
     case 'thread/goal/get':
     case 'thread/goal/clear':
     case 'thread/archive':
@@ -3659,7 +3672,8 @@ function isThreadMaterializationPendingError(error) {
 
 function isIncludeTurnsUnsupportedError(error) {
   const message = error instanceof Error ? error.message : String(error);
-  return /ephemeral threads do not support includeTurns/i.test(message);
+  return /ephemeral threads do not support includeTurns/i.test(message)
+    || /\blist_turns is not supported yet\b/i.test(message);
 }
 
 function isRequestTimeoutError(error) {

@@ -360,6 +360,14 @@ export interface ProviderTurnProgress {
   outputKind: string;
 }
 
+/** A capability for one live turn. It must never resume a thread or reconnect. */
+export interface ProviderTurnControl {
+  readonly threadId: string;
+  readonly turnId: string;
+  isLive(): boolean;
+  steer(text: string): Promise<'accepted' | 'rejected' | 'unavailable' | 'uncertain'>;
+}
+
 export type OutputArtifactKind = 'image' | 'file' | 'video' | 'audio';
 
 export interface OutputArtifact {
@@ -483,6 +491,7 @@ export interface ProviderPluginContract {
   }): Promise<void>;
   startTurn(params: {
     providerProfile: ProviderProfile;
+    interactive?: boolean;
     bridgeSession: ProviderTurnSession;
     sessionSettings: ProviderTurnSessionSettings | null;
     event: ProviderTurnEvent;

@@ -5,7 +5,8 @@ import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import { formatPlatformScopeKey } from './contracts.js';
-import { weixinDirectMessageSender } from '../platforms/weixin/direct_message.js';
+import { weixinDirectMessageIdentity, weixinDirectMessageSender } from '../platforms/weixin/direct_message.js';
+import type { ActiveTurnRegistry } from './active_turn_registry.js';
 import { isAgentCommandEnabled } from './command_availability.js';
 import { parseBridgeCommand } from './command_parser.js';
 import { commandRegistry, getCommandDefinition, renderCommandShortcuts } from './command_registry.js';
@@ -108,6 +109,7 @@ import type {
   ProviderSkillInfo,
   ProviderSkillsListResult,
   ProviderTurnProgress,
+  ProviderTurnControl,
 } from '../types/provider.js';
 
 const THREAD_PAGE_SIZE = 5;
@@ -1336,6 +1338,8 @@ export class BridgeCoordinator {
         return this.handleAssistantCommand(event, command.args, 'note', command);
       case 'stop':
         return this.handleStopCommand(event);
+      case 'steer':
+        return this.handleTurnInput(event, command);
       case 'review':
         return this.handleReviewCommand(event, command, options);
       case 'agent':
@@ -1428,7 +1432,7 @@ export class BridgeCoordinator {
         this.t('coordinator.goal.enableHint'),
       ], this.buildScopedSessionMeta(event));
     }
-    const platformAvailable = !['cloud', 'delivery'].includes(requested) || event.platform === 'weixin';
+    const platformAvailable = !['cloud', 'delivery', 'steer'].includes(requested) || event.platform === 'weixin';
     const enabled = requested !== 'agent' || isAgentCommandEnabled();
     const spec = platformAvailable && enabled && getCommandDefinition(requested)?.name === requested
       ? getCommandHelpSpecs(this.currentI18n, event.platform === 'weixin')[requested] : null;
@@ -5980,6 +5984,29 @@ export class BridgeCoordinator {
       return this.handleHelpsCommand(event, ['deny']);
     }
     return this.handleAllowCommand(event, ['3', String(requestIndex)]);
+  }
+
+  private liveBinding(event: InboundTextEvent) {
+    const identity = weixinDirectMessageIdentity(event);
+    if (!identity) return null;
+    const scope = toScopeRef(event);
+    const session = this.bridgeSessions.resolveScopeSession(scope);
+    const binding = (this.activeTurns as ActiveTurnRegistry)?.resolveControl(scope, identity.accountId, session);
+    return binding ? { ...binding, messageId: identity.messageId } : null;
+  }
+
+  private async handleTurnInput(event: InboundTextEvent, command: ParsedBridgeCommand) {
+    const reply = (key: string) => messageResponse([this.t(key)]);
+    if (!weixinDirectMessageIdentity(event)) return reply('weixin.turn.privateOnly');
+    if (event.attachments?.length) return reply('weixin.turn.textOnly');
+    if (!command.tailText.trim()) return reply('weixin.turn.steerHelp');
+    const binding = this.liveBinding(event);
+    if (!binding) return reply('weixin.turn.unavailable');
+    // Claim before the RPC. Even a lost acknowledgement may mean Codex accepted it.
+    if (binding.seen.has(binding.messageId)) return reply('weixin.turn.duplicate');
+    binding.seen.add(binding.messageId);
+    const outcome = await binding.control.steer(command.tailText);
+    return reply('weixin.turn.' + outcome);
   }
 
   async handleStopCommand(event) {
@@ -11510,6 +11537,8 @@ export class BridgeCoordinator {
 
   async startTurnOnSession(session, event, options: StartTurnOptions = {}) {
     const scopeRef = toScopeRef(event);
+    const identity = weixinDirectMessageIdentity(event);
+    const owner = this.activeTurns?.resolveScopeTurn(scopeRef);
     const providerProfile = this.requireProviderProfile(session.providerProfileId);
     const providerPlugin = this.providerRegistry.getProvider(providerProfile.providerKind);
     let sessionSettings = this.bridgeSessions.getSessionSettings(session.id);
@@ -11553,12 +11582,14 @@ export class BridgeCoordinator {
       try {
         result = await providerPlugin.startTurn({
           providerProfile,
+          interactive: Boolean(identity && owner),
           bridgeSession: session,
           sessionSettings,
           event: turnEvent,
           inputText: event.text,
           onProgress: options.onProgress ?? null,
-          onTurnStarted: async (meta: { turnId?: string | null; threadId?: string | null } = {}) => {
+          onTurnStarted: async (meta: { turnId?: string | null; threadId?: string | null; control?: ProviderTurnControl } = {}) => {
+            if (owner && this.activeTurns?.resolveScopeTurn(scopeRef) !== owner) return;
             debugCoordinator('turn_started', {
               platform: scopeRef.platform,
               scopeId: scopeRef.externalScopeId,
@@ -11582,6 +11613,9 @@ export class BridgeCoordinator {
                 }
                 : null,
             }) ?? null;
+            if (identity && active && meta.control) {
+              this.activeTurns.bindControl(active, identity.accountId, meta.control);
+            }
             if (typeof options.onTurnStarted === 'function') {
               await options.onTurnStarted({
                 turnId: meta.turnId ?? null,
@@ -17560,7 +17594,7 @@ function renderCommandCatalog(i18n: Translator, { showGoal, weixin }: { showGoal
     '',
   ];
   for (const { name: commandName } of commandRegistry) {
-    if ((!showGoal && commandName === 'goal') || (!weixin && ['cloud', 'delivery'].includes(commandName))
+    if ((!showGoal && commandName === 'goal') || (!weixin && ['cloud', 'delivery', 'steer'].includes(commandName))
       || (commandName === 'agent' && !isAgentCommandEnabled())) {
       continue;
     }
@@ -17674,6 +17708,13 @@ function getCommandHelpSpecs(i18n: Translator, weixin: boolean) {
     notes: [
       i18n.t(weixin ? 'weixin.cloud.hostLoginNote' : 'coordinator.help.note.login'),
     ],
+  }),
+  steer: freezeCommandHelp({
+    name: 'steer',
+    summary: i18n.t('weixin.turn.steerSummary'),
+    usage: ['/steer <text>', '/补充 <text>'],
+    examples: ['/补充 保留现有接口', '/steer -- /stop is an example'],
+    notes: [i18n.t('weixin.turn.steerHelp')],
   }),
   stop: freezeCommandHelp({
     name: 'stop',

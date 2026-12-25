@@ -318,6 +318,7 @@ export class CodexProviderPlugin {
 
   async startTurn({
     providerProfile,
+    interactive = false,
     bridgeSession,
     sessionSettings,
     event,
@@ -331,6 +332,7 @@ export class CodexProviderPlugin {
     sessionSettings: SessionSettings | null;
     event: InboundTextEvent;
     inputText: string;
+    interactive?: boolean;
     onProgress?: ((progress: ProviderTurnProgress) => Promise<void> | void) | null;
     onTurnStarted?: ((meta: Record<string, unknown>) => Promise<void> | void) | null;
     onApprovalRequest?: ((request: ProviderApprovalRequest) => Promise<void> | void) | null;
@@ -352,6 +354,7 @@ export class CodexProviderPlugin {
     const permissionOverrides = buildCodexPermissionRuntimeOverrides(sessionSettings);
     const result = await client.startTurn({
       threadId: bridgeSession.codexThreadId,
+      interactive,
       inputText: turnInput[0]?.type === 'text' ? turnInput[0].text : inputText,
       input: turnInput,
       cwd: bridgeSession.cwd ?? event.cwd ?? null,

@@ -1867,6 +1867,30 @@ test('CodexAppClient retries thread reads that time out while waiting for turn c
   assert.equal(readCount, 2);
 });
 
+test('CodexAppClient stays on the same WebSocket turn when list_turns is not supported yet', async () => {
+  let now = 100;
+  const client = new CodexAppClient({
+    codexCliBin: 'codex', turnPollNow: () => now, turnPollSleep: async ms => { now += ms; },
+  });
+  const calls: string[] = [];
+  client.request = async (method, params) => {
+    calls.push(method);
+    if (method === 'turn/start') return { turn: { id: 'turn' } };
+    if (params.includeTurns) throw new Error('list_turns is not supported yet');
+    const emit = (method: string, fields: object) => client.handleMessage(JSON.stringify({
+      method, params: { threadId: 'thread', turnId: 'turn', ...fields },
+    }));
+    emit('item/started', { item: { id: 'result', type: 'agentMessage', phase: 'final_answer' } });
+    emit('item/agentMessage/delta', { itemId: 'result', delta: 'done' });
+    emit('turn/completed', { turn: { id: 'turn', status: 'completed' } });
+    return { thread: { id: 'thread' } };
+  };
+  const result = await client.startTurn({ threadId: 'thread', inputText: 'test', timeoutMs: 2000 });
+  assert.equal(result.outputText, 'done');
+  assert.equal(result.outputState, 'complete');
+  assert.deepEqual(calls, ['turn/start', 'thread/read', 'thread/read']);
+});
+
 test('CodexAppClient falls back to progress text when ephemeral threads reject includeTurns', async () => {
   const client = new CodexAppClient({
     codexCliBin: 'codex',

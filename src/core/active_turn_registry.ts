@@ -1,7 +1,7 @@
 import { formatPlatformScopeKey } from './contracts.js';
 import { createI18n, type Translator } from '../i18n/index.js';
-import type { PlatformScopeRef, TurnArtifactDeliveryState } from '../types/core.js';
-import type { ProviderApprovalRequest } from '../types/provider.js';
+import type { BridgeSession, PlatformScopeRef, TurnArtifactDeliveryState } from '../types/core.js';
+import type { ProviderApprovalRequest, ProviderTurnControl } from '../types/provider.js';
 
 interface ActiveTurnRecord {
   scopeRef: PlatformScopeRef;
@@ -34,6 +34,11 @@ export class ActiveTurnRegistry {
 
   private readonly scopeTurns: Map<string, ActiveTurnRecord>;
 
+  // Keep the live connection and in-turn messages out of snapshots and logs.
+  private readonly bindings = new WeakMap<ActiveTurnRecord, {
+    accountId: string; sessionId: string; providerId: string; control: ProviderTurnControl; seen: Set<string>;
+  }>();
+
   private readonly i18n: Translator;
 
   constructor({ now = () => Date.now(), locale = null }: ActiveTurnRegistryOptions = {}) {
@@ -48,6 +53,26 @@ export class ActiveTurnRegistry {
 
   listActiveTurns(): ActiveTurnRecord[] {
     return [...this.scopeTurns.values()];
+  }
+
+  bindControl(record: ActiveTurnRecord, accountId: string, control: ProviderTurnControl) {
+    if (this.resolveScopeTurn(record.scopeRef) !== record || !record.bridgeSessionId || !record.providerProfileId
+      || record.threadId !== control.threadId || record.turnId !== control.turnId) return;
+    this.bindings.set(record, {
+      accountId, sessionId: record.bridgeSessionId, providerId: record.providerProfileId, control, seen: new Set(),
+    });
+  }
+
+  resolveControl(scope: PlatformScopeRef, accountId: string, session: BridgeSession | null) {
+    const record = this.resolveScopeTurn(scope);
+    if (!session || !record || record.interruptRequested || record.interruptDispatched) return null;
+    const binding = this.bindings.get(record);
+    if (!binding || binding.accountId !== accountId || binding.sessionId !== session.id
+      || record.bridgeSessionId !== session.id || binding.providerId !== session.providerProfileId
+      || record.providerProfileId !== session.providerProfileId || record.threadId !== session.codexThreadId
+      || record.threadId !== binding.control.threadId || record.turnId !== binding.control.turnId
+      || !binding.control.isLive()) return null;
+    return binding;
   }
 
   hasAnyActiveTurn(): boolean {

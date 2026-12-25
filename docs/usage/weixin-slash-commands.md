@@ -46,6 +46,7 @@ It borrows the most useful CLI help conventions while staying chat-friendly:
 | `/status` | `/st` |
 | `/cloud` | `/cl` |
 | `/stop` | `/sp` |
+| `/steer` | `/su` |
 | `/retry` | `/rt` |
 | `/delivery` | `/dl` |
 | `/helps` | `/h` |
@@ -291,6 +292,20 @@ If the directory is temporarily unavailable, the bridge can show its saved entri
 When the scanner’s WeChat ID is explicitly authorized for the host account, `/lg` in that DM manages the host Codex account pool. Use `/login list` to view the saved accounts, `/login <index>` to switch, and `/login cancel` to cancel an unfinished host login.
 
 In other DMs, `/lg` opens personal Cloud sign-in. Any DM user, including the QR scanner, can use the explicit `/lg -c` commands above. Personal logout affects the binding for that WeChat user. The Codex login on the host stays available to its operator.
+
+### `/steer`, `/su` and `/补充`
+
+Add a text instruction to the running local Codex turn from the same WeChat DM.
+
+```text
+/补充 只改微信端，保留原来的命令
+/steer Keep the public API unchanged
+/steer -- /stop is a literal example
+```
+
+The bridge checks the current account, chat, session, thread and turn. Acknowledgement means Codex accepted the additional input. It cannot undo an action already taken. Check `/st` before deciding what to do if receipt is uncertain. The bridge never automatically repeats the update or starts a new turn for it.
+
+To start a separate turn, wait for the current one to finish and send an ordinary message. Text sent while busy still gets a busy reply. Attachments cannot be added mid-turn. With Cloud selected, use the Codex client or switch back to local chat with `/o -l` first.
 
 ### `/stop` and `/sp`
 

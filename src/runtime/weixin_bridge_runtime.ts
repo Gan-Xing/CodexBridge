@@ -330,7 +330,7 @@ export class WeixinBridgeRuntime {
       return undefined;
     }
     const command = parseBridgeCommand(String(event?.text ?? ''));
-    if (command) {
+    if (command && command.name !== 'steer') {
       await this.flushPendingInboundMerge(event.externalScopeId);
       if ((command.name === 'review' && !command.helpRequested) || this.cloudSessions?.isTurn(event)) {
         const task = this.processInboundEventWithOptions(event, { deferPostResponseAction: true }).catch(async (error) => {
@@ -396,6 +396,14 @@ export class WeixinBridgeRuntime {
 
   scheduleInboundEvent(event: InboundTextEvent): Promise<RuntimeResponse> {
     const scopeId = String(event?.externalScopeId ?? '');
+    const command = parseBridgeCommand(event.text);
+    if (command?.name === 'steer') {
+      // Bind the command before waiting for any typing, notice or attachment I/O.
+      return this.processInboundEventWithOptions(event, { liveInput: true, suppressTyping: true });
+    }
+    if (command && ['status', 'stop', 'allow', 'deny'].includes(command.name) && this.scopeChains.has(scopeId)) {
+      return this.processInboundEventWithOptions(event, { suppressTyping: true });
+    }
     // Cloud serializes its own requests. A turn on one backend must not occupy the other's queue.
     if (!scopeId || this.cloudSessions?.targets(event)) {
       return this.processInboundEvent(event);
@@ -531,6 +539,7 @@ export class WeixinBridgeRuntime {
     event: InboundTextEvent,
     options: {
       deferPostResponseAction?: boolean;
+      liveInput?: boolean;
       localText?: boolean;
       suppressProgressDelivery?: boolean;
       suppressTyping?: boolean;
@@ -555,12 +564,15 @@ export class WeixinBridgeRuntime {
       const command = parseBridgeCommand(event.text);
       const localSelection = command && !command.helpRequested && (command.name === 'new' || command.name === 'open');
       const switchToLocal = localSelection ? this.cloudSessions?.prepareLocalSwitch(event) : null;
+      const liveInput = options.liveInput && !this.cloudSessions?.targets(event)
+        ? this.bridgeCoordinator.handleInboundEvent(event, {}) : null;
       // Capture the destination before waiting on network I/O or delivering a queued notice.
-      const [notice] = await Promise.all([
-        deliveryNotice ?? this.cloudAccounts?.handle(event) ?? (options.localText ? null : this.cloudSessions?.handle(event)),
+      const [notice, , liveReply] = await Promise.all([
+        liveInput ? null : deliveryNotice ?? this.cloudAccounts?.handle(event) ?? (options.localText ? null : this.cloudSessions?.handle(event)),
         this.flushPendingScopeNotice(event.externalScopeId),
+        liveInput,
       ]);
-      const response: RuntimeResponse = notice != null ? { type: 'message', messages: [{ text: notice }] }
+      const response: RuntimeResponse = liveReply ?? (notice != null ? { type: 'message', messages: [{ text: notice }] }
         : await this.bridgeCoordinator.handleInboundEvent(event, {
         onProgress: async (progress) => {
           if (options.suppressProgressDelivery || inboundJournalKey(event)) {
@@ -571,7 +583,7 @@ export class WeixinBridgeRuntime {
         onApprovalRequest: async () => {
           await this.notifyApprovalPrompt(event);
         },
-      });
+      }));
       let routeHint: string | null | undefined;
       if (response?.meta?.localSessionSelected) {
         switchToLocal?.();

@@ -99,6 +99,7 @@ export const commandRegistry: readonly BridgeCommandDefinition[] = [
   command('cloud', 'cl', [action('help', '-h'), cloudLogin, cloudNew, cloudList, action('open', '-o'), action('status', '-s'),
     action('result', '-r'), textAction('reply', '-q'), action('local', '-b', 'exit')]),
   fixedCommand('stop', 'sp', [], ['interrupt'], [local('stop')]),
+  command('steer', 'su', [], ['补充']),
   fixedCommand('retry', 'rt', [], [], [local('retry')]),
   fixedCommand('delivery', 'dl', [action('confirm', '-ok'), action('resend', '-r'), action('dismiss', '-d')]),
   command('helps', 'h', [], ['help']),
