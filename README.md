@@ -589,7 +589,7 @@ bash ./scripts/service/logs-systemd-user.sh
 bash ./scripts/service/logs-systemd-user.sh --follow
 ```
 
-On any supported platform, run `node --import tsx src/cli.ts weixin status --state-dir <state-dir>` from the checkout. It reports the service heartbeat, recent WeChat inbound and send acknowledgements, reauthorization state, and installed and running Codex versions for each provider. The running version comes from the app-server handshake. After a CLI update the service validates replacement backends with a model-list request, then switches at an idle poll boundary after WeChat tasks and embedded API requests finish. In WeChat, `/status` shows the Codex version and `/status details` includes recent traffic times.
+On any supported platform, run `node --import tsx src/cli.ts weixin status --state-dir <state-dir>` from the checkout. It reports the service heartbeat, recent WeChat inbound and send acknowledgements, reauthorization state, and installed and running Codex versions for each provider. The running version comes from the app-server handshake. After a CLI update, the service checks the approval reviewer protocol, verifies the running version and requests the model list. It switches backends at an idle poll boundary after WeChat tasks and embedded API requests finish. In WeChat, `/status` shows the Codex version and `/status details` includes recent traffic times.
 
 
 The installer uses `Restart=always` and attempts to enable `loginctl linger` so the user service can continue after logout. If linger cannot be enabled automatically, run:
