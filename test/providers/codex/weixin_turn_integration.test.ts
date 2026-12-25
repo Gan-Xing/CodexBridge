@@ -63,4 +63,50 @@ for (const transport of ['stdio', 'websocket'] as const) {
     await send('/steer too late');
     assert.equal(inputs.length, 2);
   });
+
+  for (const multi of [false, true]) {
+    test('WeChat answers a real plan request over ' + transport + (multi ? ' in two parts' : ' with a number'),
+      { skip: !realCli, timeout: 30_000 }, async t => {
+        const questions = [
+          { header: 'Scope', id: 'scope', question: 'Which scope?', options: [
+            { label: 'Only backend', description: 'Keep the front end the same' },
+            { label: 'Both', description: 'Include the front end as well' },
+          ] },
+        ];
+        if (multi) questions.push({ ...questions[0], id: 'note', header: 'Notes', question: 'Any notes?' });
+        const inputs: any[][] = [];
+        const setup = await localCodex(t, transport, ({ input }) => {
+          inputs.push(input);
+          if (inputs.length === 1) return { name: 'request_user_input', id: 'plan', args: { questions } };
+        });
+        const { send, replies } = weixin(setup);
+        await send('/new');
+        await send('/plan on');
+        const running = send('Plan the work');
+        await waitFor(() => replies.some(r => r.content.includes('Which scope?')));
+        const prompt = replies.find(r => r.content.includes('Which scope?'))!;
+        assert.match(prompt.part!, /^question:/);
+        assert.equal(prompt.replyKey, 'in-3');
+        if (multi) {
+          const keys = prompt.content.match(/\bq[a-f0-9]{8}\b/g)!;
+          assert.equal(keys.length, 2);
+          await send('/回答 ' + keys[0] + ' 1');
+          assert.equal(inputs.length, 1);
+          await send('/answer ' + keys[1] + ' leave docs alone');
+        } else {
+          await send('1');
+        }
+        await running;
+        assert.equal(inputs.length, 2);
+        const outputs = inputs[1].filter(i => i.type === 'function_call_output' && i.call_id === 'call_plan');
+        assert.equal(outputs.length, 1);
+        assert.deepEqual(JSON.parse(outputs[0].output).answers, {
+          scope: { answers: ['Only backend'] },
+          ...(multi ? { note: { answers: ['leave docs alone'] } } : {}),
+        });
+        for (const snippet of ['Which scope?', 'confirmed your answer', 'fixture-ok']) {
+          assert.equal(replies.filter(r => r.content.includes(snippet)).length, 1, JSON.stringify(replies));
+        }
+      });
+  }
 }

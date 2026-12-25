@@ -379,7 +379,8 @@ export class CodexAppClient extends EventEmitter {
 
   private invalidateConnection() {
     this.threadReviewers.clear();
-    for (const control of this.turnControls) control.close();
+    this.pendingApprovals.clear();
+    for (const control of this.turnControls) control.disconnect();
     this.turnControls.clear();
   }
 
@@ -498,7 +499,6 @@ export class CodexAppClient extends EventEmitter {
       await terminateChildProcess(child, this.platform).catch(() => {});
     }
     this.child = null;
-    this.pendingApprovals.clear();
     this.approvedExecutions.clear();
     this.rejectPending(new Error('Codex app client stopped'));
   }
@@ -904,7 +904,7 @@ export class CodexAppClient extends EventEmitter {
       control?.bind(turnId);
       this.logDebug('turn_start_acknowledged', { threadId, turnId, status: String(turn.status ?? '') });
       await onTurnStarted?.({ turnId, threadId, ...(control ? { control } : {}) });
-      return await this.waitForTurnResult({ threadId, turnId, onProgress, onApprovalRequest, timeoutMs });
+      return await this.waitForTurnResult({ threadId, turnId, onProgress, onApprovalRequest, timeoutMs, control });
     } finally {
       if (control) {
         control.close();
@@ -914,6 +914,9 @@ export class CodexAppClient extends EventEmitter {
   }
 
   async interruptTurn({ threadId, turnId }: { threadId: string; turnId: string }): Promise<void> {
+    for (const control of this.turnControls) {
+      if (control.threadId === threadId && control.turnId === turnId) control.close();
+    }
     await this.request('turn/interrupt', { threadId, turnId }, { timeoutMs: 15_000 });
   }
 
@@ -1305,8 +1308,11 @@ export class CodexAppClient extends EventEmitter {
       autolaunch: this.autolaunch,
       launchCommand: this.launchCommand,
     });
+    const child = this.child;
     if (transportKind === 'stdio') {
-      this.child.stdout?.on('data', (chunk) => this.handleStdioData(chunk));
+      child.stdout?.on('data', (chunk) => {
+        if (this.child === child) this.handleStdioData(chunk);
+      });
     }
     this.child.stderr?.on('data', (chunk) => {
       const text = String(chunk).trim();
@@ -1322,7 +1328,8 @@ export class CodexAppClient extends EventEmitter {
         platform: this.platform,
       });
     });
-    this.child.on('exit', () => {
+    child.on('exit', () => {
+      if (this.child !== child) return;
       this.invalidateConnection();
       this.connected = false;
       this.socket = null;
@@ -1393,8 +1400,11 @@ export class CodexAppClient extends EventEmitter {
             this.socket = ws;
             this.transportKind = 'websocket';
             this.connected = true;
-            ws.addEventListener('message', (message) => this.handleMessage(String(message.data)));
+            ws.addEventListener('message', (message) => {
+              if (this.socket === ws) this.handleMessage(String(message.data));
+            });
             ws.addEventListener('close', () => {
+              if (this.socket !== ws) return;
               this.invalidateConnection();
               this.connected = false;
               this.socket = null;
@@ -1531,7 +1541,11 @@ export class CodexAppClient extends EventEmitter {
     }
 
     if ('method' in message) {
-      for (const control of this.turnControls) control.handle(message);
+      let handled = false;
+      for (const control of this.turnControls) {
+        if (control.handle(message)) handled = true;
+      }
+      if (handled) return;
       const threadId = message.params?.threadId;
       if (message.method === 'thread/settings/updated' && this.threadReviewers.has(threadId)) {
         this.recordReviewer(threadId, message.params.threadSettings?.approvalsReviewer);
@@ -1822,14 +1836,17 @@ export class CodexAppClient extends EventEmitter {
     onProgress,
     onApprovalRequest,
     timeoutMs,
+    control,
   }: {
+    control?: CodexTurnControl | null;
     threadId: string;
     turnId: string;
     onProgress?: ((progress: ProviderTurnProgress) => Promise<void> | void) | null;
     onApprovalRequest?: ((request: ProviderApprovalRequest) => Promise<void> | void) | null;
     timeoutMs: number;
   }): Promise<ProviderTurnResult> {
-    const deadline = this.turnPollNow() + timeoutMs;
+    let deadline = this.turnPollNow() + timeoutMs;
+    let waitingSince: number | null = null;
     let firstTerminalWithoutOutputAt = null;
     let lastTurnSnapshotKey = null;
     let stableTerminalReadCount = 0;
@@ -1937,9 +1954,15 @@ export class CodexAppClient extends EventEmitter {
       while (true) {
         // stdio relies on notifications. A cancelled approval can finish with no assistant text.
         if (interrupted) return interruption();
+        if (control?.disconnected && !sawTerminalNotification) {
+          terminalRuntimeError = 'The local Codex connection closed. Check the thread before starting another turn.';
+        }
         const pendingApprovalCount = this.getPendingApprovals({ threadId, turnId }).length;
-        const pastDeadline = this.turnPollNow() >= deadline;
-        if (pastDeadline && pendingApprovalCount === 0) {
+        const now = this.turnPollNow();
+        if (waitingSince !== null) deadline += Math.max(0, now - waitingSince);
+        waitingSince = control?.questions().some(set => set.blocking) ? now : null;
+        const pastDeadline = waitingSince === null && now >= deadline;
+        if (pastDeadline && pendingApprovalCount === 0 && !terminalRuntimeError) {
           break;
         }
         if (pastDeadline && pendingApprovalCount > 0) {
@@ -1982,6 +2005,7 @@ export class CodexAppClient extends EventEmitter {
             thread = await this.readThread(threadId, true);
             threadSummaryForFallback = thread;
           } catch (error) {
+            if (control?.disconnected && !sawTerminalNotification) continue;
             if (isThreadMaterializationPendingError(error)) {
               this.logDebug('turn_poll_retry', {
                 threadId,
@@ -2066,7 +2090,7 @@ export class CodexAppClient extends EventEmitter {
               || !previewText
               || settleElapsedMs < 500
             )
-            && this.turnPollNow() + 250 < deadline
+            && (waitingSince !== null || this.turnPollNow() + 250 < deadline)
           ) {
             await this.turnPollSleep(250);
             continue;

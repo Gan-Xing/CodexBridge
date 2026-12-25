@@ -79,6 +79,11 @@ export class ActiveTurnRegistry {
     return this.scopeTurns.size > 0;
   }
 
+  hasLiveControl(record: ActiveTurnRecord): boolean {
+    const control = this.bindings.get(record)?.control;
+    return Boolean(control?.isLive() && record.threadId === control.threadId && record.turnId === control.turnId);
+  }
+
   beginScopeTurn(scopeRef: PlatformScopeRef, initial: BeginScopeTurnOptions = {}): ActiveTurnRecord {
     const scopeKey = buildScopeKey(scopeRef);
     if (this.scopeTurns.has(scopeKey)) {
@@ -120,6 +125,8 @@ export class ActiveTurnRegistry {
   }
 
   requestInterrupt(scopeRef: PlatformScopeRef): ActiveTurnRecord | null {
+    const active = this.resolveScopeTurn(scopeRef);
+    if (active) this.bindings.get(active)?.control.close();
     return this.updateScopeTurn(scopeRef, {
       interruptRequested: true,
     });
@@ -162,6 +169,7 @@ export class ActiveTurnRegistry {
   endScopeTurn(scopeRef: PlatformScopeRef): ActiveTurnRecord | null {
     const scopeKey = buildScopeKey(scopeRef);
     const record = this.scopeTurns.get(scopeKey) ?? null;
+    if (record) this.bindings.get(record)?.control.close();
     this.scopeTurns.delete(scopeKey);
     return record;
   }

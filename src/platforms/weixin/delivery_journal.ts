@@ -58,6 +58,9 @@ export class WeixinDeliveryJournal {
 
   // Only the service holding the account's serve lock calls this at startup.
   recover() {
+    // Interactive questions cannot survive the loss of their app-server connection.
+    this.db.exec(`UPDATE replies SET state='failed', chunks='[]'
+      WHERE part GLOB 'question:*' AND state NOT IN ('sent','failed')`);
     this.db.exec(`UPDATE inbound SET state=CASE state WHEN 'media_pending' THEN 'media_interrupted' ELSE 'interrupted' END,
       event=NULL WHERE state IN ('working','media_pending')`);
     for (const row of this.db.prepare("SELECT * FROM replies WHERE state='sending'").all()) {
@@ -138,6 +141,12 @@ export class WeixinDeliveryJournal {
     return this.db.prepare('SELECT scope FROM notification_peers ORDER BY scope').all().map(row => String(row.scope));
   }
 
+  expireQuestion(key: string, part: string) {
+    if (!part.startsWith('question:')) return;
+    this.db.prepare(`UPDATE replies SET state='failed', chunks='[]', updated=?
+      WHERE inbound_key=? AND part=? AND state NOT IN ('sent','failed')`).run(Date.now(), key, part);
+  }
+
   enqueueNotification(scope: string, texts: string[]): number {
     if (!texts.length || !this.notificationPeers().includes(scope)) throw new Error('Unknown DM or empty notification.');
     return this.enqueue('notify:' + randomUUID(), 'notify', scope, texts);
@@ -171,8 +180,9 @@ export class WeixinDeliveryJournal {
   }
 
   save(reply: Reply, state: string, delay = 0) {
-    this.db.prepare('UPDATE replies SET chunks=?, state=?, next_attempt=?, updated=? WHERE id=?')
-      .run(JSON.stringify(reply.chunks), state, Date.now() + delay, Date.now(), reply.id);
+    // An in-flight network result must not resurrect an expired question.
+    return this.db.prepare("UPDATE replies SET chunks=?, state=?, next_attempt=?, updated=? WHERE id=? AND state!='failed'")
+      .run(JSON.stringify(reply.chunks), state, Date.now() + delay, Date.now(), reply.id).changes > 0;
   }
 
   status(scope: string, i18n = createI18n()): string {

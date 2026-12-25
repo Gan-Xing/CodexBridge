@@ -2,7 +2,7 @@
 
 更新于 2026-12-25。[第一阶段 PR #35](https://github.com/Gan-Xing/CodexBridge/pull/35) 已完成代码和自动化回归，真实微信私聊和生产账号还没有联调。第二阶段正在开发。第三、第四阶段为计划。
 
-**下一步是 2.2。** 接入计划模式追问和微信回答。每完成一项，在本文件勾选并记录验证范围、提交或 PR、未验证项和下一步。
+**下一步是 2.3。** 在 `/st` 按需显示本轮进度。每完成一项，在本文件勾选并记录验证范围、提交或 PR、未验证项和下一步。
 
 ## 1. 兼容性与可信状态
 
@@ -52,9 +52,9 @@ CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/code
 
 ### 2.2 在微信回答 Codex 的问题
 
-- [ ] 在 [app-server 客户端](../../src/providers/codex/app_client.ts) 接入 [item/tool/requestUserInput](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/schema/json/ToolRequestUserInputParams.json)。区分阻塞与非阻塞问题，保留原始 RPC 请求 ID 和问题 ID。
-- [ ] 从本地 `/plan` 开始，支持编号选项和自由文本。只有同一机器人、私聊、线程和回合里存在唯一有效问题时才接受单独的数字。敏感内容留在受信任客户端处理，答题不得变成 `/allow`。
-- [ ] 验收重复消息、多问题、跨账号、过期、停止和断线，收到 `serverRequest/resolved` 或任务结束后清理。云端需要交互时提供客户端处理提示。
+- [x] 在 [app-server 客户端](../../src/providers/codex/app_client.ts) 接入 [item/tool/requestUserInput](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/schema/json/ToolRequestUserInputParams.json)。区分阻塞与非阻塞问题，保留原始 RPC 请求 ID 和问题 ID。
+- [x] 从本地 `/plan` 开始，支持编号选项和自由文本。只有同一机器人、私聊、线程和回合里存在唯一有效问题时才接受单独的数字。敏感内容留在受信任客户端处理，答题不得变成 `/allow`。
+- [x] 验收重复消息、多问题、跨账号、过期、停止和断线，收到 `serverRequest/resolved` 或任务结束后清理。云端需要交互时提供客户端处理提示。
 
 ### 2.3 按需查看长任务进度
 
@@ -82,4 +82,5 @@ CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/code
 | 2026-12-25 | 第一阶段开发 | 目标状态 `0a698d5`、审批切换 `edad371`、CLI 适配 `f65a22c`。已进行隔离验证，待真机验收。下一项 2.1。 |
 | 2026-12-25 | 提前到达的审批 | 可选集成测试 `c16985b`，微信命令路由复验和断线保护 `67ce4a9`。`320e5ae` 修复任务启动期间漏掉的审批提示。两版 CLI 的 40 轮回读及 4 轮拒绝测试通过。 |
 | 2026-12-25 | 目标回读与最终回归 | [#35](https://github.com/Gan-Xing/CodexBridge/pull/35) 在两版真实 CLI 的两种连接上分别模拟恢复后立刻受阻，4 次均正确提示。Linux、Node.js 24 构建、两项类型检查及四个子包的边界与类型检查通过。主测试 718 项通过、39 项跳过，子包合计 336 项通过、1 项跳过，零失败。尚未部署。下次从 2.1 开始。 |
-| 2026-12-25 | 2.1 本地任务补充 | `/补充`、`/steer` 和 `/su` 只发往当前私聊绑定的回合。旧版 WebSocket 偶发 `list_turns is not supported yet`，现改为继续监听同轮通知。修复后两版 CLI 共 28 次隔离补充测试通过，未接生产微信。下一项 2.2。 |
+| 2026-12-25 | 2.1 本地任务补充 | `a1dec04` 添加 `/补充`、`/steer` 和 `/su`，只发往当前私聊绑定的回合。旧版 WebSocket 偶发 `list_turns is not supported yet`，现改为继续监听同轮通知。修复后两版 CLI 共 28 次隔离补充测试通过，未接生产微信。下一项 2.2。 |
+| 2026-12-25 | 2.2 微信答题 | 两版真实 CLI 分别用 stdio 和 WebSocket 从 `/new`、`/plan on` 进入单题和多题测试，共 8 轮。模拟模型每轮只收到一份完整回答。另测提前到达、待审批、非阻塞、断线、迟到回执及题目投递恢复。未接生产微信。下一项 2.3。 |

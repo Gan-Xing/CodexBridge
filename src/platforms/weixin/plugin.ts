@@ -246,7 +246,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       }
       // Claim this exact chunk before writing to the network. A crash leaves an uncertain receipt.
       chunk.state = 'sending';
-      this.journal.save(reply, 'sending');
+      if (!this.journal.save(reply, 'sending')) return { success: false, error: 'Reply expired' };
       const delivery: WeixinTextDelivery = { kind: 'weixin.sendmessage', payload: buildTextMessageReq({
         to: reply.scope, text: chunk.text, contextToken: token, clientId: chunk.clientId,
       }) as WeixinTextDelivery['payload'] };
@@ -538,6 +538,10 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
     const filePath = path.join(dir, `${stem}-${crypto.randomUUID()}${extension}`);
     await fs.writeFile(filePath, buffer);
     return { path: filePath };
+  }
+
+  expireQuestion(key: string, part: string) {
+    this.journal?.expireQuestion(key, part);
   }
 
   async sendText({ externalScopeId, content, replyKey, part = 'final' }: {

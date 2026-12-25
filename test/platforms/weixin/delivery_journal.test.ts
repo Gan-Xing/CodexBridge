@@ -171,3 +171,27 @@ test('pruning completed deliveries preserves the highest issued confirmation num
   assert.ok(again.enqueue('new','final','u',['text']) > first);
   again.close();
 });
+
+test('expired or interrupted questions cannot reappear after late delivery, recovery or a retry', t => {
+  const { rootDir } = setup(t);
+  const store = new WeixinDeliveryJournal(rootDir, 'test');
+  t.after(() => store.close());
+  const first = store.enqueue('task', 'question:a', 'dm', ['first', 'second']);
+  const late = store.read(first);
+  store.save(late, 'sending');
+  store.expireQuestion('task', 'question:a');
+  assert.equal(store.save(late, 'pending'), false);
+  assert.deepEqual(store.read(first).chunks, []);
+  assert.equal(store.enqueue('task', 'question:a', 'dm', ['retry']), first);
+  const next = store.enqueue('task', 'question:b', 'dm', ['blocked']);
+  const manual = store.enqueue('query', 'question:list', 'dm', ['manual']);
+  store.save(store.read(manual), 'unknown');
+  const final = store.enqueue('task', 'final', 'dm', ['result']);
+  store.expireQuestion('task', 'final');
+  assert.deepEqual(store.due(), [next, final]);
+  store.recover();
+  assert.deepEqual(store.due(), [final]);
+  assert.deepEqual(store.read(next).chunks, []);
+  assert.deepEqual(store.read(manual).chunks, []);
+  assert.equal(store.read(final).chunks[0].text, 'result');
+});

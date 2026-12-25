@@ -4122,3 +4122,44 @@ test('stdio respects the matching terminal turn even after a preview and ignores
     });
   }
 });
+
+test('only blocking WeChat questions pause the same turn timeout, including on stdio', async () => {
+  for (const isBlocking of [true, false]) {
+    let now = 1000;
+    const client = new CodexAppClient({
+      codexCliBin: 'codex', turnPollNow: () => now,
+      turnPollSleep: async ms => {
+        now += ms;
+        assert.ok(now < 12_000, 'turn should eventually finish or time out');
+        const emit = (method: string, extra: object) => client.handleMessage(JSON.stringify({
+          method, params: { threadId: 'thread', turnId: 'turn', ...extra },
+        }));
+        if (now === 1250) {
+          emit('item/started', { item: { id: 'note', type: 'agentMessage', phase: 'commentary' } });
+          emit('item/agentMessage/delta', { itemId: 'note', delta: 'preview' });
+        }
+        if (now === 5000) emit('serverRequest/resolved', { requestId: 'rpc' });
+        if (now === 5500) {
+          emit('item/started', { item: { id: 'final', type: 'agentMessage', phase: 'final_answer' } });
+          emit('item/agentMessage/delta', { itemId: 'final', delta: 'done' });
+          emit('turn/completed', { turn: { id: 'turn', status: 'completed' } });
+        }
+      },
+    });
+    client.transportKind = 'stdio';
+    client.isTransportConnected = () => true;
+    client.request = async method => {
+      assert.equal(method, 'turn/start');
+      client.handleMessage(JSON.stringify({
+        id: 'rpc', method: 'item/tool/requestUserInput',
+        params: { threadId: 'thread', turnId: 'turn', isBlocking,
+          questions: [{ id: 'note', header: 'Note', question: 'Details?' }] },
+      }));
+      return { turn: { id: 'turn' } };
+    };
+    const result = await client.startTurn({ threadId: 'thread', interactive: true, inputText: 'test', timeoutMs: 2000 });
+    assert.equal(result.outputState, isBlocking ? 'complete' : 'partial');
+    assert.equal(result.outputText, isBlocking ? 'done' : 'preview');
+    assert.equal(client.listenerCount('notification'), 0);
+  }
+});

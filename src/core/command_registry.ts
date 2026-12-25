@@ -100,6 +100,7 @@ export const commandRegistry: readonly BridgeCommandDefinition[] = [
     action('result', '-r'), textAction('reply', '-q'), action('local', '-b', 'exit')]),
   fixedCommand('stop', 'sp', [], ['interrupt'], [local('stop')]),
   command('steer', 'su', [], ['补充']),
+  command('answer', 'an', [], ['回答']),
   fixedCommand('retry', 'rt', [], [], [local('retry')]),
   fixedCommand('delivery', 'dl', [action('confirm', '-ok'), action('resend', '-r'), action('dismiss', '-d')]),
   command('helps', 'h', [], ['help']),

@@ -47,6 +47,7 @@ It borrows the most useful CLI help conventions while staying chat-friendly:
 | `/cloud` | `/cl` |
 | `/stop` | `/sp` |
 | `/steer` | `/su` |
+| `/answer` | `/an` |
 | `/retry` | `/rt` |
 | `/delivery` | `/dl` |
 | `/helps` | `/h` |
@@ -306,6 +307,25 @@ Add a text instruction to the running local Codex turn from the same WeChat DM.
 The bridge checks the current account, chat, session, thread and turn. Acknowledgement means Codex accepted the additional input. It cannot undo an action already taken. Check `/st` before deciding what to do if receipt is uncertain. The bridge never automatically repeats the update or starts a new turn for it.
 
 To start a separate turn, wait for the current one to finish and send an ordinary message. Text sent while busy still gets a busy reply. Attachments cannot be added mid-turn. With Cloud selected, use the Codex client or switch back to local chat with `/o -l` first.
+
+### `/answer`, `/an` and `/回答`
+
+In a local WeChat DM, use `/plan on` before a planning request. If Codex needs a decision, the bridge shows the question and numbered options. Optional questions are available through `/answer` without a push notification.
+
+```text
+/回答
+/回答 2
+/an Keep the existing API
+/answer -- 2026
+/回答 q1234abcd 1
+/answer q9876abcd Leave the docs alone
+```
+
+Use the displayed question IDs in place of the examples. When several questions are pending, include the ID with each reply. The bridge collects all answers for a single Codex request and submits them together. Use `--` before a number to send the number itself.
+
+You can send a number alone for one required multiple-choice question in the same DM when no approval is pending. An answer never grants permission. Use `/allow` and `/deny` separately. For free text, always use an answer command so ordinary messages keep their usual behavior.
+
+Questions expire when resolved, stopped, disconnected or finished. Check `/answer` or `/st` if a prompt was missed. An unconfirmed answer is never replayed automatically. Use a trusted Codex client for sensitive input. With Cloud selected, respond there or return to local chat with `/o -l`.
 
 ### `/stop` and `/sp`
 

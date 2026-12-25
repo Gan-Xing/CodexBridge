@@ -32,13 +32,19 @@ function fixture(t: TestContext, locale = 'zh-CN') {
   const ids = { threadId: 'thread-1', turnId: 'turn-1' };
   const settings = {
     done: false,
+    confirm: true,
     steer: () => ({ result: { turnId: ids.turnId } } as any),
     beforeStart: () => {},
   };
   client.send = payload => {
     rpc.push(payload);
     const { id, method } = payload;
-    if (!method) return;
+    if (!method) {
+      if (settings.confirm && payload.result?.answers) {
+        receive({ method: 'serverRequest/resolved', params: { threadId: ids.threadId, requestId: id } });
+      }
+      return;
+    }
     let result: any;
     switch (method) {
       case 'model/list':
@@ -119,7 +125,12 @@ function fixture(t: TestContext, locale = 'zh-CN') {
     await client.stop();
     rmSync(cwd, { recursive: true, force: true });
   });
-  return { runtime, services, begin, finish, active, event, send, client, rpc, turns, receive, sent, settings, ids };
+  const ask = (id: number | string, params = {}) => receive({
+    id, method: 'item/tool/requestUserInput',
+    params: { ...ids, itemId: 'item-' + id, isBlocking: true, questions: [choice], ...params },
+  });
+  const answers = () => rpc.filter(r => r.result?.answers);
+  return { runtime, services, begin, finish, active, event, send, client, rpc, turns, receive, sent, settings, ids, ask, answers };
 }
 
 test('a busy WeChat DM steers the live turn exactly once and still rejects unrelated chat', async t => {
@@ -196,4 +207,187 @@ test('Cloud selection does not steer a concurrent local turn', async t => {
   assert.equal(f.turns('turn/steer').length, 0);
   await f.runtime.dispatchInboundEvent(f.event('/o -l'));
   assert.match(await f.send('/steer yes'), /已补充/);
+});
+
+const choice = {
+  id: 'scope', header: '范围', question: '要修改哪个范围？',
+  options: [{ label: '仅微信', description: '只改私聊' }, { label: '两端', description: '包括网页' }],
+};
+
+test('a blocking plan question arriving before turn binding is delivered once and a single number answers it', async t => {
+  const f = fixture(t);
+  f.settings.beforeStart = () => { f.ask(0); f.ask(0); };
+  await f.begin();
+  const prompts = f.sent.filter(msg => msg.content.includes('要修改'));
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0].content, /1\. 仅微信/);
+  assert.match(prompts[0].content, /2\. 两端/);
+  assert.match(await f.send('9'), /编号|选项/);
+  await f.send('1', { accountId: 'another' });
+  await f.send('/answer 1', { senderId: 'wrong' });
+  await f.send('1', { chatType: 'group' });
+  await f.send('/allow 1');
+  assert.equal(f.answers().length, 0);
+  const answer = f.event('2');
+  await Promise.all([f.runtime.handleInboundEvent(answer), f.runtime.handleInboundEvent(answer)]);
+  assert.deepEqual(f.answers(), [{ jsonrpc: '2.0', id: 0, result: { answers: { scope: { answers: ['两端'] } } } }]);
+  assert.match(await f.send('/回答 1'), /没有待回答|失效/);
+  await f.finish();
+  assert.equal(f.turns('turn/start').length, 1);
+  assert.equal(f.sent.filter(msg => msg.content.includes('fixture-finished')).length, 1);
+});
+
+test('numbered questions accept explicit options and free text as one original response, without implicit approvals', async t => {
+  const f = fixture(t);
+  await f.begin();
+  f.ask('rpc-key', { questions: [choice, { id: 'details', question: '说明原因', header: '', options: null }] });
+  const prompt = await f.send('/answer');
+  const keys = [...new Set(prompt.match(/\bq[0-9a-f]{8}\b/g))];
+  assert.equal(keys.length, 2, prompt);
+  assert.match(await f.send('1'), /题号/);
+  assert.match(await f.send('/回答 qffffffff 1'), /失效|找不到/);
+  assert.match(await f.send('/回答 ' + keys[0] + ' 1'), /已记录/);
+  assert.equal(f.answers().length, 0);
+  assert.match(await f.send('/回答 ' + keys[0] + ' 2'), /失效|找不到/);
+  const result = await f.send('/answer ' + keys[1] + ' 保留换行\n  test');
+  assert.match(result, /已确认|已回答/);
+  assert.deepEqual(f.answers(), [{ jsonrpc: '2.0', id: 'rpc-key', result: { answers: {
+    scope: { answers: ['仅微信'] }, details: { answers: ['保留换行\n  test'] },
+  } } }]);
+});
+
+test('resolved requests, wrong turns, duplicates, optional questions and sensitive requests stay separate', async t => {
+  const f = fixture(t);
+  await f.begin();
+  f.ask(1, { turnId: 'stale' });
+  f.ask(2, { threadId: 'different' });
+  f.ask(3, { isBlocking: false });
+  assert.equal(f.sent.length, 0);
+  assert.match(await f.send('/answer'), /可选/);
+  const resolve = (requestId: number | string, threadId = f.ids.threadId) =>
+    f.receive({ method: 'serverRequest/resolved', params: { threadId, requestId } });
+  resolve('3');
+  resolve(3, 'wrong');
+  assert.match(await f.send('/answer'), /要修改/);
+  resolve(3);
+  f.ask(3);
+  assert.doesNotMatch(await f.send('/answer'), /要修改/);
+  f.ask(4, { questions: [{ ...choice, isSecret: true, question: 'sensitive-content' }] });
+  f.ask(5, { questions: [{ ...choice, question: '请提供你的 API Key' }] });
+  assert.match(await f.send('/回答'), /受信任/);
+  await f.send('1');
+  await f.send('/answer untrusted');
+  assert.doesNotMatch(JSON.stringify(f.sent), /sensitive-content|API Key|untrusted/);
+  assert.equal(f.answers().length, 0);
+});
+
+test('when two prompts overlap or approval is pending a bare number cannot choose for the user', async t => {
+  const f = fixture(t);
+  await f.begin();
+  f.ask(1);
+  f.ask('1');
+  assert.match(await f.send('1'), /题号/);
+  assert.equal(f.answers().length, 0);
+  f.receive({ method: 'serverRequest/resolved', params: { threadId: f.ids.threadId, requestId: 1 } });
+  f.receive({ id: 'approval', method: 'item/fileChange/requestApproval', params: { ...f.ids, itemId: 'approval' } });
+  assert.match(await f.send('2'), /回答|answer/);
+  assert.equal(f.answers().length, 0);
+  await f.send('/回答 2');
+  assert.equal(f.answers()[0]?.id, '1');
+  assert.equal(f.client.getPendingApprovals().length, 1);
+});
+
+test('questions become inert after a stop, disconnect or terminal signal', async t => {
+  for (const stop of ['disconnect', 'terminal', 'stop']) {
+    const f = fixture(t);
+    await f.begin();
+    f.ask('input');
+    if (stop === 'disconnect') {
+      await f.client.stop();
+      f.client.connected = true;
+    } else if (stop === 'terminal') {
+      f.receive({ method: 'turn/completed', params: { threadId: f.ids.threadId, turn: { id: f.ids.turnId } } });
+    } else {
+      await f.send('/stop');
+    }
+    await f.send('/answer 1');
+    assert.equal(f.answers().length, 0, stop);
+    await f.finish();
+  }
+});
+
+test('a Cloud route never forwards a number meant for a pending local question', async t => {
+  const f = fixture(t);
+  await f.begin();
+  f.ask(101);
+  await f.runtime.dispatchInboundEvent(f.event('/nc'));
+  assert.match(await f.send('2'), /云端/);
+  assert.match(await f.send('/回答 1'), /云端/);
+  assert.equal(f.answers().length, 0);
+  await f.runtime.dispatchInboundEvent(f.event('/o -l'));
+  assert.match(await f.send('/回答 1'), /已确认|已回答/);
+  assert.equal(f.answers().length, 1);
+});
+
+test('an early resolution, expired optional question and stale RPC cannot be answered later', async t => {
+  const f = fixture(t, 'en');
+  f.settings.beforeStart = () => {
+    f.ask('before');
+    f.receive({ method: 'serverRequest/resolved', params: { threadId: f.ids.threadId, requestId: 'before' } });
+    f.ask('cross', { turnId: 'other' });
+  };
+  await f.begin();
+  assert.equal(f.sent.length, 0);
+  assert.match(JSON.stringify(f.turns('turn/start')[0]), /request_user_input/);
+  f.ask('optional', { isBlocking: false, autoResolutionMs: 15 });
+  assert.match(await f.send('1'), /answer/i);
+  await delay(25);
+  assert.match(await f.send('/an 1'), /no pending/i);
+  assert.equal(f.answers().length, 0);
+  f.ask('new');
+  assert.match(await f.send('/an -- 123'), /confirmed/);
+  assert.equal(f.answers()[0].id, 'new');
+  assert.deepEqual(f.answers()[0].result.answers.scope.answers, ['123']);
+  assert.equal(f.turns('turn/start').length, 1);
+});
+
+test('an uncertain answer survives neither an acknowledgement mismatch nor a transport loss', async t => {
+  const f = fixture(t, 'en');
+  await f.begin();
+  f.settings.confirm = false;
+  f.ask(7);
+  const inbound = f.event('/answer 1');
+  const result = f.runtime.handleInboundEvent(inbound);
+  await until(() => f.answers().length === 1);
+  await f.runtime.handleInboundEvent(inbound);
+  f.receive({ method: 'serverRequest/resolved', params: { threadId: f.ids.threadId, requestId: '7' } });
+  f.receive({ method: 'serverRequest/resolved', params: { threadId: 'elsewhere', requestId: 7 } });
+  await f.client.stop();
+  f.client.connected = true;
+  assert.match((await result).messages[0].text, /not confirm|unconfirmed/i);
+  await f.send('/answer 2');
+  await f.finish();
+  assert.equal(f.answers().length, 1);
+  assert.equal(f.turns('turn/start').length, 1);
+  assert.equal(f.sent.some(msg => msg.content.includes('fixture-finished')), false);
+});
+
+test('a partial answer cannot cross requests with the same question id, even for unusual object keys', async t => {
+  const f = fixture(t);
+  await f.begin();
+  f.ask('group', { questions: [{ ...choice, id: '__proto__' }, { ...choice, id: 'constructor' }] });
+  const [first, second] = (await f.send('/answer')).match(/\bq[a-f0-9]{8}\b/g)!;
+  const answer = f.event('/回答 ' + first + ' 1');
+  await f.runtime.handleInboundEvent(answer);
+  f.ask('next');
+  await f.runtime.handleInboundEvent(answer);
+  assert.equal(f.answers().length, 0);
+  await f.send('/回答 ' + second + ' 2');
+  assert.deepEqual(f.answers()[0].result.answers, {
+    ['__proto__']: { answers: ['仅微信'] }, constructor: { answers: ['两端'] },
+  });
+  f.ask('malformed', { questions: [choice, choice] });
+  assert.match(await f.send('/answer'), /受信任/);
+  await f.send('1');
+  assert.equal(f.answers().length, 1);
 });

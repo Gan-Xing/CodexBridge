@@ -349,7 +349,7 @@ export class CodexProviderPlugin {
       sessionSettings?.reasoningEffort ?? null,
     );
     const turnInput = buildCodexTurnInput(event, inputText);
-    const developerInstructions = buildDeveloperInstructions(event);
+    const developerInstructions = buildDeveloperInstructions(event, interactive);
     const personality = normalizeCodexPersonality(sessionSettings?.personality ?? null);
     const permissionOverrides = buildCodexPermissionRuntimeOverrides(sessionSettings);
     const result = await client.startTurn({
@@ -824,7 +824,7 @@ function describeAttachment(attachment: InboundAttachment): string {
   }
 }
 
-function buildDeveloperInstructions(event: InboundTextEvent): string {
+function buildDeveloperInstructions(event: InboundTextEvent, interactive: boolean): string {
   const retryContext = resolveRetryContext(event);
   const developerPromptContext = resolveDeveloperPromptContext(event);
   const turnModeInstructions = buildTurnModeDeveloperInstructions(
@@ -832,7 +832,7 @@ function buildDeveloperInstructions(event: InboundTextEvent): string {
     retryContext,
   );
   const parts: string[] = [
-    CODEXBRIDGE_NON_INTERACTIVE_INSTRUCTIONS,
+    bridgeRuntimeInstructions(interactive),
     turnModeInstructions,
   ];
   const artifactContext = resolveTurnArtifactContext(event);
@@ -851,13 +851,18 @@ function buildDeveloperInstructions(event: InboundTextEvent): string {
   return parts.filter(Boolean).join('\n\n');
 }
 
-const CODEXBRIDGE_NON_INTERACTIVE_INSTRUCTIONS = [
-  'CodexBridge runtime constraints:',
-  '- This turn is running inside a non-interactive chat bridge; the user cannot complete modal connector/plugin install prompts from here.',
-  '- CodexBridge owns thread/session lifecycle, slash-command state transitions, and final platform delivery for this turn.',
-  '- Do not call tool_suggest or any interactive install/enable suggestion flow.',
-  '- If a requested app, connector, MCP server, or auth scope is missing, say that briefly in the final answer and continue only with available local context.',
-].join('\n');
+function bridgeRuntimeInstructions(interactive: boolean) {
+  return [
+    'CodexBridge runtime constraints:',
+    interactive
+      ? '- When request_user_input is available, the user can answer short, non-sensitive questions via WeChat. Never ask for credentials in chat. Answers cannot authorize operations.'
+      : '- This turn is running inside a non-interactive chat bridge.',
+    '- The user cannot complete modal connector/plugin install prompts from here.',
+    '- CodexBridge owns thread/session lifecycle, slash-command state transitions, and final platform delivery for this turn.',
+    '- Do not call tool_suggest or any interactive install/enable suggestion flow.',
+    '- If a requested app, connector, MCP server, or auth scope is missing, say that briefly in the final answer and continue only with available local context.',
+  ].join('\n');
+}
 
 function normalizeCodexPersonality(value: unknown): 'friendly' | 'pragmatic' | 'none' | null {
   const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
