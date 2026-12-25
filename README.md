@@ -416,6 +416,8 @@ For long-running deployment, prefer the service-manager flow described below ins
 
 ### Windows (First-Time Bring-Up)
 
+After `npm ci`, run `start-weixin-login.cmd` and then `start-weixin-serve.cmd`. For a scheduled task, stop the foreground process and use `install-weixin-service-after-login.cmd`. All three use `%USERPROFILE%\.codexbridge` unless you set `CODEXBRIDGE_STATE_DIR`. For redirected Documents folders, set `CODEXBRIDGE_DEFAULT_CWD` to an existing workspace. Set `NODE_EXE` or `CODEX_REAL_BIN` to override PATH lookup. Existing scheduled tasks keep their saved service environment until you edit it.
+
 Open PowerShell in the repo root and run:
 
 ```powershell
