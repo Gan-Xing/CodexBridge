@@ -32,6 +32,7 @@ function fixture(t: TestContext, locale = 'zh-CN') {
   const ids = { threadId: 'thread-1', turnId: 'turn-1' };
   const settings = {
     done: false,
+    emptyInterrupt: false,
     confirm: true,
     steer: () => ({ result: { turnId: ids.turnId } } as any),
     beforeStart: () => {},
@@ -67,7 +68,7 @@ function fixture(t: TestContext, locale = 'zh-CN') {
         break;
       case 'thread/read':
         result = { thread: { id: ids.threadId, cwd, turns: [{
-          id: ids.turnId, status: settings.done ? 'completed' : 'inProgress',
+          id: ids.turnId, status: settings.done ? 'completed' : settings.emptyInterrupt ? 'interrupted' : 'inProgress',
           items: settings.done ? [{ type: 'agentMessage', phase: 'final_answer', text: 'fixture-finished' }] : [],
         }] } };
         break;
@@ -133,6 +134,22 @@ function fixture(t: TestContext, locale = 'zh-CN') {
   return { runtime, services, begin, finish, active, event, send, client, rpc, turns, receive, sent, settings, ids, ask, answers,
     get settled() { return running; } };
 }
+
+test('a stale empty interruption cannot drop a live WeChat question or restart the turn', async t => {
+  const f = fixture(t);
+  f.settings.emptyInterrupt = true;
+  f.settings.beforeStart = () => f.ask(7);
+  await f.begin();
+  await until(() => f.turns('thread/read').length >= 3 || !f.active());
+  const live = await f.services.bridgeCoordinator.reconcileActiveTurn({ platform:'weixin', externalScopeId:'dm' });
+  assert.equal(live?.turnId, f.ids.turnId);
+  f.settings.emptyInterrupt = false;
+  await f.send('1');
+  await f.finish();
+  assert.equal(f.answers().length, 1);
+  assert.equal(f.turns('turn/start').length, 1);
+  assert.equal(f.sent.filter(r => r.content.includes('fixture-finished')).length, 1);
+});
 
 test('a busy WeChat DM steers the live turn exactly once and still rejects unrelated chat', async t => {
   const f = fixture(t);

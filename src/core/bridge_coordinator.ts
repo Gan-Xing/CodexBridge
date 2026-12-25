@@ -11139,6 +11139,9 @@ export class BridgeCoordinator {
       const threadTurns = Array.isArray(thread?.turns) ? thread.turns : [];
       const turn = threadTurns.find((entry) => entry.id === activeTurn.turnId) ?? null;
       if (turn && isProviderTurnTerminal(turn.status)) {
+        // Let the owner of a live RPC recheck an empty startup snapshot.
+        if (turn.status === 'interrupted' && !turn.error && !turn.items?.length
+          && this.activeTurns?.hasLiveControl?.(activeTurn)) return activeTurn;
         this.activeTurns?.endScopeTurn(scopeRef);
         return null;
       }

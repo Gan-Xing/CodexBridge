@@ -1962,6 +1962,7 @@ export class CodexAppClient extends EventEmitter {
     let firstTerminalWithoutOutputAt = null;
     let lastTurnSnapshotKey = null;
     let stableTerminalReadCount = 0;
+    let emptyInterruptReads = 0;
     let pollCount = 0;
     let includeTurnsUnsupported = this.transportKind === 'stdio';
     let includeTurnsUnsupportedAt = includeTurnsUnsupported ? this.turnPollNow() : 0;
@@ -1977,6 +1978,7 @@ export class CodexAppClient extends EventEmitter {
     };
     const itemOutputKinds = new Map();
     let sawTerminalNotification = false;
+    let completedTurn: ReturnType<typeof mapTurn> | null = null;
     let interrupted = false;
     let terminalRuntimeError: string | null = null;
     const onNotification = (notification) => {
@@ -1986,6 +1988,7 @@ export class CodexAppClient extends EventEmitter {
         sawTerminalNotification = true;
         const turn = notification.params?.turn;
         const status = normalizeTurnStatusKey(turn?.status);
+        if (status === 'completed' && turn.id === turnId) completedTurn = mapTurn(turn);
         if (['interrupted', 'cancelled', 'canceled', 'aborted'].includes(status)) interrupted = true;
         if (status === 'failed') terminalRuntimeError = extractTextCandidate(turn?.error) || 'Codex turn failed';
       }
@@ -2163,7 +2166,7 @@ export class CodexAppClient extends EventEmitter {
             }
           }
         }
-        const turn = includeTurnsUnsupported
+        let turn = includeTurnsUnsupported
           ? null
           : thread?.turns?.find((entry) => entry.id === turnId) ?? null;
         this.logDebug('turn_poll_snapshot', {
@@ -2246,6 +2249,21 @@ export class CodexAppClient extends EventEmitter {
           }
           await this.turnPollSleep(250);
           continue;
+        }
+        // A just-acknowledged turn can appear as an empty interrupted row in
+        // the rollout before its first input is on disk. Read the same turn
+        // again without replaying it. An actual turn/completed interruption
+        // takes precedence above, including during a blocking question.
+        if (normalizeTurnStatusKey(turn?.status) === 'interrupted' && !turn.error && !turn.items.length) {
+          const pendingDecision = pendingApprovalCount > 0 || control?.questions().some(set => set.blocking);
+          if (completedTurn) {
+            turn = completedTurn;
+          } else if (pendingDecision || (++emptyInterruptReads <= 2 && this.turnPollNow() + 250 < deadline)) {
+            await this.turnPollSleep(250);
+            continue;
+          }
+        } else {
+          emptyInterruptReads = 0;
         }
         if (turn) {
           this.observeApprovedExecutionTurnSnapshot({

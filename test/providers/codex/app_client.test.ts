@@ -4232,3 +4232,48 @@ test('only explicit goal activation restores the selected permissions and checks
     assert.equal(calls.length,3);
   }
 });
+
+test('an empty interrupted rollout during turn startup is rechecked without resending user input', async () => {
+  for (const scenario of ['settles', 'real-interrupt', 'unchanged', 'notification'] as const) {
+    let now = 0;
+    let reads = 0;
+    let starts = 0;
+    const client = new CodexAppClient({
+      codexCliBin:'fixture', turnPollNow: () => now,
+      turnPollSleep: async ms => {
+        now += ms;
+        if (scenario === 'real-interrupt') client.handleMessage(JSON.stringify({
+          method:'turn/completed', params:{ threadId:'t', turn:{ id:'one', status:'interrupted' } },
+        }));
+      },
+    });
+    client.request = async (method, params) => {
+      if (method === 'turn/start') {
+        starts++;
+        return { turn:{ id:'one', status:'inProgress' } };
+      }
+      assert.equal(method,'thread/read');
+      assert.equal(params.threadId,'t');
+      const done = ++reads >= 3 && scenario === 'settles';
+      if (scenario === 'notification') client.handleMessage(JSON.stringify({
+        method:'turn/completed', params:{ threadId:'t', turn:{
+          id:'one', status:'completed', items:[{ type:'agentMessage', phase:'final_answer', text:'kept' }],
+        } },
+      }));
+      if (done) client.handleMessage(JSON.stringify({
+        method:'turn/completed', params:{ threadId:'t', turn:{ id:'one', status:'completed' } },
+      }));
+      return { thread:{ id:'t', turns:[{
+        id:'one', status:done ? 'completed' : 'interrupted', error:null,
+        items:done ? [{ type:'agentMessage', phase:'final_answer', text:'kept' }] : [],
+      }] } };
+    };
+    const result = await client.startTurn({ threadId:'t', inputText:'once', timeoutMs:5000 });
+    assert.equal(starts, 1);
+    const completed = scenario === 'settles' || scenario === 'notification';
+    assert.equal(result.outputState, completed ? 'complete' : 'interrupted');
+    assert.equal(result.outputText, completed ? 'kept' : '');
+    assert.equal(reads, scenario === 'real-interrupt' || scenario === 'notification' ? 1 : 3);
+    assert.ok(scenario === 'notification' ? now === 0 : now > 0 && now <= 1000);
+  }
+});
