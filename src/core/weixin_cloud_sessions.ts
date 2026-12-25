@@ -23,6 +23,7 @@ interface Options {
   stateDir: string;
   weixinAccountId: string | null;
   allowedScopes: string[];
+  delegatedAuthPath?: string;
   getCodexAccountId: (event: InboundTextEvent) => string | null;
   resolveAccount?: (event: InboundTextEvent) => WeixinCloudAccount | null;
   accountDirectory?: CloudModelDirectory & { list: (options: DirectoryQuery) => Promise<DirectoryPage> };
@@ -163,14 +164,14 @@ export class WeixinCloudSessions {
     return !!this.db.prepare('SELECT 1 FROM upload_guards WHERE scope=?').get(scope);
   }
 
-  private forgetUpload(scope: string) {
+  private cancelPreparation(scope: string) {
     this.uploads.clear(scope);
     this.preparing.get(scope)?.abort();
   }
 
   // Login commands are handled by a separate service, before Cloud routing.
   beforeLogin(event: InboundTextEvent) {
-    if (!this.drainingRoutes && this.isDirect(event)) this.forgetUpload(this.scope(event));
+    if (!this.drainingRoutes && this.isDirect(event)) this.cancelPreparation(this.scope(event));
   }
 
   private isEnglish(event: InboundTextEvent) {
@@ -198,6 +199,7 @@ export class WeixinCloudSessions {
     const say = this.say(event);
     if (!route) return say('当前文字发往本地会话。', 'Your next text goes to local chat.');
     const account = this.account(event);
+    if (this.guarded(scope)) this.uploads.get(scope, account ? this.binding(key(scope, account.identity), account) : null);
     if (!account || route.owner !== key(scope, account.identity) ||
       (!account.personal && this.db.prepare('SELECT 1 FROM directory_chats WHERE owner=? AND n=?').get(route.owner, route.n))) {
       return say('云端文字提交已暂停，请核对登录和授权。', 'Cloud text submission is paused. Check the login and access.');
@@ -237,7 +239,8 @@ export class WeixinCloudSessions {
   isTurn(event: InboundTextEvent): boolean {
     if (!this.targets(event)) return false;
     const command = parseBridgeCommand(event.text, {weixin: true});
-    return !command || command.action === 'confirm' || (['new', 'reply'].includes(command.action ?? '') && !!command.bodyText.trim() && !command.environmentError);
+    return !command || ['confirm', 'model', 'models'].includes(command.action ?? '')
+      || (['new', 'reply'].includes(command.action ?? '') && !!command.bodyText.trim() && !command.environmentError);
   }
 
   isBusy(): boolean { return this.controllers.size !== 0; }
@@ -303,7 +306,7 @@ export class WeixinCloudSessions {
       return say('已取消待发截图，图片和说明均未提交。', 'Screenshot submission cancelled. No images or prompt were sent.');
     }
     const account = this.account(event);
-    if (!account) this.forgetUpload(scope);
+    if (!account) this.cancelPreparation(scope);
     if (!account && !this.authorized.has(event.externalScopeId)) {
       return say('发 /lg -c 登录自己的 Codex 账号，再用 /th -c 查看云端会话。', 'Use /lg -c to sign in to your Codex account, then /th -c to list your Cloud threads.');
     }
@@ -411,7 +414,7 @@ export class WeixinCloudSessions {
     if (confirming) {
       if (hasMedia || !draft?.code || arg.trim() !== draft.code || command?.literal) return lost;
       if (route?.owner !== owner || route.n !== draft.n || selected?.thread !== draft.threadId) {
-        this.forgetUpload(scope);
+        this.cancelPreparation(scope);
         return lost;
       }
       action = 'reply';
@@ -458,11 +461,11 @@ export class WeixinCloudSessions {
         this.db.exec('COMMIT');
       } catch (error) { this.db.exec('ROLLBACK'); throw error; }
       this.pendingLocalSwitches.delete(scope);
-      if (explicitNew) this.forgetUpload(scope);
+      if (explicitNew) this.cancelPreparation(scope);
       const env = action === 'new' ? (previous ? previous.environmentId : environmentId) : undefined;
       const project = action === 'new' && !env ? cloudProject(this.options.cwd) : undefined;
       if (action === 'new' && !env && (!project || (previous && previous.project !== project))) {
-        this.forgetUpload(scope);
+        this.cancelPreparation(scope);
         return say('无法确认云端项目，未上传。请用 /nc -e <环境ID> -i 指定环境并重发。', 'Cannot verify the Cloud project. Use /nc -e <environment-id> -i and resend.');
       }
       try {
@@ -473,7 +476,7 @@ export class WeixinCloudSessions {
         }, event, arg, previous);
         return uploadPreview(staged, say);
       } catch (error) {
-        this.forgetUpload(scope);
+        this.cancelPreparation(scope);
         return describeError(error instanceof CloudImageError ? error.code : 'image', english);
       }
     }
@@ -524,7 +527,7 @@ export class WeixinCloudSessions {
       runId = Number(this.db.prepare("INSERT INTO runs(scope,owner,n,request,state) VALUES(?,?,?,?,'running')").run(scope, owner, n, request).lastInsertRowid);
       this.db.prepare('DELETE FROM upload_guards WHERE scope=?').run(scope);
       this.db.exec('COMMIT');
-      this.forgetUpload(scope);
+      this.cancelPreparation(scope);
       if (action === 'new') this.pendingLocalSwitches.delete(scope);
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
 
@@ -543,9 +546,13 @@ export class WeixinCloudSessions {
       this.db.prepare('UPDATE chats SET thread=? WHERE owner=? AND n=?').run(id, owner, n);
     };
     try {
+      // A delegated image must use the same file login shown at consent.
+      // This does not grant directory access to a shared-host DM.
+      const login = account.personal ?? (images && this.options.delegatedAuthPath
+        ? { authPath: this.options.delegatedAuthPath, codexHome: path.dirname(this.options.delegatedAuthPath) } : null);
       const result = await (this.options.run ?? runCloudTurn)({
         bin: this.options.bin, cwd: this.options.cwd, prompt: arg, signal: controller.signal, onThreadStarted: recordThread,
-        ...(account.personal ? { authPath: account.personal.authPath, codexHome: account.personal.codexHome, expectedIdentity: account.identity } : {}),
+        ...(login ? { authPath: login.authPath, codexHome: login.codexHome, expectedIdentity: account.identity } : {}),
         ...(expectedThread ? {threadId: expectedThread} : {environmentId}),
         ...(images ? { images, imageRoot: this.imageRoot } : {}),
         ...(changingSettings ? selection : {}),
@@ -692,7 +699,7 @@ export class WeixinCloudSessions {
       if (request) this.db.prepare('INSERT INTO route_requests(request) VALUES(?)').run(request);
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
-    this.forgetUpload(scope);
+    this.cancelPreparation(scope);
     this.pendingLocalSwitches.delete(scope);
     return true;
   }

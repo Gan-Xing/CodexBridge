@@ -310,6 +310,7 @@ async function runWeixinServe(args: string[]) {
     cwd: defaultCwd,
     environmentId: process.env.CODEXBRIDGE_CLOUD_ENV_ID?.trim() || undefined,
     getCodexAccountId: event => cloudAccounts.delegatedIdentity(event),
+    delegatedAuthPath: codexAuthManager.authPath,
     resolveAccount: event => cloudAccounts.resolveAccount(event),
     accountDirectory: createCloudDirectory(bin),
   });

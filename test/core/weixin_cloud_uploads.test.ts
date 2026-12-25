@@ -252,3 +252,26 @@ test('a changed GitHub origin invalidates implicit destination consent without e
   assert.match(await send('/nc read', [image()]), /Cannot verify/);
   assert.equal(calls.length, 0);
 });
+
+test('shared-host uploads pin the exact file login without granting personal model or thread directory access', async t => {
+  const delegatedAuthPath = path.join(os.tmpdir(), 'shared-test', 'auth.json');
+  const { calls, send, image } = setup(t, { delegatedAuthPath });
+  const code = confirmation(await send('/nc image', [image()]));
+  assert.match(await send(code), /received/);
+  assert.equal(calls[0].expectedIdentity, 'private-identity-A');
+  assert.equal(calls[0].authPath, delegatedAuthPath);
+  assert.equal(calls[0].codexHome, path.dirname(delegatedAuthPath));
+  assert.match(await send('/ms -c'), /\/lg -c/);
+  await send('text');
+  assert.equal(calls[1].codexHome, undefined);
+});
+
+test('even a local status check discards an upload when the host login has changed', async t => {
+  const { service, send, image, calls, setAccount } = setup(t);
+  const confirm = confirmation(await send('/nc task', [image()]));
+  setAccount('B');
+  assert.match(service.localStatusHint(dm('/st')), /Check the login/);
+  setAccount('private-identity-A');
+  assert.match(await send(confirm), /expired/);
+  assert.equal(calls.length, 0);
+});

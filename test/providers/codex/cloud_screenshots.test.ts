@@ -134,8 +134,13 @@ test('image staging is cleaned on CLI failure, abort, bad inputs and recovery af
   assert.deepEqual(readdirSync(imageRoot), []);
   install(bin, 'console.log(' + JSON.stringify(success.split('\n')[0]) + ');setInterval(()=>{},5000);');
   const controller = new AbortController();
+  let duringTurn: string[];
   await assert.rejects(runCloudTurn({ ...options, signal: controller.signal,
-    onThreadStarted: () => controller.abort() }), { code: 'interrupted' });
+    onThreadStarted: () => {
+      duringTurn = readdirSync(imageRoot);
+      controller.abort();
+    } }), { code: 'interrupted' });
+  assert.deepEqual(duringTurn, []);
   assert.deepEqual(readdirSync(imageRoot), []);
   await assert.rejects(runCloudTurn({ ...options, images: [image, { ...image, format: 'jpeg' }] }), { code: 'image' });
   assert.deepEqual(readdirSync(imageRoot), []);

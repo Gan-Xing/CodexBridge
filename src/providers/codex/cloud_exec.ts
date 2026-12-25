@@ -59,6 +59,9 @@ function classify(message: string): CloudTurnError {
   if (/(unexpected argument|unknown (argument|option)|unrecognized option)[^\n]*--(cloud|env|image|model|effort)\b/i.test(message)) {
     return new CloudTurnError('unsupported_cli');
   }
+  if (/--cloud (?:does not support|cannot be combined with)[^\n]*(?:--image|--model|--effort)/i.test(message)) {
+    return new CloudTurnError('unsupported_cli');
+  }
   if (/unsupported --effort|cloud resume uses|(?:invalid|unsupported|unknown) (?:cloud )?(?:model|reasoning effort)|model (?:not found|is not available)/i.test(message)) {
     return new CloudTurnError('selection');
   }
@@ -121,11 +124,22 @@ export async function runCloudTurn(options: CloudTurnOptions): Promise<CloudTurn
   let staged: ReturnType<typeof stageCloudImages>;
   try { staged = stageCloudImages(options.imageRoot, options.images, prompt); }
   catch { throw new CloudTurnError('image'); }
+  let removed = false;
+  const dispose = () => {
+    if (removed) return;
+    // Cleanup cannot reverse a submitted task. Retry on close or the next
+    // service startup if Windows still has an open handle on the directory.
+    try { staged.dispose(); removed = true; } catch { /* retry later */ }
+  };
   try {
     for (const file of staged.files) args.push('--image', file);
     // --image takes multiple values on exec. Keep stdin out of the image list.
-    return await execute(options, [...args, '--', '-'], checkIdentity);
-  } finally { staged.dispose(); }
+    return await execute({ ...options, onThreadStarted(id) {
+      // The CLI has already captured the image bytes before announcing its thread.
+      dispose();
+      options.onThreadStarted?.(id);
+    } }, [...args, '--', '-'], checkIdentity);
+  } finally { dispose(); }
 }
 
 async function execute(options: CloudTurnOptions, args: string[], checkIdentity: () => void): Promise<CloudTurnResult> {
