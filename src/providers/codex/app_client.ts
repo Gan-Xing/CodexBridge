@@ -2921,7 +2921,7 @@ function mapThreadGoal(raw: any): ProviderThreadGoal | null {
   return {
     threadId: String(raw.threadId ?? raw.thread_id ?? ''),
     objective,
-    status: typeof raw.status === 'string' ? raw.status : 'active',
+    status: normalizeNullableString(raw.status) ?? 'unknown',
     tokenBudget: Number.isFinite(raw.tokenBudget) ? Number(raw.tokenBudget) : null,
     tokensUsed: Number.isFinite(raw.tokensUsed) ? Number(raw.tokensUsed) : null,
     timeUsedSeconds: Number.isFinite(raw.timeUsedSeconds) ? Number(raw.timeUsedSeconds) : null,

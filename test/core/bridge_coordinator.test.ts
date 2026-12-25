@@ -5407,6 +5407,88 @@ test('/goal stays hidden until goals is enabled and then manages the native goal
   assert.equal(cleared.messages[0]?.text ?? '', '已清除当前线程目标。');
   assert.equal(openai.threadGoals.has(session?.codexThreadId ?? ''), false);
 });
+
+test('/goal distinguishes native goal state from a running turn in Chinese and English', async () => {
+  const states = [
+    ['active', '目标状态：已启用', 'Goal status: active'],
+    ['paused', '目标状态：已暂停', 'Goal status: paused'],
+    ['blocked', '目标状态：受阻', 'Goal status: blocked'],
+    ['usageLimited', '目标状态：用量受限', 'Goal status: usage limited'],
+    ['usage_limited', '目标状态：用量受限', 'Goal status: usage limited'],
+    ['budgetLimited', '目标状态：预算受限', 'Goal status: budget limited'],
+    ['budget-limited', '目标状态：预算受限', 'Goal status: budget limited'],
+    ['complete', '目标状态：已完成', 'Goal status: complete'],
+    ['completed', '目标状态：已完成', 'Goal status: complete'],
+    ['unrecognized', '目标状态：待确认', 'Goal status: unconfirmed'],
+    ['', '目标状态：待确认', 'Goal status: unconfirmed'],
+  ];
+  for (const locale of ['zh-CN', 'en']) {
+    const { runtime, openai } = makeRuntime({
+      locale,
+      codexExperimentalFeaturesManager: makeFakeCodexExperimentalFeaturesManager([
+        { name: 'goals', maturity: 'stable', enabled: true },
+      ]),
+    });
+    const send = (text: string) => runtime.services.bridgeCoordinator.handleInboundEvent({
+      platform: 'weixin', externalScopeId: 'wx-goal-status', text,
+    });
+    const threadId = (await send('/new')).session.codexThreadId;
+    for (const [status, zh, en] of states) {
+      openai.threadGoals.set(threadId, { threadId, objective: 'test', status });
+      const result = await send('/goal');
+      assert.equal(result.messages[5]?.text, locale === 'en' ? en : zh, status);
+    }
+    assert.equal(openai.startTurnCalls.length, 0);
+  }
+});
+
+test('/goal does not announce successful changes that the provider did not confirm', async () => {
+  const { runtime, openai } = makeRuntime({
+    codexExperimentalFeaturesManager: makeFakeCodexExperimentalFeaturesManager([
+      { name: 'goals', maturity: 'stable', enabled: true },
+    ]),
+  });
+  const send = async (text: string) => (await runtime.services.bridgeCoordinator.handleInboundEvent({
+    platform: 'weixin', externalScopeId: 'wx-goal-change', text,
+  })).messages.map(message => message.text).join('\n');
+  await send('/new');
+  await send('/goal test');
+  openai.setThreadGoal = async ({ threadId }) => ({ ...openai.threadGoals.get(threadId), status: 'blocked' });
+  const blocked = await send('/goal resume');
+  assert.match(blocked, /目标状态：受阻/);
+  assert.doesNotMatch(blocked, /已恢复|已立即更新/);
+  openai.setThreadGoal = async () => null;
+  assert.match(await send('/goal pause'), /未确认/);
+  assert.match(await send('/goal test2'), /未确认/);
+  openai.clearThreadGoal = async () => false;
+  assert.match(await send('/goal clear'), /未确认/);
+});
+
+test('/goal offers an approval hint only for a blocked goal with a matching pending request', async () => {
+  const { runtime, openai } = makeRuntime({
+    codexExperimentalFeaturesManager: makeFakeCodexExperimentalFeaturesManager([
+      { name: 'goals', maturity: 'stable', enabled: true },
+    ]),
+  });
+  const scope = { platform: 'weixin', externalScopeId: 'wx-goal-blocked' };
+  const send = (text: string) => runtime.services.bridgeCoordinator.handleInboundEvent({ ...scope, text });
+  const session = (await send('/new')).session;
+  const threadId = session.codexThreadId;
+  const status = async () => (await send('/goal')).messages.map(message => message.text).join('\n');
+  openai.threadGoals.set(threadId, { threadId, objective: 'test', status: 'blocked' });
+  assert.doesNotMatch(await status(), /\/allow/);
+  runtime.services.activeTurns.beginScopeTurn(scope, {
+    bridgeSessionId: session.bridgeSessionId, threadId, turnId: 'turn-1',
+  });
+  runtime.services.activeTurns.addPendingApproval(scope, {
+    requestId: 'approval-1', kind: 'command', threadId, turnId: 'turn-1',
+    itemId: 'item-1', reason: 'test', availableDecisionKeys: ['decline'],
+  });
+  assert.match(await status(), /\/allow/);
+  runtime.services.activeTurns.updateScopeTurn(scope, { threadId: 'other-thread' });
+  assert.doesNotMatch(await status(), /\/allow/);
+});
+
 test('/compact compacts the current bound openai-default thread and keeps the binding when the thread id is unchanged', async () => {
   const { runtime, openai } = makeRuntime();
 

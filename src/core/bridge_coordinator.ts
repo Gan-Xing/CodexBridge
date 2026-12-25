@@ -4866,6 +4866,11 @@ export class BridgeCoordinator {
       lines.push(this.t('coordinator.goal.currentLabel'));
       lines.push(goal.objective);
       lines.push(this.formatNativeGoalStatus(goal.status));
+      const active = this.activeTurns?.resolveScopeTurn(resolved.scopeRef);
+      if (goal.status === 'blocked' && active?.bridgeSessionId === resolved.session.id
+        && active.threadId === resolved.session.codexThreadId && hasPendingApproval(active)) {
+        lines.push(this.t('coordinator.allow.promptView'));
+      }
     } else {
       lines.push(this.t('coordinator.goal.currentNone'));
     }
@@ -4888,11 +4893,14 @@ export class BridgeCoordinator {
         objective: goalText,
         suppressAutoTurn: true,
       });
+      if (!goal?.objective) {
+        return messageResponse([this.t('coordinator.goal.unconfirmed')], buildSessionMeta(resolved.session));
+      }
       return messageResponse([
         this.t('coordinator.goal.saved'),
         this.t('coordinator.goal.currentLabel'),
-        goal?.objective ?? goalText,
-        this.formatNativeGoalStatus(goal?.status ?? 'active'),
+        goal.objective,
+        this.formatNativeGoalStatus(goal.status),
         this.t('coordinator.goal.nativeUpdated'),
       ], buildSessionMeta(resolved.session));
     } catch (error) {
@@ -4923,10 +4931,13 @@ export class BridgeCoordinator {
       if (!currentGoal?.objective) {
         return this.renderGoalStatus(event);
       }
-      await resolved.providerPlugin.clearThreadGoal({
+      const cleared = await resolved.providerPlugin.clearThreadGoal({
         providerProfile: resolved.providerProfile,
         threadId: resolved.session.codexThreadId,
       });
+      if (!cleared) {
+        return messageResponse([this.t('coordinator.goal.unconfirmed')], buildSessionMeta(resolved.session));
+      }
       return messageResponse([
         this.t('coordinator.goal.cleared'),
         this.t('coordinator.goal.nativeUpdated'),
@@ -4957,11 +4968,17 @@ export class BridgeCoordinator {
         status,
         suppressAutoTurn: status === 'active',
       });
+      if (nextGoal?.status !== status) {
+        return messageResponse([
+          this.t('coordinator.goal.unconfirmed'),
+          this.formatNativeGoalStatus(nextGoal?.status),
+        ], buildSessionMeta(resolved.session));
+      }
       return messageResponse([
         this.t(successKey),
         this.t('coordinator.goal.currentLabel'),
-        nextGoal?.objective ?? currentGoal.objective,
-        this.formatNativeGoalStatus(nextGoal?.status ?? status),
+        nextGoal.objective ?? currentGoal.objective,
+        this.formatNativeGoalStatus(nextGoal.status),
         this.t('coordinator.goal.nativeUpdated'),
       ], buildSessionMeta(resolved.session));
     } catch (error) {
@@ -5047,8 +5064,16 @@ export class BridgeCoordinator {
 
   formatNativeGoalStatus(status) {
     switch (String(status ?? '').trim().toLowerCase()) {
+      case 'active':
+        return this.t('coordinator.goal.stateActive');
       case 'paused':
         return this.t('coordinator.goal.statePaused');
+      case 'blocked':
+        return this.t('coordinator.goal.stateBlocked');
+      case 'usagelimited':
+      case 'usage_limited':
+      case 'usage-limited':
+        return this.t('coordinator.goal.stateUsageLimited');
       case 'budgetlimited':
       case 'budget_limited':
       case 'budget-limited':
@@ -5056,9 +5081,8 @@ export class BridgeCoordinator {
       case 'complete':
       case 'completed':
         return this.t('coordinator.goal.stateComplete');
-      case 'active':
       default:
-        return this.t('coordinator.goal.stateActive');
+        return this.t('coordinator.goal.stateUnknown');
     }
   }
 
