@@ -217,7 +217,8 @@ export class WeixinCloudSessions {
     if (this.drainingRoutes || !this.isDirect(event)) return null;
     const scope = this.scope(event);
     const request = this.requestId(event, scope);
-    if (!request || !this.route(scope) || this.handled(request)) return null;
+    // A first /nc -m can still be checking the account before a route exists.
+    if (!request || (!this.route(scope) && !this.preparing.has(scope)) || this.handled(request)) return null;
     const token = this.pendingLocalSwitches.get(scope) ?? Symbol();
     this.pendingLocalSwitches.set(scope, token);
     return () => {
@@ -325,7 +326,14 @@ export class WeixinCloudSessions {
     const noSession = say('没有找到这个云端会话。用 /cloud list 查看编号，或用 /cloud new <任务> 新建。', 'Cloud session not found. Use /cloud list or /cloud new <prompt>.');
     const label = (s: Chat['state']) => ({ imported: say('桥接器尚无回合记录', 'no turn recorded by the bridge'), running: say('等待云端回复', 'awaiting Cloud reply'), done: say('已完成', 'completed'), failed: say('失败', 'failed'), interrupted: say('结果待核对', 'outcome unknown') })[s];
     const waitingStatus = say('已切到云端，请发送第一条文字任务。', 'Switched to Cloud. Send the first text task.');
-    if (action === 'status' && !arg && guarded && route?.owner === owner) return draft ? uploadPreview(draft, say) : lost;
+    if (action === 'status' && !arg) {
+      const preparing = this.preparing.get(scope);
+      if (preparing && !preparing.signal.aborted) {
+        return say('正在核对云端账号与任务参数，尚未提交。', 'Checking Cloud login and task options. No task submitted yet.')
+          + (draft ? say('取消截图用 /cl -x。', ' Cancel the screenshots with /cl -x.') : '');
+      }
+      if (guarded && route?.owner === owner) return draft ? uploadPreview(draft, say) : lost;
+    }
     switch (action) {
       case 'stop':
       case 'retry': {
@@ -398,6 +406,12 @@ export class WeixinCloudSessions {
     const previous = explicitNew ? null : draft;
     const staging = hasMedia || command?.imageRequested || (!!previous && !confirming);
     if (command?.cloudOptionError) {
+      if (['--env', '-e'].includes(command.cloudOptionError)) {
+        return say('仅新建时可指定一次环境。用 /nc -e <环境ID> <任务>。', 'Specify the environment once on a new task with /nc -e <environment-id> <prompt>.');
+      }
+      if (['--image', '-i'].includes(command.cloudOptionError)) {
+        return say('请只写一次 -i，再从微信发送截图。', 'Use -i once, then send the screenshots in WeChat.');
+      }
       if (action === 'reply' && ['--model', '-m'].includes(command.cloudOptionError)) {
         return say('已有云端会话沿用保存的模型。请用 /nc -m <模型> <任务> 新建会话。',
           'Resume keeps the saved model. Start a new Cloud thread with /nc -m <model> <task>.');

@@ -126,6 +126,9 @@ test('new model and resume effort are checked and saved per remote thread, with 
 
 test('malformed, incompatible or unsupported options never launch or consume a session number', async t => {
   const { send, calls, capabilities, directory } = fixture(t);
+  assert.match(await send('/cl -q -e env-b work'), /\/nc -e/);
+  assert.match(await send('/nc -e env-a -e env-b work'), /\/nc -e/);
+  assert.match(await send('/nc -i --image work'), /-i once/);
   for (const cmd of ['/nc -m', '/nc -m -r low hi', '/nc --model=example-A task', '/nc -m a;a test',
     '/nc -m example-A -m example-B test', '/nc -r high new', '/nc -m example-A', '/nc -m example-A -r medium unsupported',
     '/nc -m nonexistent test', '/nc --effort -m example-A test', '/nc -m example-A -r low -r high test']) {
@@ -170,6 +173,23 @@ test('a delayed catalog or settings lookup cannot launch work after a login or r
     switchTo('account-A');
     assert.equal(calls.length, 1);
   }
+});
+
+test('selecting a local session while a first Cloud task checks the model keeps the chat local', async t => {
+  const { calls, send, service, directory } = fixture(t);
+  let status: string | null = null;
+  directory.models = async () => {
+    status = await send('/st -c');
+    service.prepareLocalSwitch(dm('/n'))?.();
+    return catalog;
+  };
+  const result = await send('/nc -m example-A work');
+  assert.equal(calls.length, 0);
+  assert.match(result, /No task sent/);
+  assert.match(status, /Checking Cloud/);
+  assert.doesNotMatch(status, /-ok|-x/);
+  assert.equal(await send('local'), null);
+  assert.equal(service.isBusy(), false);
 });
 
 test('screenshots pin their model settings and cannot be sent to a text-only model', async t => {

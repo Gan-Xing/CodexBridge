@@ -208,6 +208,9 @@ test('changing route or credentials while checking CLI capabilities cannot publi
     const token = confirmation(await send('/nc task', [image()]));
     const submitted = send(token);
     assert.equal(service.isBusy(), true);
+    const status = await send('/st -c');
+    assert.match(status, /Checking Cloud.*\/cl -x/s);
+    assert.doesNotMatch(status, /-ok/);
     if (mode === 'local') await send('/o -l');
     if (mode === 'cancel') await send('/cl -x');
     if (mode === 'change') setAccount('different');
