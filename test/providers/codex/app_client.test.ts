@@ -4163,3 +4163,44 @@ test('only blocking WeChat questions pause the same turn timeout, including on s
     assert.equal(client.listenerCount('notification'), 0);
   }
 });
+
+test('a WeChat turn finishing during binding keeps its final answer and discards its obsolete question', async () => {
+  for (const stage of ['start', 'binding']) {
+    let now = 100;
+    const client = new CodexAppClient({
+      codexCliBin: 'codex', turnPollNow: () => now, turnPollSleep: async ms => { now += ms; },
+    });
+    client.transportKind = 'stdio';
+    client.isTransportConnected = () => true;
+    const ids = { threadId: 'local', turnId: 'fast' };
+    const notify = (method: string, params: object) => client.handleMessage(JSON.stringify({ method, params: { ...ids, ...params } }));
+    const complete = () => {
+      notify('item/completed', { threadId: 'wrong', item: { type: 'agentMessage', id: 'a', phase: 'final_answer', text: 'foreign' } });
+      notify('item/completed', { turnId: 'other', item: { type: 'agentMessage', id: 'b', phase: 'final_answer', text: 'stale' } });
+      notify('item/started', { item: { type: 'agentMessage', id: 'c', phase: 'final_answer' } });
+      notify('item/agentMessage/delta', { itemId: 'c', delta: 'fast result' });
+      notify('item/completed', { item: { type: 'agentMessage', id: 'c', phase: 'final_answer', text: 'fast result' } });
+      notify('turn/completed', { turn: { id: ids.turnId, status: 'completed' } });
+    };
+    client.request = async method => {
+      assert.equal(method, 'turn/start');
+      client.handleMessage(JSON.stringify({
+        id: 0, method: 'item/tool/requestUserInput', params: { ...ids, isBlocking: true,
+          questions: [{ id: 'q', header: 'Click', question: 'Which version?' }] },
+      }));
+      if (stage === 'start') complete();
+      return { turn: { id: ids.turnId } };
+    };
+    const result = await client.startTurn({
+      threadId: ids.threadId, interactive: true, inputText: 'test', timeoutMs: 2000,
+      onTurnStarted: ({ control }: any) => {
+        if (stage === 'binding') complete();
+        assert.equal(control.isLive(), false);
+        assert.deepEqual(control.questions(), []);
+      },
+    });
+    assert.equal(result.outputText, 'fast result');
+    assert.equal(result.outputState, 'complete');
+    assert.equal(client.listenerCount('notification'), 0);
+  }
+});

@@ -130,7 +130,8 @@ function fixture(t: TestContext, locale = 'zh-CN') {
     params: { ...ids, itemId: 'item-' + id, isBlocking: true, questions: [choice], ...params },
   });
   const answers = () => rpc.filter(r => r.result?.answers);
-  return { runtime, services, begin, finish, active, event, send, client, rpc, turns, receive, sent, settings, ids, ask, answers };
+  return { runtime, services, begin, finish, active, event, send, client, rpc, turns, receive, sent, settings, ids, ask, answers,
+    get settled() { return running; } };
 }
 
 test('a busy WeChat DM steers the live turn exactly once and still rejects unrelated chat', async t => {
@@ -510,4 +511,22 @@ test('progress cannot cross accounts, chats or sessions, and ignores untrusted o
   assert.ok(short.length < 1400);
   await f.send('/stop');
   assert.doesNotMatch(await f.send('/st'), /One line|files? changed|\/steer/i);
+});
+
+test('losing a connection with both a question and an approval releases the DM without answering either', async t => {
+  const f = fixture(t, 'en');
+  await f.begin();
+  f.ask('question');
+  f.receive({ id: 'approval', method: 'item/fileChange/requestApproval', params: { ...f.ids, itemId: 'files' } });
+  assert.equal(f.active()?.pendingApprovals.length, 1);
+  await f.client.stop();
+  f.client.connected = true;
+  // A read on the replacement connection still reports the old turn as running.
+  await f.settled;
+  assert.equal(f.active(), null);
+  assert.equal(f.client.getPendingApprovals().length, 0);
+  assert.match(await f.send('/answer 2'), /no pending/i);
+  assert.equal(f.answers().length, 0);
+  assert.equal(f.turns('turn/start').length, 1);
+  assert.equal(f.rpc.filter(r => r.id === 'approval').length, 0);
 });

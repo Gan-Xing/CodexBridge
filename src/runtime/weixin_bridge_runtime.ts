@@ -201,7 +201,7 @@ export class WeixinBridgeRuntime {
 
   poller: WeixinPoller | null;
 
-  backgroundTasks: Set<Promise<RuntimeResponse>>;
+  backgroundTasks: Set<Promise<unknown>>;
 
   scheduledAgentJobIds: Set<string>;
 
@@ -579,23 +579,21 @@ export class WeixinBridgeRuntime {
         this.flushPendingScopeNotice(event.externalScopeId),
         liveInput,
       ]);
-      const response: RuntimeResponse = liveReply ?? (notice != null ? { type: 'message', messages: [{ text: notice }] }
+      const response: RuntimeResponse = liveReply ?? (notice != null
+        ? { type: 'message', messages: [{ text: notice }] }
         : await this.bridgeCoordinator.handleInboundEvent(event, {
-        onQuestion: (content, token, signal) => {
-          const task = this.notifyQuestion(event, content, token, signal);
-          this.trackBackgroundTask(task.then(() => ({})));
-        },
-        onProgress: async (progress) => {
-          if (options.suppressProgressDelivery || inboundJournalKey(event)) {
-            return;
-          }
-          await this.handleProgressUpdate(event, streamState, progress);
-        },
-        onApprovalRequest: async () => {
-          await this.notifyApprovalPrompt(event);
-        },
-      }));
-      if (response.meta?.questionSignal) {
+          onQuestion: (content, token, signal) => {
+            this.trackBackgroundTask(this.notifyQuestion(event, content, token, signal));
+          },
+          onProgress: async (progress) => {
+            if (options.suppressProgressDelivery || inboundJournalKey(event)) return;
+            await this.handleProgressUpdate(event, streamState, progress);
+          },
+          onApprovalRequest: async () => {
+            await this.notifyApprovalPrompt(event);
+          },
+        }));
+      if (response?.meta?.questionSignal) {
         await this.notifyQuestion(event, extractResponseMessageText(response), 'list', response.meta.questionSignal);
         return response;
       }
@@ -1301,7 +1299,7 @@ export class WeixinBridgeRuntime {
     }
   }
 
-  trackBackgroundTask(task: Promise<RuntimeResponse>): void {
+  trackBackgroundTask(task: Promise<unknown>): void {
     this.backgroundTasks.add(task);
     task
       .catch(() => {})

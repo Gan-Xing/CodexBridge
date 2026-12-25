@@ -11662,6 +11662,7 @@ export class BridgeCoordinator {
             }
           },
           onApprovalRequest: async (request: ProviderApprovalRequest) => {
+            if (owner && this.activeTurns?.resolveScopeTurn(scopeRef) !== owner) return;
             this.activeTurns?.addPendingApproval(scopeRef, request);
             if (typeof options.onApprovalRequest === 'function') {
               await options.onApprovalRequest(request);
