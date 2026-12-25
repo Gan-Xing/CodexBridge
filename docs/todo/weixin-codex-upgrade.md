@@ -1,6 +1,6 @@
 # 微信端 Codex 适配计划
 
-更新于 2026-12-25。[第一阶段 PR #35](https://github.com/Gan-Xing/CodexBridge/pull/35)、[第二阶段 PR #36](https://github.com/Gan-Xing/CodexBridge/pull/36) 和[第三阶段 PR #37](https://github.com/Gan-Xing/CodexBridge/pull/37) 已完成代码与隔离验证。真实微信私聊和云端测试账号尚未联调。第四阶段语音、持续目标和用量已完成代码与隔离验证。
+更新于 2026-12-25。[第一阶段 PR #35](https://github.com/Gan-Xing/CodexBridge/pull/35)、[第二阶段 PR #36](https://github.com/Gan-Xing/CodexBridge/pull/36)、[第三阶段 PR #37](https://github.com/Gan-Xing/CodexBridge/pull/37) 和[第四阶段 PR #38](https://github.com/Gan-Xing/CodexBridge/pull/38) 已完成代码与隔离验证。真实微信私聊、云端测试账号和生产模型尚未联调。
 
 **下一步是按阶段做真机验收。** 先在隔离测试账号里核对权限、审批和消息投递，再验收云端和本地新能力。逐项记录 CLI 版本、系统、验证范围和剩余风险，验收后再决定是否部署。
 
@@ -158,3 +158,4 @@ CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/code
 | 2026-12-25 | 4.1 微信语音 | `d93b100` 优先发送转写文字，无转写时核对私聊、模型和本地线程，明确确认后在内存解码并发送 WAV。两版真实 CLI 的 stdio、WebSocket 均把一条转写和一次确认后的录音交给本机模拟模型。另测投递日志、换号、重启、错误及超长录音。未接真实微信或生产模型。下一项 4.2。 |
 | 2026-12-25 | 4.2 持续目标 | `0de4002` 保存为暂停，明确启动才运行，实际回读预算及权限。两版真实 CLI 的 stdio 和 WebSocket 都验证了直接启动、执行中暂停、预算耗尽、服务重启和显式继续。用 SQLite 验证了通知去重、账号隔离、过期回执和中断恢复。示例总预算 50，模拟首轮实际使用 300 token，需告知用户单轮可能超限。未做真实微信回执验收。下一项 4.3。 |
 | 2026-12-25 | 4.3 分项用量 | `3f356dd` 区分本地账号额度、同线程 token 与费用估算、原生美元用量和目标预算。两版真实 CLI 在无账号环境中只报告当前线程的 token，重启不沿用旧连接的计数。另测多私聊、切换账号、服务商无接口、金额精度与未知重置时间。下一步按第四阶段清单核对真实用量。 |
+| 2026-12-25 | 第四阶段最终回归 | [#38](https://github.com/Gan-Xing/CodexBridge/pull/38) 的 `0a57f43` 增加可选协议探测、原音发送前检查和服务重启投递测试。Linux、Node.js 24 两项类型检查、构建和命令表校验通过，主测试 792 项通过、62 项跳过，四个子包边界及类型检查通过，子包测试 336 项通过、1 项跳过。两版真实 CLI 各 28 项通过。旧版 WebSocket 多问题回答在并行复测中曾超时，单独连续 10 次和按版本重跑均通过，原因未确定。未部署，下一步按阶段真机验收。 |
