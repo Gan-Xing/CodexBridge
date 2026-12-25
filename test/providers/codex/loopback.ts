@@ -12,11 +12,38 @@ import { directCodexCommand } from '../../../src/providers/codex/cli_command.js'
 
 export const realCli = process.env.CODEXBRIDGE_TEST_CODEX_BIN?.trim();
 
-type Action = { name: string; args: object; id: string };
+type Action = { name: string; args: object; id: string } | { name: 'apply_patch'; patch: string; id: string };
+
+// One read-only MCP task. The test releases it after reading the live status.
+function fixtureMcpResult(method: string, released: boolean) {
+  const task = {
+    taskId: 'fixture', status: 'working', createdAt: new Date(0).toISOString(),
+    lastUpdatedAt: new Date().toISOString(), ttlMs: null, pollIntervalMs: 100,
+  };
+  switch (method) {
+    case 'server/discover':
+      return {
+        supportedVersions: ['2026-07-28'], cacheScope: 'private', ttlMs: 0,
+        capabilities: { tools: {}, extensions: { 'io.modelcontextprotocol/tasks': {} } },
+        _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'progress', version: '0.1.0' } },
+      };
+    case 'tools/list':
+      return { tools: [{
+        name: 'fixture_scan', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true },
+      }] };
+    case 'tools/call':
+      return { ...task, resultType: 'task', statusMessage: 'Starting example' };
+    case 'tasks/get':
+      return released ? { ...task, status: 'completed', result: {
+        content: [{ type: 'text', text: 'scan complete' }], isError: false,
+      } } : { ...task, statusMessage: 'Checking samples 2/5' };
+  }
+}
 
 // The real app-server only sees an isolated home and a loopback Responses endpoint.
 export async function localCodex(t: TestContext, transport: 'stdio' | 'websocket',
-  respond: (request: { input: any[]; extra: string }) => Promise<Action | void> | Action | void) {
+  respond: (request: { input: any[]; extra: string }) => Promise<Action | void> | Action | void,
+  options: { updatePlan?: boolean; mcpTaskReleased?: () => boolean; fileChanges?: boolean } = {}) {
   const command = directCodexCommand(path.resolve(realCli!), []);
   assert.ok(command);
   const home = mkdtempSync(path.join(os.tmpdir(), 'bridge-local-'));
@@ -30,6 +57,17 @@ export async function localCodex(t: TestContext, transport: 'stdio' | 'websocket
   const server = http.createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
+    if (options.mcpTaskReleased && req.url === '/mcp') {
+      const { method, id } = JSON.parse(body || '{}');
+      const result = fixtureMcpResult(method, options.mcpTaskReleased());
+      if (!result) {
+        res.writeHead(202).end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id, jsonrpc: '2.0', result: { resultType: 'complete', ...result } }));
+      return;
+    }
     if (req.method !== 'POST' || req.url !== '/v1/responses') {
       res.writeHead(404).end();
       return;
@@ -42,14 +80,19 @@ export async function localCodex(t: TestContext, transport: 'stdio' | 'websocket
       id: 'msg_' + count, type: 'message', role: 'assistant', phase: 'final_answer', status: 'completed',
       content: [{ type: 'output_text', text: 'fixture-ok', annotations: [] }],
     };
-    const action = call && {
+    const action = call && ('patch' in call ? {
+      type: 'custom_tool_call', id: 'ctc_' + call.id, call_id: 'ctc_' + call.id,
+      name: call.name, input: call.patch, status: 'completed',
+    } : {
       type: 'function_call', id: 'fc_' + call.id, call_id: 'call_' + call.id, name: call.name,
       ...(namespace ? { namespace: namespace.name } : {}),
       arguments: JSON.stringify(call.args), status: 'completed',
-    };
+    });
     const item = action || message;
     const events = action
-      ? [{ type: 'response.output_item.added', output_index: 0, item: { ...action, status: 'in_progress', arguments: '' } }]
+      ? [{ type: 'response.output_item.added', output_index: 0, item: {
+        ...action, status: 'in_progress', ...(action.type === 'custom_tool_call' ? { input: '' } : { arguments: '' }),
+      } }]
       : [
         { type: 'response.output_item.added', output_index: 0, item: { ...message, status: 'in_progress', content: [] } },
         { type: 'response.output_text.delta', item_id: message.id, output_index: 0, content_index: 0, delta: 'fixture-ok' },
@@ -69,11 +112,31 @@ export async function localCodex(t: TestContext, transport: 'stdio' | 'websocket
   await once(server, 'listening');
   const address = server.address();
   assert.ok(address && typeof address === 'object');
+  const catalog = path.join(codexHome, 'models.json');
+  if (options.fileChanges) {
+    // The fallback catalog for a loopback provider omits apply_patch.
+    const instructions = 'Use only the isolated temporary test workspace.';
+    writeFileSync(catalog, JSON.stringify({ models: [{
+      slug: 'gpt-5.4', display_name: 'Fixture', default_reasoning_level: 'medium',
+      supported_reasoning_levels: [{ effort: 'medium', description: 'Test' }],
+      visibility: 'list', priority: 1, supported_in_api: true, shell_type: 'shell_command',
+      apply_patch_tool_type: 'freeform', truncation_policy: { mode: 'tokens', limit: 10000 },
+      supports_parallel_tool_calls: true, supports_reasoning_summaries: false, support_verbosity: false,
+      base_instructions: instructions, model_messages: { instructions_template: instructions },
+      experimental_supported_tools: [],
+    }] }));
+  }
   writeFileSync(path.join(codexHome, 'config.toml'), [
+    ...(options.fileChanges ? ['model_catalog_json = ' + JSON.stringify(catalog)] : []),
     'model_provider = "fixture"',
     'model = "gpt-5.4"',
+    ...(options.updatePlan ? ['tools.update_plan.enabled = true'] : []),
     '[features]',
     'request_permissions_tool = true',
+    ...(options.mcpTaskReleased ? [
+      'mcp_2026_07_28 = true', '[mcp_servers.progress]', 'required = true',
+      'url = "http://127.0.0.1:' + address.port + '/mcp"',
+    ] : []),
     '[model_providers.fixture]',
     'name = "fixture"',
     'base_url = "http://127.0.0.1:' + address.port + '/v1"',

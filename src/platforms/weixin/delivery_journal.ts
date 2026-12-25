@@ -179,6 +179,10 @@ export class WeixinDeliveryJournal {
     return decodeReply(this.db.prepare('SELECT * FROM replies WHERE id=?').get(id));
   }
 
+  isSending(id: number) {
+    return Boolean(this.db.prepare("SELECT 1 FROM replies WHERE id=? AND state='sending'").get(id));
+  }
+
   save(reply: Reply, state: string, delay = 0) {
     // An in-flight network result must not resurrect an expired question.
     return this.db.prepare("UPDATE replies SET chunks=?, state=?, next_attempt=?, updated=? WHERE id=? AND state!='failed'")

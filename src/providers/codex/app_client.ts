@@ -1556,6 +1556,7 @@ export class CodexAppClient extends EventEmitter {
         const pending = this.pendingApprovals.get(String(id));
         if (pending && pending.rpcResponseId === id && pending.request.threadId === threadId) {
           this.pendingApprovals.delete(pending.rpcId);
+          for (const control of this.turnControls) control.approvalResolved(pending.request);
         }
       }
       this.noteApprovedExecutionSignalFromNotification(message);

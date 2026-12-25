@@ -214,6 +214,10 @@ Example:
 
 Show the current scope binding, provider profile, Codex thread, access settings, and active-turn state.
 
+During a local task, `/st` and `/st -d` also show what needs your attention. Use `/answer` to review pending questions and `/allow` to review approval requests. When Codex provides progress, you can see completed steps, the current step, how many files changed this turn, and a short update from a running MCP task. The bridge omits missing fields and clears the summary when the turn ends. It does not post a new message for every step or send the file diff in the status reply.
+
+The plan counter uses Codex's `update_plan` tool. In the tested CLI versions, a host operator who wants the tool can set `tools.update_plan.enabled = true` at the top level of the service's Codex `config.toml` before any table header. If the file already has a `[tools.update_plan]` table, edit its `enabled` value instead. Use an idle restart after changing the file. The model decides when to report steps. The bridge leaves this setting unchanged.
+
 Examples:
 
 ```text
@@ -429,6 +433,7 @@ Inspect or toggle the current bridge session plan mode.
 - `/plan` shows the current mode
 - `/plan on` enables native `plan` mode for later turns in the current session
 - `/plan off` restores native `default` mode
+- `/answer` shows questions during the active turn. The separate `update_plan` checklist tool can report steps in default mode.
 
 Examples:
 

@@ -61,6 +61,11 @@ export class ActiveTurnRegistry {
     this.bindings.set(record, {
       accountId, sessionId: record.bridgeSessionId, providerId: record.providerProfileId, control, seen: new Set(),
     });
+    control.onApprovalResolved(requestId => {
+      if (this.resolveScopeTurn(record.scopeRef) !== record || this.bindings.get(record)?.control !== control
+        || record.turnId !== control.turnId || record.threadId !== control.threadId) return;
+      this.clearPendingApproval(record.scopeRef, requestId);
+    });
   }
 
   resolveControl(scope: PlatformScopeRef, accountId: string, session: BridgeSession | null) {

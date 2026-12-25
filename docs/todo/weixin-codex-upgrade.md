@@ -1,8 +1,8 @@
 # 微信端 Codex 适配计划
 
-更新于 2026-12-25。[第一阶段 PR #35](https://github.com/Gan-Xing/CodexBridge/pull/35) 已完成代码和自动化回归，真实微信私聊和生产账号还没有联调。第二阶段正在开发。第三、第四阶段为计划。
+更新于 2026-12-25。[第一阶段 PR #35](https://github.com/Gan-Xing/CodexBridge/pull/35) 与第二阶段已完成代码及隔离验证。真实微信私聊和生产账号尚未联调。第三、第四阶段为计划。
 
-**下一步是 2.3。** 在 `/st` 按需显示本轮进度。每完成一项，在本文件勾选并记录验证范围、提交或 PR、未验证项和下一步。
+**下一步是 3.1。** 先写云端截图新建和续聊的失败用例，再接入选择目标、确认上传和取消清理。每完成一项，在本文件勾选并记录验证范围、提交或 PR、未验证项和下一步。
 
 ## 1. 兼容性与可信状态
 
@@ -58,8 +58,30 @@ CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/code
 
 ### 2.3 按需查看长任务进度
 
-- [ ] 扩展现有 `/st`，合并 `turn/plan/updated`、`turn/diff/updated` 与 [MCP 进度事件](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/README.md#L317-L324)。展示当前步骤、阻塞原因、改动文件数，缺失数据留空。
-- [ ] 复用现有投递日志和最终回复。只在需要决定、失败或完成时主动通知。验收中止清理、重复回执、微信限频及恢复。防止再次出现 [#20](https://github.com/Gan-Xing/CodexBridge/issues/20) 的重复回复。
+- [x] 扩展现有 `/st`，合并 `turn/plan/updated`、`turn/diff/updated` 与 [MCP 进度事件](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/README.md#L317-L324)。展示当前步骤、阻塞原因、改动文件数，缺失数据留空。
+- [x] 复用现有投递日志和最终回复。只在需要决定、失败或完成时主动通知。验收中止清理、重复回执、微信限频及恢复。防止再次出现 [#20](https://github.com/Gan-Xing/CodexBridge/issues/20) 的重复回复。
+
+### 第二阶段回归步骤
+
+1. 执行第一阶段的类型检查、构建和测试。集中回归可执行 `npm test -- test/runtime/weixin_turn_control.test.ts test/platforms/weixin/delivery_journal.test.ts`。检查陌生账号和群聊拒绝、重复事件、断线、停止、审批与追问并存、限频恢复和单次最终投递。
+2. 切换待测二进制路径，运行下方命令。每个版本分别通过 stdio 和 WebSocket 跑中途补充、单题、多题、计划、MCP 和文件改动。使用临时工作目录、本机模拟模型及 MCP 服务，微信和生产账号均未接入。文件测试只在临时项目新增两个示例文件。
+
+```bash
+CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/codex/weixin_turn_integration.test.ts
+```
+
+| CLI | 中途补充与问答 | 步骤及文件计数 | MCP 后台任务 |
+| --- | --- | --- | --- |
+| 0.172.0-alpha.2 | 两种连接均通过 | 两种连接均通过 | 此版本对测试任务返回 `Unexpected response type`，已验证不显示虚构进度 |
+| 0.180.0 | 两种连接均通过 | 两种连接均通过 | 两种连接都能读取进度并在完成后清理 |
+
+`/plan on` 切换协作模式。普通模式里的计划步骤来自 `update_plan`，已测 CLI 默认关闭该工具。测试只在临时配置里启用 `tools.update_plan.enabled` 和 MCP 任务实验协议。生产配置保持原样。见[命令说明](../usage/weixin-slash-commands.md#status-where-and-st)。
+
+### 第二阶段上线前的真机核对
+
+- [ ] 测试私聊先用 `/st` 确认本地会话。运行可丢弃项目的检查，中途发送 `/补充 只做检查`，核对同一回合收到一次补充。已执行操作无法撤销。
+- [ ] 用 `/plan on` 发起需要选择的规划任务，分别验证 `/回答`、单题数字、多题带题号和文字答案。切换云端后核对回答未转发，使用 `/o -l` 返回本地。禁止用真实凭据测试。
+- [ ] 对照 Codex 客户端查看 `/st` 和 `/st -d`，检查步骤、文件数、工具更新和审批。用 `/stop` 中止后确认旧问题与进度消失，重复回执不会产生第二份结果。遇到送达不确定时先核对 `/delivery`。结束后恢复原配置。
 
 ## 3. 扩展云端任务
 
@@ -83,4 +105,5 @@ CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/code
 | 2026-12-25 | 提前到达的审批 | 可选集成测试 `c16985b`，微信命令路由复验和断线保护 `67ce4a9`。`320e5ae` 修复任务启动期间漏掉的审批提示。两版 CLI 的 40 轮回读及 4 轮拒绝测试通过。 |
 | 2026-12-25 | 目标回读与最终回归 | [#35](https://github.com/Gan-Xing/CodexBridge/pull/35) 在两版真实 CLI 的两种连接上分别模拟恢复后立刻受阻，4 次均正确提示。Linux、Node.js 24 构建、两项类型检查及四个子包的边界与类型检查通过。主测试 718 项通过、39 项跳过，子包合计 336 项通过、1 项跳过，零失败。尚未部署。下次从 2.1 开始。 |
 | 2026-12-25 | 2.1 本地任务补充 | `a1dec04` 添加 `/补充`、`/steer` 和 `/su`，只发往当前私聊绑定的回合。旧版 WebSocket 偶发 `list_turns is not supported yet`，现改为继续监听同轮通知。修复后两版 CLI 共 28 次隔离补充测试通过，未接生产微信。下一项 2.2。 |
-| 2026-12-25 | 2.2 微信答题 | 两版真实 CLI 分别用 stdio 和 WebSocket 从 `/new`、`/plan on` 进入单题和多题测试，共 8 轮。模拟模型每轮只收到一份完整回答。另测提前到达、待审批、非阻塞、断线、迟到回执及题目投递恢复。未接生产微信。下一项 2.3。 |
+| 2026-12-25 | 2.2 微信答题 | `605f48b` 已提交。两版真实 CLI 分别用 stdio 和 WebSocket 从 `/new`、`/plan on` 进入单题和多题测试，共 8 轮。模拟模型每轮只收到一份完整回答。另测提前到达、待审批、非阻塞、断线、迟到回执及题目投递恢复。未接生产微信。下一项 2.3。 |
+| 2026-12-25 | 2.3 按需进度 | `/st` 和 `/st -d` 展示最新步骤、待处理事项、文件数和仍在运行的 MCP 工具进度。两版 CLI 的两种连接均完成文件与计划核对。0.180.0 能读取 MCP 后台任务，0.172.0-alpha.2 已验证缺失时留空。另测限频恢复、并行工具、重复更新及旧提示清理。下一项 3.1。 |

@@ -391,3 +391,123 @@ test('a partial answer cannot cross requests with the same question id, even for
   await f.send('1');
   assert.equal(f.answers().length, 1);
 });
+
+test('WeChat reads a bounded same-turn plan, aggregate file count and MCP progress only on demand', async t => {
+  const f = fixture(t);
+  const update = (method: string, extra: object) => f.receive({ method, params: { ...f.ids, ...extra } });
+  f.settings.beforeStart = () => {
+    update('turn/plan/updated', { plan: [
+      { step: '检查仓库', status: 'completed' },
+      { step: '运行测试', status: 'inProgress' },
+      { step: '未开始的隐私内容', status: 'pending' },
+    ], explanation: 'private explanation' });
+    update('turn/diff/updated', { diff: 'diff --git a/hidden b/hidden\n+secret-source' });
+  };
+  await f.begin();
+  const diff = [
+    'diff --git a/path-private b/path-private', '--- a/path-private', '+++ b/path-private',
+    '@@ -1 +1 @@', '-secret-source', '+other',
+    'diff --git a/old b/new', 'rename from old', 'rename to new',
+    'diff --git a/pic b/pic', 'Binary files a/pic and b/pic differ',
+    'diff --git a/path-private b/path-private',
+  ].join('\n');
+  update('item/started', { item: { type: 'mcpToolCall', id: 'a' } });
+  for (let n = 1; n <= 60; n++) {
+    update('turn/diff/updated', { diff });
+    update('item/mcpToolCall/progress', { itemId: 'a', message: '扫描文件 ' + n + '/80' });
+  }
+  update('turn/plan/updated', { turnId: 'different', plan: [{ status: 'inProgress', step: 'other step' }] });
+  update('turn/diff/updated', { threadId: 'different', diff: '' });
+  update('item/mcpToolCall/progress', { itemId: 'a', threadId: 'different', message: 'wrong thread' });
+  update('item/mcpToolCall/progress', { itemId: 'unbound', message: 'unbound tool' });
+  update('item/completed', { item: { type: 'mcpToolCall', id: 'different' } });
+  assert.equal(f.sent.length, 0);
+  for (const cmd of ['/st', '/st -d']) {
+    const status = await f.send(cmd);
+    assert.match(status, /运行测试/);
+    assert.match(status, /1\/3/);
+    assert.match(status, /改动.*3.*文件/);
+    assert.match(status, /MCP.*扫描文件 60\/80/);
+    assert.match(status, /\/补充/);
+    assert.doesNotMatch(status, /未开始的隐私内容|private|other step|secret-source|wrong thread|unbound tool|59\/80/);
+  }
+  update('turn/plan/updated', { plan: [] });
+  update('turn/diff/updated', { diff: '--- a/f\n+++ b/f\n@@ -1 +1 @@\n--- old\n+++ new\n' });
+  update('item/started', { item: { type: 'mcpToolCall', id: 'b' } });
+  update('item/mcpToolCall/progress', { itemId: 'b', message: '并行工具' });
+  assert.match(await f.send('/st'), /并行工具/);
+  update('item/completed', { item: { type: 'mcpToolCall', id: 'b' } });
+  assert.match(await f.send('/st'), /扫描文件 60\/80/);
+  update('item/completed', { item: { type: 'mcpToolCall', id: 'a' } });
+  update('item/mcpToolCall/progress', { itemId: 'a', message: 'late message' });
+  const replaced = await f.send('/st');
+  assert.match(replaced, /改动.*1.*文件/);
+  assert.doesNotMatch(replaced, /运行测试|1\/3|扫描文件|late message/);
+  await f.finish();
+  update('turn/plan/updated', { plan: [{ status: 'inProgress', step: 'late plan' }] });
+  assert.doesNotMatch(await f.send('/st'), /late plan|改动.*文件|\/补充/);
+  assert.equal(f.sent.filter(r => r.content.includes('fixture-finished')).length, 1);
+});
+
+test('status reports required decisions separately from optional questions and approval prompts', async t => {
+  const f = fixture(t);
+  await f.begin();
+  const resolve = (requestId: string) => f.receive({
+    method: 'serverRequest/resolved', params: { requestId, threadId: f.ids.threadId },
+  });
+  f.ask('optional', { isBlocking: false });
+  assert.equal(f.sent.length, 0);
+  const optional = await f.send('/st');
+  assert.match(optional, /可选.*\/回答/);
+  assert.doesNotMatch(optional, /等待.*回答/);
+  f.ask('required');
+  f.receive({ id: 'approval', method: 'item/fileChange/requestApproval', params: { ...f.ids, itemId: 'x' } });
+  const pending = await f.send('/st');
+  assert.match(pending, /等待.*回答.*\/回答/);
+  assert.match(pending, /等待.*审批.*\/allow/);
+  assert.doesNotMatch(pending, /哪个范围|仅微信/);
+  resolve('approval');
+  resolve('optional');
+  const question = await f.send('/st -d');
+  assert.doesNotMatch(question, /可选.*\/回答|等待.*审批/);
+  assert.match(question, /等待.*回答/);
+  await f.send('1');
+  assert.equal(f.answers().length, 1);
+  assert.doesNotMatch(await f.send('/st'), /等待.*回答|等待.*审批/);
+  f.ask('sensitive', { questions: [{ ...choice, isSecret: true, question: 'secret-body' }] });
+  const restricted = await f.send('/st');
+  assert.match(restricted, /受信任/);
+  assert.doesNotMatch(restricted, /secret-body/);
+});
+
+test('progress cannot cross accounts, chats or sessions, and ignores untrusted or incomplete content', async t => {
+  const f = fixture(t, 'en');
+  await f.begin();
+  const update = (method: string, extra: object) => f.receive({ method, params: { ...f.ids, ...extra } });
+  update('turn/plan/updated', { plan: [{ step: 'Run fixtures', status: 'inProgress' }] });
+  update('turn/diff/updated', { diff: 'an unknown format' });
+  update('item/started', { item: { type: 'mcpToolCall', id: 'tool' } });
+  update('item/mcpToolCall/progress', { itemId: 'tool', message: 'API key = do-not-send' });
+  for (const overrides of [{ accountId: 'other' }, { senderId: 'other' }, { chatType: 'group' }]) {
+    assert.doesNotMatch(await f.send('/st', overrides), /Run fixtures|\/steer/);
+  }
+  const active = f.active()!;
+  const id = active.bridgeSessionId;
+  active.bridgeSessionId = 'other';
+  assert.doesNotMatch(await f.send('/st'), /Run fixtures|\/steer/);
+  active.bridgeSessionId = id;
+  const status = await f.send('/st');
+  assert.match(status, /Run fixtures/);
+  assert.doesNotMatch(status, /do-not-send|API key|unknown format|files? changed/i);
+  update('turn/plan/updated', { plan: [{ step: 'new step', status: 'mystery' }] });
+  update('turn/diff/updated', { diff: '' });
+  update('item/started', { item: { type: 'mcpToolCall', id: 'another' } });
+  update('item/mcpToolCall/progress', { itemId: 'another', message: 'One line\n' + 'text '.repeat(900) + 'hidden tail' });
+  const short = await f.send('/st');
+  assert.match(short, /0 files? changed/i);
+  assert.match(short, /MCP progress.*One line/);
+  assert.doesNotMatch(short, /Run fixtures|new step|hidden tail/);
+  assert.ok(short.length < 1400);
+  await f.send('/stop');
+  assert.doesNotMatch(await f.send('/st'), /One line|files? changed|\/steer/i);
+});

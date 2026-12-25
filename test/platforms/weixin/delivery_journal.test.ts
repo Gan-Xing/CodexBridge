@@ -195,3 +195,58 @@ test('expired or interrupted questions cannot reappear after late delivery, reco
   assert.deepEqual(store.read(manual).chunks, []);
   assert.equal(store.read(final).chunks[0].text, 'result');
 });
+
+test('a question that expires while waiting for the WeChat send gate is dropped before network I/O', async t => {
+  const { plugin } = setup(t);
+  const journal = plugin.openDeliveryJournal();
+  t.after(() => journal.close());
+  const sends: string[] = [];
+  plugin.client = { async sendMessage({ text }) {
+    sends.push(text);
+    return { ret: 0, message_id: String(sends.length) };
+  } } as any;
+  let release!: () => void;
+  const held = plugin.runWithMessageSendGate(() => new Promise<void>(resolve => { release = resolve; }));
+  await new Promise(resolve => setImmediate(resolve));
+  const prompt = plugin.sendText({ externalScopeId: 'dm', content: 'obsolete', replyKey: 'task', part: 'question:a' });
+  plugin.expireQuestion('task', 'question:a');
+  release();
+  await held;
+  await prompt;
+  await plugin.sendText({ externalScopeId: 'dm', content: 'done', replyKey: 'task' });
+  await plugin.resumePendingReplies();
+  assert.deepEqual(sends, ['done']);
+});
+
+test('a rate-limited WeChat question can be resolved while its final reply is delivered exactly once', async t => {
+  const { WeixinBridgeRuntime } = await import('../../../src/runtime/weixin_bridge_runtime.js');
+  const { plugin } = setup(t);
+  const journal = plugin.openDeliveryJournal();
+  t.after(() => journal.close());
+  const event = { platform: 'weixin', externalScopeId: 'u', text: 'work', metadata: { weixinDeliveryKey: 'limited' } };
+  const sends: string[] = [];
+  const prompt = new AbortController();
+  plugin.client = { async sendMessage({ text }) {
+    sends.push(text);
+    if (text === 'question') return { ret: -2 };
+    return { ret: 0, message_id: 'receipt' };
+  } } as any;
+  plugin.sendTyping = async () => {};
+  const runtime = new WeixinBridgeRuntime({
+    platformPlugin: plugin as any,
+    bridgeCoordinator: { async handleInboundEvent(_e, { onQuestion, onProgress }) {
+      onQuestion!('question', 'a', prompt.signal);
+      await new Promise(resolve => setImmediate(resolve));
+      await onProgress!({ outputKind: 'final_answer', text: 'done', delta: 'done' });
+      prompt.abort();
+      return { type: 'message', messages: [{ text: 'done' }], meta: { codexTurn: { outputState: 'complete' } } };
+    } },
+  });
+  await runtime.handleInboundEvent(event);
+  await runtime.waitForIdle();
+  assert.deepEqual(journal.read(journal.enqueue('limited', 'question:a', 'u', ['retry'])).chunks, []);
+  await runtime.handleInboundEvent(event);
+  journal.recover();
+  await plugin.resumePendingReplies();
+  assert.deepEqual(sends, ['question', 'done']);
+});

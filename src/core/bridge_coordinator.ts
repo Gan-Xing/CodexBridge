@@ -1483,6 +1483,9 @@ export class BridgeCoordinator {
       return messageResponse(lines);
     }
     const activeTurn = this.activeTurns?.resolveScopeTurn(scopeRef) ?? null;
+    const binding = this.liveBinding(event);
+    const progress = binding && binding.sessionId === session.id && binding.control.threadId === session.codexThreadId
+      ? renderLiveTurnStatus(binding.control, hasPendingApproval(activeTurn), this.currentI18n) : [];
     const simpleLines = [
       this.t('coordinator.status.interfaceProfile', { id: providerProfile.id }),
       this.t('coordinator.status.threadTitle', {
@@ -1525,12 +1528,12 @@ export class BridgeCoordinator {
       this.t('coordinator.status.instructionsPath', { value: instructionsSnapshot.path }),
       this.t('coordinator.status.currentTurn', { value: formatActiveTurnValue(activeTurn, this.currentI18n) }),
       this.t('coordinator.status.turnState', { value: formatActiveTurnState(activeTurn, this.currentI18n) }),
-      ...(activeTurn ? [this.t('coordinator.status.turnControl')] : []),
+      ...(activeTurn && !progress.length ? [this.t('coordinator.status.turnControl')] : []),
       ...renderArtifactDeliveryStatusLines(activeTurn?.artifactDelivery ?? lastArtifactDelivery, this.currentI18n),
     ];
     const lines = details
-      ? [...detailLines, ...platformStatusLines]
-      : [...simpleLines, ...platformStatusLines, this.t('coordinator.status.detailHint')];
+      ? [...detailLines, ...progress, ...platformStatusLines]
+      : [...simpleLines, ...progress, ...platformStatusLines, this.t('coordinator.status.detailHint')];
     return messageResponse(lines, buildSessionMeta(session));
   }
 
@@ -12354,6 +12357,26 @@ function renderPlatformStatusLines(platformId, status, i18n: Translator, { detai
   return lines;
 }
 
+function renderLiveTurnStatus(control: ProviderTurnControl, approval: boolean, i18n: Translator) {
+  const { plan, changedFiles, toolProgress } = control.progress();
+  const sets = control.questions();
+  const lines: string[] = [];
+  if (approval) lines.push(i18n.t('weixin.turn.waitApproval'));
+  if (sets.some(set => set.blocking && !set.restricted)) lines.push(i18n.t('weixin.turn.waitAnswer'));
+  if (sets.some(set => set.restricted)) lines.push(i18n.t('weixin.turn.privateQuestion'));
+  if (sets.some(set => !set.blocking && !set.restricted)) lines.push(i18n.t('weixin.turn.available'));
+  if (plan) {
+    lines.push(i18n.t('weixin.turn.plan', { done: plan.completed, total: plan.total }));
+    if (plan.current) lines.push(i18n.t('weixin.turn.step', { step: plan.current }));
+  }
+  if (changedFiles !== undefined) {
+    lines.push(i18n.t(changedFiles === 1 ? 'weixin.turn.file' : 'weixin.turn.files', { count: changedFiles }));
+  }
+  if (toolProgress) lines.push(i18n.t('weixin.turn.tool', { message: toolProgress }));
+  lines.push(i18n.t('weixin.turn.controls'));
+  return lines;
+}
+
 function formatActiveTurnValue(activeTurn, i18n: Translator) {
   if (!activeTurn) {
     return i18n.t('common.none');
@@ -17701,6 +17724,7 @@ function getCommandHelpSpecs(i18n: Translator, weixin: boolean) {
     ],
     notes: [
       i18n.t('coordinator.help.note.status'),
+      ...(weixin ? [i18n.t('weixin.turn.statusHelp')] : []),
     ],
   }),
   usage: freezeCommandHelp({

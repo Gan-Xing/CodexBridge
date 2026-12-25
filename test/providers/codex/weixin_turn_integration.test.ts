@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WeixinBridgeRuntime } from '../../../src/runtime/weixin_bridge_runtime.js';
@@ -87,6 +89,8 @@ for (const transport of ['stdio', 'websocket'] as const) {
         const prompt = replies.find(r => r.content.includes('Which scope?'))!;
         assert.match(prompt.part!, /^question:/);
         assert.equal(prompt.replyKey, 'in-3');
+        await send('/st');
+        assert.match(replies.at(-1)!.content, /Waiting for your answer.*\/answer/);
         if (multi) {
           const keys = prompt.content.match(/\bq[a-f0-9]{8}\b/g)!;
           assert.equal(keys.length, 2);
@@ -109,4 +113,116 @@ for (const transport of ['stdio', 'websocket'] as const) {
         }
       });
   }
+
+  test('WeChat reads the plan from a running Codex turn over ' + transport, { skip: !realCli, timeout: 30_000 }, async t => {
+    let release!: () => void;
+    const resume = new Promise<void>(resolve => { release = resolve; });
+    let requests = 0;
+    const setup = await localCodex(t, transport, async () => {
+      if (++requests === 1) {
+        return { name: 'update_plan', id: 'progress', args: { plan: [
+          { step: 'Inspect fixtures', status: 'completed' },
+          { step: 'Check local examples', status: 'in_progress' },
+        ] } };
+      }
+      await resume;
+    }, { updatePlan: true });
+    const { send, replies } = weixin(setup);
+    const running = send('Show progress on a local task');
+    try {
+      await waitFor(() => requests === 2);
+      assert.equal(replies.length, 0);
+      await send('/st');
+      const status = replies.at(-1)!.content;
+      assert.match(status, /1\/2 steps complete/);
+      assert.match(status, /Check local examples/);
+    } finally {
+      release();
+      await running;
+    }
+    assert.equal(requests, 2);
+    assert.equal(replies.filter(r => r.content.includes('fixture-ok')).length, 1);
+    await send('/st');
+    assert.doesNotMatch(replies.at(-1)!.content, /Check local examples|steps complete/);
+  });
+
+  test('WeChat reports only available MCP task progress over ' + transport, { skip: !realCli, timeout: 30_000 }, async t => {
+    let released = false;
+    let progress = false;
+    let output = '';
+    let release!: () => void;
+    const resume = new Promise<void>(resolve => { release = resolve; });
+    const setup = await localCodex(t, transport, async ({ input }) => {
+      const result = input.find(i => i.type === 'function_call_output' && i.call_id === 'call_scan');
+      if (!result) return { name: 'fixture_scan', id: 'scan', args: {} };
+      output = JSON.stringify(result.output);
+      await resume;
+    }, { mcpTaskReleased: () => released });
+    setup.client.on('notification', message => {
+      if (message.method === 'item/mcpToolCall/progress' && message.params.message === 'Checking samples 2/5') progress = true;
+    });
+    const { send, replies } = weixin(setup);
+    const running = send('Inspect test samples');
+    try {
+      await waitFor(() => progress || !!output);
+      assert.equal(replies.length, 0);
+      if (progress) {
+        await send('/st');
+        assert.match(replies.at(-1)!.content, /MCP progress.*Checking samples 2\/5/);
+        released = true;
+        await waitFor(() => !!output);
+        assert.match(output, /scan complete/);
+      } else {
+        // This version has the notification schema but cannot execute the task protocol.
+        assert.equal(setup.client.runningVersion, '0.172.0-alpha.2');
+        assert.match(output, /Unexpected response type/);
+      }
+      await send('/st');
+      assert.doesNotMatch(replies.at(-1)!.content, /MCP progress|Checking samples/);
+    } finally {
+      released = true;
+      release();
+      await running;
+    }
+    assert.equal(replies.filter(r => r.content.includes('fixture-ok')).length, 1);
+  });
+
+  test('WeChat counts files changed by real Codex over ' + transport, { skip: !realCli, timeout: 30_000 }, async t => {
+    let release!: () => void;
+    const resume = new Promise<void>(resolve => { release = resolve; });
+    let requests = 0;
+    let changed = false;
+    const setup = await localCodex(t, transport, async () => {
+      if (++requests === 1) {
+        return { name: 'apply_patch' as const, id: 'files', patch: [
+          '*** Begin Patch', '*** Add File: one.txt', '+sample one',
+          '*** Add File: two.txt', '+sample two', '*** End Patch', '',
+        ].join('\n') };
+      }
+      await resume;
+    }, { fileChanges: true });
+    setup.client.on('notification', message => {
+      if (message.method === 'turn/diff/updated') changed = true;
+    });
+    // A fixture must never obtain access beyond its own temporary workspace.
+    setup.client.on('approval_request', request => {
+      void setup.client.respondToApproval({ requestId: request.requestId, option: 3 });
+    });
+    const { send, replies } = weixin(setup);
+    const running = send('Create two example files here');
+    try {
+      await waitFor(() => requests === 2 && changed);
+      assert.equal(replies.length, 0);
+      for (const name of ['one', 'two']) {
+        assert.equal(readFileSync(path.join(setup.cwd, name + '.txt'), 'utf8').trim(), 'sample ' + name);
+      }
+      await send('/st');
+      assert.match(replies.at(-1)!.content, /2 files changed/);
+      assert.doesNotMatch(replies.at(-1)!.content, /one\.txt|two\.txt|sample one|sample two/);
+    } finally {
+      release();
+      await running;
+    }
+    assert.equal(replies.filter(r => r.content.includes('fixture-ok')).length, 1);
+  });
 }

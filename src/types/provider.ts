@@ -375,6 +375,12 @@ export interface ProviderQuestionSet {
   signal: AbortSignal;
 }
 
+export interface ProviderTurnSnapshot {
+  plan?: { completed: number; total: number; current?: string };
+  changedFiles?: number;
+  toolProgress?: string;
+}
+
 /** A capability for one live turn. It must never resume a thread or reconnect. */
 export interface ProviderTurnControl {
   readonly threadId: string;
@@ -383,6 +389,8 @@ export interface ProviderTurnControl {
   steer(text: string): Promise<'accepted' | 'rejected' | 'unavailable' | 'uncertain'>;
   questions(): ProviderQuestionSet[];
   onQuestions(notify: (set: ProviderQuestionSet) => void): void;
+  onApprovalResolved(notify: (requestId: string) => void): void;
+  progress(): ProviderTurnSnapshot;
   answer(key: string, text: string): Promise<'answered' | 'recorded' | 'expired' | 'uncertain'>;
   close(): void;
 }
