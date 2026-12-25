@@ -230,7 +230,9 @@ After changing Codex versions, run the check under the same account and environm
 | `npm run codex:check -- --local` | Local app-server, explicit approval reviewer selection, readback and switching |
 | `npm run codex:check` | All local checks plus device login and Cloud execution, resume and environment selection |
 
-The check reads version and help output and exports the installed CLI’s app-server schema to a temporary directory. It cleans up the export without starting a thread. The optional `cloudImages`, `cloudResumeImages`, `cloudModel`, `cloudEffort` and `cloudResumeEffort` fields report the available CLI flags. The optional `protocol.goals` field reports RPC availability. Use `/experimental list` in WeChat to check whether goals are enabled.
+The check reads version and help output and exports the installed CLI’s app-server schema to a temporary directory. It cleans up the export without starting a thread. The optional `cloudImages`, `cloudResumeImages`, `cloudModel`, `cloudEffort` and `cloudResumeEffort` fields report the available CLI flags.
+
+The optional `protocol.audioInput`, `protocol.goals`, `protocol.goalBudget` and `protocol.threadUsage` fields describe the installed CLI’s request formats. The selected model must also accept audio. Check `/experimental list` in WeChat to see whether goals are enabled. Billing estimates depend on the current account and thread.
 
 A nonzero exit lists the capabilities that could not be verified. Check `CODEX_REAL_BIN` and restart the bridge if you changed the executable path. The service keeps the running local backend during an idle upgrade if the candidate fails reviewer, version or model checks. Account login, policy and repository access still need separate verification.
 

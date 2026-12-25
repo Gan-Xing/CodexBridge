@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import type { ProviderPluginContract } from '../../src/types/provider.js';
 import {
   AUTO_COMMAND_SKILL_ACTIONS,
   AGENT_COMMAND_SKILL_ACTIONS,
@@ -176,6 +177,8 @@ class FakeProviderPlugin {
   compactThreadCalls: any[];
   unarchiveThreadCalls: any[];
   usageReport: any;
+  getThreadUsage?: ProviderPluginContract['getThreadUsage'];
+  accountBinding?: ProviderPluginContract['accountBinding'];
   skillEntries: any[];
   skillErrors: any[];
   listSkillsError: any;

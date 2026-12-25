@@ -122,6 +122,8 @@ CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/code
 
 ### 第四阶段回归步骤
 
+先运行 `npm run codex:check -- --local`，核对 `protocol.audioInput`、`protocol.goals`、`protocol.goalBudget` 和 `protocol.threadUsage`。这四项都为可选能力，需要另查实际模型的音频支持、goals 开关与账号的计费权限。
+
 ```bash
 npm test -- test/platforms/weixin/voice.test.ts test/core/thread_goals.test.ts test/core/weixin_goal_monitor.test.ts test/providers/codex/thread_usage.test.ts test/core/bridge_coordinator.test.ts
 CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/codex/weixin_voice_integration.test.ts test/providers/codex/weixin_goal_integration.test.ts test/providers/codex/weixin_usage_integration.test.ts
@@ -155,3 +157,4 @@ CODEXBRIDGE_TEST_CODEX_BIN="$(command -v codex)" npm test -- test/providers/code
 | 2026-12-25 | 第三阶段最终回归 | [#37](https://github.com/Gan-Xing/CodexBridge/pull/37) 的 `71d9b46` 绑定共享登录并提前清理临时截图，`f24ca59` 修复首次核对模型时选回本地仍会提交的问题。Linux、Node.js 24 下构建、两项类型检查及四个子包的边界与类型检查通过。主项目 767 项通过、52 项跳过，子包共 336 项通过、1 项跳过，零失败。两版 CLI 各复验 18 项，均通过。尚未部署，保留真机检查清单。下一项开发是 4.1。 |
 | 2026-12-25 | 4.1 微信语音 | `d93b100` 优先发送转写文字，无转写时核对私聊、模型和本地线程，明确确认后在内存解码并发送 WAV。两版真实 CLI 的 stdio、WebSocket 均把一条转写和一次确认后的录音交给本机模拟模型。另测投递日志、换号、重启、错误及超长录音。未接真实微信或生产模型。下一项 4.2。 |
 | 2026-12-25 | 4.2 持续目标 | `0de4002` 保存为暂停，明确启动才运行，实际回读预算及权限。两版真实 CLI 的 stdio 和 WebSocket 都验证了直接启动、执行中暂停、预算耗尽、服务重启和显式继续。用 SQLite 验证了通知去重、账号隔离、过期回执和中断恢复。示例总预算 50，模拟首轮实际使用 300 token，需告知用户单轮可能超限。未做真实微信回执验收。下一项 4.3。 |
+| 2026-12-25 | 4.3 分项用量 | `3f356dd` 区分本地账号额度、同线程 token 与费用估算、原生美元用量和目标预算。两版真实 CLI 在无账号环境中只报告当前线程的 token，重启不沿用旧连接的计数。另测多私聊、切换账号、服务商无接口、金额精度与未知重置时间。下一步按第四阶段清单核对真实用量。 |

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { normalizeApprovalsReviewer } from '../../core/permissions_mode.js';
 import type { ApprovalsReviewer } from '../../types/core.js';
-import { writeSequencedStderrLine } from '../../core/sequenced_stderr.js';
+import { redactVoiceDebug, writeSequencedStderrLine } from '../../core/sequenced_stderr.js';
 import { readCodexAccountIdentity } from './auth_state.js';
 import { createCodexCliLaunchSpec } from './cli_command.js';
 import { CodexTurnControl } from './turn_control.js';
@@ -468,7 +468,7 @@ export class CodexAppClient extends EventEmitter {
 
   logDebug(event: string, payload: unknown = null): void {
     try {
-      this.logger.debug?.(`[codex-app] ${event} ${JSON.stringify(payload)}`);
+      this.logger.debug?.(`[codex-app] ${event} ${redactVoiceDebug(JSON.stringify(payload) ?? '')}`);
     } catch {
       this.logger.debug?.(`[codex-app] ${event}`);
     }
@@ -844,6 +844,7 @@ export class CodexAppClient extends EventEmitter {
     interactive = false,
     inputText,
     input = null,
+    assertInputCurrent,
     cwd = null,
     model = null,
     effort = null,
@@ -864,6 +865,7 @@ export class CodexAppClient extends EventEmitter {
     inputText: string;
     interactive?: boolean;
     input?: CodexTurnInput[] | null;
+    assertInputCurrent?: () => void;
     cwd?: string | null;
     model?: string | null;
     effort?: string | null;
@@ -955,6 +957,10 @@ export class CodexAppClient extends EventEmitter {
     if (typeof personality === 'string' && personality.trim()) {
       requestPayload.personality = personality;
       (requestPayload.settings as Record<string, unknown>).personality = personality;
+    }
+    if (assertInputCurrent) {
+      if (!this.isTransportConnected()) throw new Error('Voice connection expired');
+      assertInputCurrent();
     }
     const control = interactive ? new CodexTurnControl(threadId, this) : null;
     // A whole stdio reply can race the turn/start acknowledgement or the
@@ -3721,6 +3727,7 @@ function appServerUsageWindows(snapshot: CodexAppRateLimitSnapshot) {
   }
   return windows;
 }
+
 function mergeModelCatalog(baseModels, overlayModels) {
   if (overlayModels.length === 0) {
     return baseModels;

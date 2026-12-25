@@ -565,7 +565,7 @@ export class WeixinBridgeRuntime {
     debugRuntime('process_inbound_event_start', {
       scopeId: event.externalScopeId,
       deferPostResponseAction: Boolean(options.deferPostResponseAction),
-      textPreview: options.liveInput ? '[turn input]' : truncateDebugText(event?.text),
+      textPreview: options.liveInput ? '[turn input]' : voiceKind(event) ? '[voice]' : truncateDebugText(event?.text),
       attachmentCount: Array.isArray(event?.attachments) ? event.attachments.length : 0,
     });
     const suppressTyping = Boolean(options.suppressTyping);

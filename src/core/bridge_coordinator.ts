@@ -1222,7 +1222,7 @@ export class BridgeCoordinator {
     debugCoordinator('conversation_turn_begin', {
       platform: scopeRef.platform,
       scopeId: scopeRef.externalScopeId,
-      textPreview: truncateCoordinatorText(targetedEvent?.text, 160),
+      textPreview: voiceKind(targetedEvent) ? '[voice]' : truncateCoordinatorText(targetedEvent?.text, 160),
       attachmentCount: Array.isArray(targetedEvent?.attachments) ? targetedEvent.attachments.length : 0,
     });
     const clarification = this.resolveArtifactClarification(scopeRef, targetedEvent);
@@ -1260,7 +1260,7 @@ export class BridgeCoordinator {
       debugCoordinator('conversation_turn_blocked_plugin_unavailable', {
         platform: scopeRef.platform,
         scopeId: scopeRef.externalScopeId,
-        textPreview: truncateCoordinatorText(effectiveEvent?.text, 160),
+        textPreview: voiceKind(effectiveEvent) ? '[voice]' : truncateCoordinatorText(effectiveEvent?.text, 160),
       });
       return explicitPluginIssueResponse;
     }
@@ -5182,6 +5182,7 @@ export class BridgeCoordinator {
   formatNativeGoalStatus(status) {
     return this.t('coordinator.goal.' + goalStateKey(status));
   }
+
   async handlePersonalityCommand(event, args) {
     const scopeRef = toScopeRef(event);
     const session = this.bridgeSessions.resolveScopeSession(scopeRef);
@@ -11609,7 +11610,7 @@ export class BridgeCoordinator {
       scopeId: scopeRef.externalScopeId,
       bridgeSessionId: session?.id ?? null,
       threadId: session?.codexThreadId ?? null,
-      textPreview: truncateCoordinatorText(event?.text, 160),
+      textPreview: voiceKind(event) ? '[voice]' : truncateCoordinatorText(event?.text, 160),
       stopCheckpointThreadId: stopCheckpoint?.threadId ?? null,
       lazyResumeStoppedThread: shouldLazyResumeStoppedThread,
     });
@@ -11669,7 +11670,7 @@ export class BridgeCoordinator {
       providerProfileId: session.providerProfileId,
       threadId: session.codexThreadId,
       cwd: session.cwd ?? null,
-      textPreview: truncateCoordinatorText(event?.text, 160),
+      textPreview: voiceKind(event) ? '[voice]' : truncateCoordinatorText(event?.text, 160),
       attachmentCount: Array.isArray(event?.attachments) ? event.attachments.length : 0,
       artifactContext: turnArtifactContext
         ? {

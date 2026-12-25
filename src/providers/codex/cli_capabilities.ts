@@ -20,6 +20,9 @@ export interface CodexProtocolCapabilities {
   approvalsReviewer: boolean;
   reviewerUpdate: boolean;
   goals: boolean;
+  audioInput?: boolean;
+  goalBudget?: boolean;
+  threadUsage?: boolean;
 }
 
 // The app-server schema describes the installed binary, including prereleases
@@ -34,6 +37,10 @@ export async function readCodexProtocol(bin: string): Promise<CodexProtocolCapab
     const methods = new Set(requests.oneOf.map(entry => entry.properties?.method?.enum?.[0]));
     const definitions = requests.definitions;
     const values = definitions.ApprovalsReviewer?.enum ?? [];
+    const goals = ['thread/goal/get', 'thread/goal/set', 'thread/goal/clear'].every(method => methods.has(method));
+    const variants = definitions.UserInput?.oneOf;
+    const audio = Array.isArray(variants) && variants.find(entry => entry?.properties?.type?.enum?.includes('audio'));
+    const goal = definitions.ThreadGoalSetParams?.properties;
     const [start, resume] = await Promise.all([read('v2/ThreadStartResponse'), read('v2/ThreadResumeResponse')]);
     return {
       approvalsReviewer: values.includes('user') && values.includes('auto_review')
@@ -43,7 +50,13 @@ export async function readCodexProtocol(bin: string): Promise<CodexProtocolCapab
         && Boolean(start.properties?.approvalsReviewer) && Boolean(resume.properties?.approvalsReviewer),
       reviewerUpdate: methods.has('thread/settings/update')
         && Boolean(definitions.ThreadSettingsUpdateParams?.properties?.approvalsReviewer),
-      goals: ['thread/goal/get', 'thread/goal/set', 'thread/goal/clear'].every(method => methods.has(method)),
+      goals,
+      audioInput: methods.has('turn/start') && Boolean(audio?.properties?.url ||
+        (Array.isArray(audio?.anyOf) && audio.anyOf.some(entry => entry?.properties?.url))),
+      goalBudget: goals && methods.has('thread/loaded/list') && Boolean(goal?.tokenBudget && goal?.origin
+        && definitions.ThreadGoalMutationOrigin?.enum?.includes('user')
+        && definitions.ThreadGoalStatus?.enum?.includes('paused')),
+      threadUsage: methods.has('account/usage/read') && Boolean(definitions.GetAccountTokenUsageParams?.properties?.threadId),
     };
   } catch {
     return null;

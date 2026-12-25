@@ -77,11 +77,18 @@ export function writeSequencedDebugLog(
   }
   try {
     const operational = envVar === null && process.env.CODEXBRIDGE_DEBUG_WEIXIN !== '1';
-    const serialized = JSON.stringify(operational ? operationalFields(payload) : payload, (_key, value) =>
-      typeof value === 'string' && /(?:打开 |Open )https:\/\/(?:auth\.openai\.com|chatgpt\.com)\//i.test(value)
-        ? '[Cloud device sign-in]' : value);
+    const serialized = JSON.stringify(operational ? operationalFields(payload) : payload, (_key, value) => {
+      if (typeof value !== 'string') return value;
+      if (/(?:打开 |Open )https:\/\/(?:auth\.openai\.com|chatgpt\.com)\//i.test(value)) return '[Cloud device sign-in]';
+      return redactVoiceDebug(value);
+    });
     writeSequencedStderrLine(`[${tag}] ${event} ${serialized}`);
   } catch {
     writeSequencedStderrLine(`[${tag}] ${event}`);
   }
+}
+
+export function redactVoiceDebug(value: string) {
+  return /data:audio\/|\/(?:vc|voice|语音)\s+(?:-?ok|confirm)\s+[0-9a-f]{8}/iu.test(value)
+    ? '[voice]' : value;
 }

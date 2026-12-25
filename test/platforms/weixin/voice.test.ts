@@ -99,6 +99,8 @@ test('model, account, cancellation, expiry and a newer voice invalidate the old 
   const changed = code(await send(undefined, ''));
   state.login = 'other-login';
   assert.match(await send(changed), /changed|expired/i);
+  assert.doesNotMatch(await send(undefined, ''), /-ok/);
+  state.login = 'test-login';
   const token = code(await send(undefined, ''));
   state.audio = false;
   assert.match(await send(token), /audio|changed|expired/i);
@@ -110,6 +112,23 @@ test('model, account, cancellation, expiry and a newer voice invalidate the old 
   assert.match(await send(expires), /expired/);
   assert.equal(state.downloads, 0);
   assert.equal(turns.length, 0);
+});
+
+test('a last-moment account switch during reviewer confirmation prevents the audio send', async t => {
+  const { send, client, state } = setup(t);
+  await send('/n');
+  const confirmation = code(await send(undefined, ''));
+  let sent = 0;
+  client.startTurn = async options => {
+    state.login = 'switched';
+    options.assertInputCurrent();
+    sent++;
+    throw new Error('should never send');
+  };
+  assert.match(await send(confirmation), /expired|changed/i);
+  assert.equal(state.downloads, 1);
+  assert.equal(sent, 0);
+  assert.match(await send(confirmation), /expired/i);
 });
 
 test('damaged or long WeChat recordings and provider failures never replay as a text prompt', async t => {

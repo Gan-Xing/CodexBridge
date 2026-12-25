@@ -1667,6 +1667,7 @@ test('usage reads cannot mix a different client, provider, account or thread wit
       start: async () => {}, stop: async () => {}, isConnected: () => true,
       readUsage: async () => ({ email:signedIn+'@example.test', plan:'pro', buckets:[] }),
       readThreadUsage: async () => ({ threadId:expected, totalTokens:50 }),
+      getThreadGoal: async () => ({ threadId:'t', objective:'private', status:'paused' }),
     }),
   });
   const providerProfile = makeProfile();
@@ -1682,8 +1683,11 @@ test('usage reads cannot mix a different client, provider, account or thread wit
   expected = 't';
   assert.equal(await read(), null);
   assert.equal(await thread(), null);
+  await assert.rejects(plugin.getThreadGoal({ providerProfile, threadId:'t' }), /account changed/);
+  await assert.rejects(plugin.setThreadGoal({ providerProfile, threadId:'t', status:'active' }), /account changed/);
   await plugin.reconnectProfile({ providerProfile });
   assert.equal((await read()).email, 'b@example.test');
+  assert.equal((await plugin.getThreadGoal({ providerProfile, threadId:'t' })).status, 'paused');
   plugin.clients.get(providerProfile.id).readThreadUsage = async () => {
     user = 'c';
     return { threadId:'t', totalTokens: 90 };

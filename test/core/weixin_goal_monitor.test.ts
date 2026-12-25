@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WeixinDeliveryJournal } from '../../src/platforms/weixin/delivery_journal.js';
 import { WeixinGoalMonitor } from '../../src/core/weixin_goal_monitor.js';
+import { WeixinBridgeRuntime } from '../../src/runtime/weixin_bridge_runtime.js';
 import type { ProviderThreadGoal } from '../../src/types/provider.js';
 
 const initial: ProviderThreadGoal = {
@@ -126,4 +127,53 @@ test('a stale read cannot consume a new activation and an RPC failure retries wi
   assert.equal(rows.length,1);
   assert.equal(rows[0].scope,'dm-2');
   assert.match(f.journal.read(rows[0].id).chunks[0].text, /受阻/);
+});
+
+test('serving a restarted bot sends the stored result during a long poll without a new inbound message', async t => {
+  const f = fixture(t);
+  f.watch();
+  await f.restart();
+  f.update({ status:'complete' });
+  const delivered: string[] = [];
+  let finish: () => void;
+  const stopped = new Promise<void>(resolve => { finish = resolve; });
+  let sent: () => void;
+  const received = new Promise<void>(resolve => { sent = resolve; });
+  const platformPlugin = {
+    async start() {},
+    async stop() { finish(); },
+    async sendText() { throw new Error('No inbound event should have triggered a reply'); },
+    async pollOnce() { await stopped; return { events:[] }; },
+    openDeliveryJournal: () => f.journal,
+    async resumePendingNotifications() {
+      for (const id of f.journal.dueNotifications()) {
+        const reply = f.journal.read(id);
+        delivered.push(reply.scope + ' ' + reply.chunks[0].text);
+        f.journal.save(reply, 'sent');
+        sent();
+      }
+    },
+  };
+  const bridge = new WeixinBridgeRuntime({
+    platformPlugin, internalThreadCleanupMs:0,
+    bridgeCoordinator:{
+      attachGoalJournal(journal) { assert.equal(journal,f.journal); return f.monitor; },
+      async handleInboundEvent() { throw new Error('No prompt should have run'); },
+    },
+  });
+  const serving = bridge.start();
+  let timer: ReturnType<typeof setTimeout>;
+  try {
+    await Promise.race([received, new Promise<void>((_,reject) => {
+      timer = setTimeout(() => reject(new Error('No completion during long poll')), 8000);
+    })]);
+  } finally {
+    clearTimeout(timer);
+    await bridge.stop();
+    await serving;
+  }
+  assert.equal(delivered.length, 1);
+  assert.match(delivered[0], /^dm-1 .*已完成/s);
+  assert.equal(f.journal.outbox()[0].state, 'delivered');
+  assert.equal(f.reads, 1);
 });

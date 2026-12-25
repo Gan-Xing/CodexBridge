@@ -164,6 +164,19 @@ export class CodexProviderPlugin {
     return client.readThread(threadId, includeTurns);
   }
 
+  private assertGoalAccount(profile: ProviderProfile, client: object) {
+    const binding = this.clientAccounts.get(client);
+    if (binding && !this.sameAccount(profile, client, binding)) {
+      throw new Error('Codex account changed. Reconnect the local profile.');
+    }
+  }
+
+  private async goalClient(profile: ProviderProfile) {
+    const client = await this.ensureClient(profile);
+    this.assertGoalAccount(profile, client);
+    return client;
+  }
+
   async getThreadGoal({
     providerProfile,
     threadId,
@@ -171,14 +184,16 @@ export class CodexProviderPlugin {
     providerProfile: ProviderProfile;
     threadId: string;
   }): Promise<ProviderThreadGoal | null> {
-    const client = await this.ensureClient(providerProfile);
-    return client.getThreadGoal(threadId);
+    const client = await this.goalClient(providerProfile);
+    const goal = await client.getThreadGoal(threadId);
+    this.assertGoalAccount(providerProfile, client);
+    return goal;
   }
 
   async prepareGoalActivation({ providerProfile, threadId, sessionSettings }: {
     providerProfile: ProviderProfile; threadId: string; sessionSettings: SessionSettings | null;
   }) {
-    const client = await this.ensureClient(providerProfile);
+    const client = await this.goalClient(providerProfile);
     return client.prepareGoalActivation(threadId, buildCodexPermissionRuntimeOverrides(sessionSettings));
   }
 
@@ -199,7 +214,7 @@ export class CodexProviderPlugin {
     tokenBudget?: number | null;
     suppressAutoTurn?: boolean;
   }): Promise<ProviderThreadGoal | null> {
-    const client = await this.ensureClient(providerProfile);
+    const client = await this.goalClient(providerProfile);
     return client.setThreadGoal({
       threadId,
       objective,
@@ -219,7 +234,7 @@ export class CodexProviderPlugin {
     threadId: string;
     origin?: 'user';
   }): Promise<boolean> {
-    const client = await this.ensureClient(providerProfile);
+    const client = await this.goalClient(providerProfile);
     return client.clearThreadGoal(threadId, origin);
   }
 
@@ -347,7 +362,7 @@ export class CodexProviderPlugin {
     const token = (requestedModel?.trim() || defaultModel)?.toLowerCase();
     if (!model?.model || !model.inputModalities?.includes('audio') || !model.inputModalities.includes('text')
       || (token && ![model.id, model.model, model.displayName].some(v => v?.trim().toLowerCase() === token))
-      || account !== this.accountBinding()) return null;
+      || !this.sameAccount(providerProfile, client, account)) return null;
     return { client, model: model.model, account };
   }
 
@@ -427,6 +442,13 @@ export class CodexProviderPlugin {
       interactive,
       inputText: turnInput[0]?.type === 'text' ? turnInput[0].text : inputText,
       input: turnInput,
+      ...(voice ? { assertInputCurrent: () => {
+        // Reviewer confirmation can await RPCs after decoding. Recheck consent
+        // on the same connection immediately before handing audio to Codex.
+        if (!voice.isCurrent() || !this.sameAccount(providerProfile, client, voice.account)) {
+          throw new VoiceTargetChanged('Voice target changed');
+        }
+      } } : {}),
       cwd: bridgeSession.cwd ?? event.cwd ?? null,
       model: modelInfo?.model ?? null,
       effort,
@@ -575,6 +597,7 @@ export class CodexProviderPlugin {
     if (!this.sameAccount(providerProfile, client, binding) || usage?.threadId !== threadId) return null;
     return usage;
   }
+
   async listSkills({
     providerProfile,
     cwd = null,

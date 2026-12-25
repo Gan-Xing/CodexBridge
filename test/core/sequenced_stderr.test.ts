@@ -28,3 +28,19 @@ test('always-on bridge diagnostics retain operational fields and hide message te
   });
   assert.doesNotMatch(log, /TEST-CODE/);
 });
+
+test('voice confirmations and audio echoes stay out of opt-in debug logs', t => {
+  const before = process.env.CODEXBRIDGE_DEBUG_WEIXIN;
+  process.env.CODEXBRIDGE_DEBUG_WEIXIN = '1';
+  t.after(() => {
+    if (before == null) delete process.env.CODEXBRIDGE_DEBUG_WEIXIN;
+    else process.env.CODEXBRIDGE_DEBUG_WEIXIN = before;
+  });
+  let log = '';
+  t.mock.method(process.stderr, 'write', line => { log += line; return true; });
+  writeSequencedDebugLog('weixin-runtime', 'voice', {
+    textPreview: 'send /vc -ok abcd1234', confirmation:'/语音 confirm abcd1234', audio:'failed data:audio/wav;base64,secret',
+  });
+  assert.match(log, /\[voice\]/);
+  assert.doesNotMatch(log, /abcd1234|secret|data:audio/);
+});

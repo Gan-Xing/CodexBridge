@@ -468,9 +468,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       if (dedupeKey && seenInboundKeys.has(dedupeKey)) {
         debugWeixin('drop_message', {
           reason: 'duplicate_batch_message',
-          dedupeKey,
           messageId: stringValue(message.message_id),
-          text: extractText(message.item_list ?? []),
         });
         continue;
       }
@@ -495,7 +493,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       eventCount: events.length,
       events: events.map((event) => ({
         scopeId: event.externalScopeId,
-        textPreview: previewText(event.text),
+        textPreview: event.metadata?.weixin?.voice ? '[voice]' : previewText(event.text),
         attachmentCount: Array.isArray(event.attachments) ? event.attachments.length : 0,
         senderId: event.metadata?.weixin?.senderId ?? null,
         chatType: event.metadata?.weixin?.chatType ?? null,
@@ -1051,7 +1049,8 @@ function summarizeInboundPayload(payload: WeixinInboundPayload) {
     roomId: stringValue(payload?.room_id) ?? stringValue(payload?.chat_room_id),
     contextTokenPresent: Boolean(stringValue(payload?.context_token)),
     itemTypes: itemList.map((item) => Number(item?.type)),
-    textPreview: previewText(extractText(itemList)),
+    textPreview: itemList.some(item => Number(item?.type) === MessageItemType.VOICE)
+      ? '[voice]' : previewText(extractText(itemList)),
   };
 }
 
