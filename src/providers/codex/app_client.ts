@@ -1520,6 +1520,12 @@ export class CodexAppClient extends EventEmitter {
         this.recordReviewer(threadId, message.params.threadSettings?.approvalsReviewer);
       } else if (message.method === 'thread/closed' || message.method === 'thread/archived') {
         this.threadReviewers.delete(threadId);
+      } else if (message.method === 'serverRequest/resolved') {
+        const id = message.params?.requestId;
+        const pending = this.pendingApprovals.get(String(id));
+        if (pending && pending.rpcResponseId === id && pending.request.threadId === threadId) {
+          this.pendingApprovals.delete(pending.rpcId);
+        }
       }
       this.noteApprovedExecutionSignalFromNotification(message);
       this.logDebug('rpc_notification', summarizeNotificationMessage(message));
@@ -1906,6 +1912,11 @@ export class CodexAppClient extends EventEmitter {
       terminalSettleMs,
     });
     try {
+      // A fast server can ask before turn/start resolves or while the bridge
+      // binds the turn to a chat. Never replay a request without an exact turn.
+      for (const request of this.getPendingApprovals({ threadId, turnId })) {
+        if (request.turnId === turnId) onApprovalEvent(request);
+      }
       while (true) {
         // stdio relies on notifications. A cancelled approval can finish with no assistant text.
         if (interrupted) return interruption();

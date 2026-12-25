@@ -1019,6 +1019,53 @@ test('CodexAppClient preserves numeric JSON-RPC ids when responding to approvals
   }]);
 });
 
+test('CodexAppClient delivers early approvals only to the exact turn after its startup callback', async () => {
+  const client = new CodexAppClient({ codexCliBin: 'codex' });
+  const approvals: string[] = [];
+  const responses: any[] = [];
+  client.send = payload => { responses.push(payload); };
+  const ask = (id: number, threadId: string, turnId: string | null) => client.handleMessage(JSON.stringify({
+    id, method: 'item/permissions/requestApproval',
+    params: { threadId, turnId, itemId: 'item-' + id, permissions: { fileSystem: { write: ['/fixture'] } } },
+  }));
+  const resolve = (requestId: string | number, threadId: string) => client.handleMessage(JSON.stringify({
+    method: 'serverRequest/resolved', params: { threadId, requestId },
+  }));
+  client.request = async method => {
+    if (method === 'turn/start') {
+      ask(0, 'thread-1', 'turn-1'); // Arrives alongside the start acknowledgement.
+      return { turn: { id: 'turn-1' } };
+    }
+    assert.equal(method, 'thread/read');
+    return { thread: { id: 'thread-1', turns: [{
+      id: 'turn-1', status: 'completed', items: [{ type: 'assistant_message', text: 'done' }],
+    }] } };
+  };
+  await client.startTurn({
+    threadId: 'thread-1', inputText: 'fixture',
+    onTurnStarted: async () => {
+      ask(1, 'thread-2', 'turn-1');
+      ask(2, 'thread-1', 'turn-2');
+      ask(3, 'thread-1', null);
+      ask(4, 'thread-1', 'turn-1');
+      ask(5, 'thread-1', 'turn-1');
+      resolve(0, 'thread-2');
+      resolve('0', 'thread-1');
+      resolve(4, 'thread-1');
+      assert.deepEqual(approvals, []);
+    },
+    onApprovalRequest: async request => {
+      approvals.push(request.requestId);
+      await client.respondToApproval({ requestId: request.requestId, option: 3 });
+    },
+  });
+  assert.deepEqual(approvals, ['0', '5']);
+  assert.deepEqual(responses.map(response => response.id), [0, 5]);
+  assert.ok(responses.every(response => Object.keys(response.result.permissions).length === 0));
+  assert.deepEqual(client.getPendingApprovals().map(request => request.requestId), ['1', '2', '3']);
+  assert.equal(client.listenerCount('approval_request'), 0);
+});
+
 test('CodexAppClient keeps waiting past the nominal timeout while an approval request is pending', async () => {
   let now = 0;
   let approvalSent = false;
