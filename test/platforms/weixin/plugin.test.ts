@@ -41,13 +41,160 @@ test('loadWeixinConfig restores token and base URL from saved account state', ()
       WEIXIN_ALLOWED_USERS: 'wxid_a,wxid_b',
     },
     accountStore,
-    stateDir: path.dirname(path.dirname(rootDir)),
+    stateDir: rootDir,
   });
 
   assert.equal(config.accountId, 'wx-account-1');
   assert.equal(config.token, 'saved-token');
   assert.equal(config.baseUrl, 'https://ilink.example.com');
   assert.deepEqual(config.allowFrom, ['wxid_a', 'wxid_b']);
+});
+
+test('loadWeixinConfig selects the active account when multiple Weixin accounts are saved', () => {
+  const rootDir = makeTempAccountsDir();
+  const accountStore = new WeixinAccountStore({ rootDir });
+  accountStore.saveAccount({
+    accountId: 'old-account',
+    token: 'old-token',
+    baseUrl: 'https://old.example.com',
+  });
+  accountStore.saveAccount({
+    accountId: 'new-account',
+    token: 'new-token',
+    baseUrl: 'https://new.example.com',
+  });
+  accountStore.setActiveAccount('new-account');
+
+  const config = loadWeixinConfig({
+    env: {},
+    accountStore,
+    stateDir: rootDir,
+  });
+
+  assert.equal(config.accountId, 'new-account');
+  assert.equal(config.token, 'new-token');
+  assert.equal(config.baseUrl, 'https://new.example.com');
+});
+
+test('WeixinPlatformPlugin notifies iLink during start and before transport cleanup', async () => {
+  const rootDir = makeTempAccountsDir();
+  const originalFetch = globalThis.fetch;
+  const requests: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    requests.push(String(input));
+    return new Response(JSON.stringify({ ret: 0 }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof globalThis.fetch;
+
+  try {
+    const plugin = makePlugin({
+      config: {
+        enabled: true,
+        accountId: 'bot-account',
+        token: 'token',
+        baseUrl: 'https://ilink.example.com',
+        cdnBaseUrl: 'https://novac2c.cdn.weixin.qq.com/c2c',
+        dmPolicy: 'open',
+        groupPolicy: 'disabled',
+        allowFrom: [],
+        groupAllowFrom: [],
+        stateDir: rootDir,
+        accountsDir: rootDir,
+        maxMessageLength: 4000,
+      },
+    });
+
+    await plugin.start();
+    assert.ok(plugin.client);
+    await plugin.stop();
+
+    assert.deepEqual(requests, [
+      'https://ilink.example.com/ilink/bot/msg/notifystart',
+      'https://ilink.example.com/ilink/bot/msg/notifystop',
+    ]);
+    assert.equal(plugin.client, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('WeixinPlatformPlugin keeps its lifecycle running when iLink rejects an online-state notification', async () => {
+  const rootDir = makeTempAccountsDir();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({
+    errcode: -14,
+    errmsg: 'session timeout',
+  }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  })) as typeof globalThis.fetch;
+
+  try {
+    const plugin = makePlugin({
+      config: {
+        enabled: true,
+        accountId: 'bot-account',
+        token: 'token',
+        baseUrl: 'https://ilink.example.com',
+        cdnBaseUrl: 'https://novac2c.cdn.weixin.qq.com/c2c',
+        dmPolicy: 'open',
+        groupPolicy: 'disabled',
+        allowFrom: [],
+        groupAllowFrom: [],
+        stateDir: rootDir,
+        accountsDir: rootDir,
+        maxMessageLength: 4000,
+      },
+    });
+
+    await plugin.start();
+    assert.equal(plugin.running, true);
+    await plugin.stop();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('WeixinPlatformPlugin exposes reauthorization-required status after session expiry', async () => {
+  const rootDir = makeTempAccountsDir();
+  const activity: string[] = [];
+  const plugin = makePlugin({
+    onActivity: (event: {kind: string}) => activity.push(event.kind),
+    config: {
+      enabled: true,
+      accountId: 'bot-account',
+      token: 'token',
+      baseUrl: 'https://ilink.example.com',
+      cdnBaseUrl: 'https://novac2c.cdn.weixin.qq.com/c2c',
+      dmPolicy: 'open',
+      groupPolicy: 'disabled',
+      allowFrom: [],
+      groupAllowFrom: [],
+      stateDir: rootDir,
+      accountsDir: rootDir,
+      maxMessageLength: 4000,
+    },
+  });
+  plugin.running = true;
+  (plugin as any).client = {
+    async getUpdates() {
+      return { errcode: -14, errmsg: 'session timeout' };
+    },
+  };
+
+  await plugin.pollOnce();
+
+  const status = plugin.getStatus().data as Record<string, unknown>;
+  assert.equal(status.connectionState, 'reauthorization_required');
+  assert.equal(status.reauthorizationRequired, true);
+  assert.deepEqual(activity, ['reauthorization_required']);
+  _resetSessionGuardForTest();
+  (plugin as any).client.getUpdates = async () => ({ ret: 0, msgs: [] });
+  await plugin.pollOnce();
+  assert.equal(plugin.getStatus().data.reauthorizationRequired, false);
+  assert.deepEqual(activity, ['reauthorization_required', 'poll_ok']);
 });
 
 test('WeixinPlatformPlugin normalizes inbound DM text and persists context token', async () => {
@@ -1133,4 +1280,23 @@ test('WeixinPlatformPlugin keeps fenced code blocks intact when splitting long t
   assert.match(codeBlockChunk, /```bash/);
   assert.match(codeBlockChunk, /--project agent-social-publisher/);
   assert.match(codeBlockChunk, /```/);
+});
+
+test('explicit Weixin selection wins and stale active metadata cannot choose an unrelated bot', t => {
+  const rootDir = makeTempAccountsDir();
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  const accountStore = new WeixinAccountStore({ rootDir });
+  const read = (env = {}) => loadWeixinConfig({ env, accountStore }).accountId;
+  for (const accountId of ['first', 'second']) {
+    accountStore.saveAccount({ accountId, token: 'dummy', baseUrl: 'https://example.invalid' });
+  }
+  accountStore.setActiveAccount('second');
+  assert.equal(read({ WEIXIN_ACCOUNT_ID: 'first' }), 'first');
+  assert.equal(read(), 'second');
+  accountStore.setActiveAccount('../unknown');
+  assert.equal(read(), null);
+  fs.writeFileSync(accountStore.activeAccountFile(), '{');
+  assert.equal(read(), null);
+  fs.unlinkSync(accountStore.accountFile('second'));
+  assert.equal(read(), 'first');
 });

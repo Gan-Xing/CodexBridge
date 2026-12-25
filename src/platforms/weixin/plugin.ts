@@ -137,6 +137,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       accountStore: this.accountStore,
     });
     this.running = false;
+    this.reauthorizationRequired = false;
     this.typingTickets = new Map();
     this.configManager = null;
     this.client = null;
@@ -163,8 +164,10 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
   i18n: Translator;
   messageSendQueue: Promise<void>;
   nextMessageSendAt: number;
+  reauthorizationRequired: boolean;
 
   private markSessionExpired(): void {
+    this.reauthorizationRequired = true;
     pauseSession(this.config.accountId);
     this.onActivity?.({ kind: 'reauthorization_required' });
   }
@@ -256,6 +259,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       token: this.config.token,
       locale: this.i18n.locale,
     });
+    await this.notifyOnlineState('start');
     this.configManager = this.createConfigManager();
     restoreStoredContextTokens(this.config.accountsDir, this.config.accountId);
     this.running = true;
@@ -263,6 +267,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
 
   async stop() {
     this.running = false;
+    await this.notifyOnlineState('stop');
     this.configManager?.clear();
     this.configManager = null;
     this.client = null;
@@ -387,6 +392,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
         raw: response,
       };
     }
+    if (!response.ret && !response.errcode) this.reauthorizationRequired = false;
     this.onActivity?.({ kind: (response.ret || response.errcode) ? 'poll_error' : 'poll_ok' });
     const nextCursor = stringValue(response.get_updates_buf);
     const rawMessages = Array.isArray(response.msgs) ? response.msgs as WeixinInboundPayload[] : [];
@@ -839,6 +845,8 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       data: {
         accountId: this.config.accountId,
         running: this.running,
+        connectionState: this.reauthorizationRequired ? 'reauthorization_required' : this.running ? 'connected' : 'stopped',
+        reauthorizationRequired: this.reauthorizationRequired,
         sessionPaused: isSessionPaused(this.config.accountId),
         remainingPauseMs,
         remainingPauseMinutes: remainingPauseMs > 0 ? Math.ceil(remainingPauseMs / 60_000) : 0,
@@ -897,7 +905,7 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
         contextToken,
       }) ?? { ret: -1 },
       nowFn: this.nowFn,
-      onSessionExpired: () => pauseSession(this.config.accountId),
+      onSessionExpired: () => this.markSessionExpired(),
       log: (message) => debugWeixin('config_cache', { message }),
     });
   }
@@ -907,6 +915,32 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
       this.configManager = this.createConfigManager();
     }
     return this.configManager;
+  }
+
+  private async notifyOnlineState(state: 'start' | 'stop') {
+    if (!this.client) {
+      return;
+    }
+    try {
+      const response = state === 'start'
+        ? await this.client.notifyStart()
+        : await this.client.notifyStop();
+      if (Number(response?.ret ?? 0) !== 0 || Number(response?.errcode ?? 0) !== 0) {
+        if (Number(response?.ret) === SESSION_EXPIRED_ERRCODE
+          || Number(response?.errcode) === SESSION_EXPIRED_ERRCODE) {
+          this.markSessionExpired();
+        }
+        debugWeixin('online_state_notification_failed', {
+          state,
+          ret: response?.ret ?? null,
+          errcode: response?.errcode ?? null,
+        });
+        return;
+      }
+      debugWeixin('online_state_notification_succeeded', { state });
+    } catch {
+      debugWeixin('online_state_notification_failed', { state });
+    }
   }
 }
 

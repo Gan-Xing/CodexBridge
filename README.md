@@ -400,6 +400,14 @@ codex --version
 
 If `codex --version` still fails, fix that before attempting `weixin:login` or `weixin:serve`.
 
+After login or any service restart, use the non-sensitive health check:
+
+```bash
+npm run weixin:status
+```
+
+Check `health.account` and `health.connection` for the running service. The separate `account` section describes the local CLI configuration, which may use a different environment. If the service reports `reauthorization_required`, run `npm run weixin:login` with the same state directory, confirm the QR code, then restart the service.
+
 ### Linux
 
 ```bash
@@ -588,6 +596,8 @@ That file is the stable place to adjust:
 - `CODEX_DEFAULT_PROVIDER_PROFILE_ID`
 - optional OpenAI-compatible provider keys such as `DEEPSEEK_*`, `MINIMAX_*`, `QWEN_*`, `OPENROUTER_*`, `REQUESTY_*`, or `CODEX_COMPAT_*`
 - `CODEXBRIDGE_DEBUG_WEIXIN`
+
+When more than one Weixin account is saved, a successful `weixin:login` marks the new account as active. Leave `WEIXIN_ACCOUNT_ID` blank to use that active account, or set it explicitly only when intentionally overriding it.
 
 ### Windows Scheduled Task
 

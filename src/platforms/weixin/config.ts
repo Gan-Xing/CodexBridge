@@ -42,9 +42,12 @@ export function loadWeixinConfig({
 } = {}): WeixinConfig {
   let accountId = normalizeString(env.WEIXIN_ACCOUNT_ID);
   if (!accountId) {
-    const accountIds = accountStore.listAccounts();
-    if (accountIds.length === 1) {
-      [accountId] = accountIds;
+    const activeAccountId = accountStore.getActiveAccount();
+    if (activeAccountId && accountStore.loadAccount(activeAccountId)?.token) {
+      accountId = activeAccountId;
+    } else {
+      const accountIds = accountStore.listAccounts();
+      if (accountIds.length === 1) [accountId] = accountIds;
     }
   }
 
