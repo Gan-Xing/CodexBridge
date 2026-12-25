@@ -15,7 +15,7 @@ import { createFileJsonRepositories } from './store/file_json/create_file_json_r
 import { loadCodexProfilesFromEnv } from './providers/codex/config.js';
 import { WeixinCloudSessions } from './core/weixin_cloud_sessions.js';
 import { WeixinCloudAccounts } from './core/weixin_cloud_accounts.js';
-import { checkCodexCli } from './providers/codex/cloud_exec.js';
+import { checkCodexCli, missingCodexCapabilities } from './providers/codex/cli_capabilities.js';
 import { createCloudDirectoryList } from './providers/codex/cloud_directory_refresh.js';
 import type { InboundTextEvent } from './types/platform.js';
 import { CodexAccountManager } from './providers/codex/account_manager.js';
@@ -118,11 +118,20 @@ async function main(argv: string[] = process.argv.slice(2)) {
     return runWeixinStatus(args);
   }
   if (group === 'codex' && command === 'check') {
+    if (args.length > 1 || (args.length === 1 && args[0] !== '--local')) {
+      process.stderr.write('Usage: npm run codex:check [-- --local]\n');
+      process.exitCode = 2;
+      return;
+    }
     const native = loadCodexProfilesFromEnv().profiles.find(profile => profile.providerKind === 'openai-native');
     const report = await checkCodexCli(String(native?.config.cliBin ?? 'codex'));
     process.stdout.write(JSON.stringify(report, null, 2) + '\n');
-    if (!report.appServer || !report.cloud || !report.cloudEnvironment || !report.deviceLogin) {
-      process.stderr.write('Missing CLI capabilities. Check CODEX_REAL_BIN or update Codex and restart the service. Local sessions can run without Cloud.\n');
+    const missing = missingCodexCapabilities(report, args[0] === '--local');
+    if (missing.length) {
+      process.stderr.write(`Could not verify ${missing.join(', ')}. Check CODEX_REAL_BIN or update Codex and restart the service.\n`);
+      if (!missingCodexCapabilities(report, true).length) {
+        process.stderr.write('Local checks passed. For a local-only installation, use npm run codex:check -- --local.\n');
+      }
       process.exitCode = 1;
     }
     return;
@@ -1064,7 +1073,7 @@ function printUsage() {
     '  npm run weixin:outbox -- [--scope DM] [--account BOT] [--state-dir DIR]',
     createI18n().t('cli.usage.clearContext'),
     createI18n().t('cli.usage.serve'),
-    '  npm run codex:check',
+    '  npm run codex:check [-- --local]',
     createI18n().t('cli.usage.cleanupInternalThreads'),
     createI18n().t('cli.usage.nativeApiServe'),
   ].join('\n'));

@@ -1,8 +1,9 @@
-import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { promisify } from 'node:util';
-import { existsSync } from 'node:fs';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import path from 'node:path';
+import { directCodexCommand } from './cli_command.js';
 import { cloudFileAuthArgs, cloudLoginEnv, readCloudIdentity } from './cloud_identity.js';
+
+export { checkCodexCli } from './cli_capabilities.js';
 
 export interface CloudTurnOptions {
   bin: string;
@@ -63,47 +64,6 @@ function classify(message: string): CloudTurnError {
   return new CloudTurnError('failed');
 }
 
-// npm installs a batch shim on Windows. Launch its JS entry point directly so user input
-// and environment identifiers never enter cmd.exe's parsing or expansion rules.
-function launchCommand(bin: string, args: string[]) {
-  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin)) {
-    const dir = path.dirname(bin);
-    const entry = [
-      path.join(dir, 'node_modules/@openai/codex/bin/codex.js'),
-      path.resolve(dir, '../@openai/codex/bin/codex.js'),
-    ].find(existsSync);
-    if (!entry) throw new CloudTurnError('launch');
-    return { bin: process.execPath, args: [entry, ...args] };
-  }
-  if (/\.[cm]?js$/i.test(bin)) return { bin: process.execPath, args: [bin, ...args] };
-  return { bin, args };
-}
-
-/** Probe the same executable and npm shim used by Cloud without opening a session. */
-export async function checkCodexCli(bin: string) {
-  const help = async (...args: string[]) => {
-    try {
-      const cmd = launchCommand(bin, args);
-      const { stdout } = await promisify(execFile)(cmd.bin, cmd.args, {
-        windowsHide: true, timeout: 6000, maxBuffer: 256 * 1024, encoding: 'utf8',
-      });
-      return stdout;
-    } catch {
-      return '';
-    }
-  };
-  const [version, server, login, exec] = await Promise.all([
-    help('--version'), help('app-server', '--help'), help('login', '--help'), help('exec', '--help'),
-  ]);
-  return {
-    version: version.match(/^codex(?:-cli)?\s+(\d+\.\d+\.\d+[\w.+-]*)$/mu)?.[1] ?? null,
-    appServer: /--listen\b/.test(server),
-    deviceLogin: /--device-auth\b/.test(login),
-    cloud: /--cloud\b/.test(exec) && /--json\b/.test(exec) && /\bresume\b/.test(exec),
-    cloudEnvironment: /--env\b/.test(exec),
-  };
-}
-
 function terminate(child: ChildProcessWithoutNullStreams, force: boolean) {
   if (!child.pid) return;
   if (process.platform === 'win32') {
@@ -142,7 +102,8 @@ export async function runCloudTurn(options: CloudTurnOptions): Promise<CloudTurn
   if (threadId) args.push('resume', threadId);
   else if (environmentId) args.push('--env', environmentId);
   args.push('-');
-  const command = launchCommand(bin, args);
+  const command = directCodexCommand(bin, args);
+  if (!command) throw new CloudTurnError('launch');
   let child: ChildProcessWithoutNullStreams;
   try {
     child = spawn(command.bin, command.args, {

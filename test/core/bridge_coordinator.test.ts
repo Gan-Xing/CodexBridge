@@ -5304,7 +5304,7 @@ test('/goal stays hidden until goals is enabled and then manages the native goal
     externalScopeId: 'wx-user-goal-1',
     text: '/goal',
   });
-  assert.equal(unavailable.messages[0]?.text ?? '', 'goals 实验功能当前未开启，所以 /goal 还不可用。');
+  assert.equal(unavailable.messages[0]?.text ?? '', '当前 Codex CLI 未启用或未提供 goals，暂时无法使用 /goal。');
 
   await runtime.services.bridgeCoordinator.handleInboundEvent({
     platform: 'weixin',

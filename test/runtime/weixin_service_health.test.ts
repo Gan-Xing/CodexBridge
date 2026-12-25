@@ -22,9 +22,13 @@ function fixture(t: { after: Function }, models?: string[]) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const old = makeClient('1.0.0'), fresh = makeClient('2.0.0', models);
   const clients = new Map<string, LiveCodexClient>([['openai-default', old]]);
-  const state = { busy: false, now: 1000 };
+  const state = { busy: false, now: 1000, version: '2.0.0', probes: 0, reviewerUpdate: true };
   const profiles = [{ id: 'openai-default', bin: '/test/codex', clients, create: () => fresh }];
-  const health = new WeixinServiceHealth(dir, 'test', profiles, () => state.busy, async () => '2.0.0', () => state.now);
+  const health = new WeixinServiceHealth(dir, 'test', profiles, () => state.busy,
+    async () => state.version, () => state.now, async () => {
+      state.probes++;
+      return { approvalsReviewer: true, reviewerUpdate: state.reviewerUpdate, goals: false };
+    });
   return { dir, old, fresh, clients, state, profiles, health };
 }
 
@@ -56,6 +60,39 @@ test('validates a new backend and swaps it only at an idle poll boundary', async
   assert.equal(clients.get('openai-default'), fresh);
   assert.equal(health.snapshot.codex[0].runningVersion, '2.0.0');
   assert.equal(old.stopped, true);
+  await health.stop();
+});
+
+test('incompatible replacements keep the working CLI and skip probes until idle and changed', async t => {
+  const { health, state, clients, old, fresh } = fixture(t);
+  state.version = old.runningVersion;
+  health.beforePoll();
+  await tick();
+  assert.equal(state.probes, 0);
+  state.version = fresh.runningVersion;
+  state.busy = true;
+  state.now += 60_000;
+  health.beforePoll();
+  await tick();
+  assert.equal(state.probes, 0);
+  state.busy = false;
+  state.reviewerUpdate = false;
+  state.now += 5_000;
+  health.beforePoll();
+  await tick();
+  health.beforePoll();
+  assert.equal(health.snapshot.reload, 'validation_failed');
+  assert.equal(state.probes, 1);
+  assert.equal(fresh.starts, 0);
+  assert.equal(clients.get('openai-default'), old);
+  assert.equal(old.stopped, false);
+  state.reviewerUpdate = true;
+  state.now += 60_000;
+  health.beforePoll();
+  await tick();
+  health.beforePoll();
+  assert.equal(clients.get('openai-default'), fresh);
+  assert.equal(state.probes, 2);
   await health.stop();
 });
 
