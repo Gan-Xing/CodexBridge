@@ -186,18 +186,19 @@ export class WeixinPlatformPlugin implements Pick<PlatformPluginContract, 'id' |
     return this.journal ??= new WeixinDeliveryJournal(this.config.accountsDir, this.config.accountId);
   }
 
-  deliveryCommand(scope: string, text: string): string | null {
+  deliveryCommand(scope: string, text: string, locale?: string): string | null {
     const command = parseBridgeCommand(text);
     if (!this.journal || command?.name !== 'delivery' || command.helpRequested) return null;
-    if (!command.args.length && !command.literal) return this.journal.status(scope, this.i18n);
+    const i18n = locale ? createI18n(locale) : this.i18n;
+    if (!command.args.length && !command.literal) return this.journal.status(scope, i18n);
     const action = command.action;
     const [, rawId, ...extra] = command.args;
-    if (!extra.length && action === 'dismiss' && this.journal.dismiss(scope, rawId ?? '')) return this.i18n.t('weixin.delivery.dismissed');
+    if (!extra.length && action === 'dismiss' && this.journal.dismiss(scope, rawId ?? '')) return i18n.t('weixin.delivery.dismissed');
     if (!extra.length && ['resend','confirm'].includes(action) && /^\d+$/.test(rawId ?? '')) {
       const updated = this.journal.resolve(scope, Number(rawId), action === 'confirm');
-      return updated ? this.i18n.t('weixin.delivery.updated') : this.i18n.t('weixin.delivery.missing');
+      return updated ? i18n.t('weixin.delivery.updated') : i18n.t('weixin.delivery.missing');
     }
-    return this.i18n.t('weixin.delivery.usage');
+    return i18n.t('weixin.delivery.usage');
   }
 
   markMediaPending(key: string, pending: boolean) {

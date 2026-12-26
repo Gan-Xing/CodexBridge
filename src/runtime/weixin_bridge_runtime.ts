@@ -8,6 +8,7 @@ import { writeSequencedDebugLog } from '../core/sequenced_stderr.js';
 import { WeixinPoller } from '../platforms/weixin/poller.js';
 import { createI18n, type Translator } from '../i18n/index.js';
 import type { MissionHostNotification } from '../../packages/mission-control/src/index.js';
+import type { PlatformScopeRef } from '../types/core.js';
 import type {
   InboundTextEvent,
   PlatformMediaDeliveryResult,
@@ -66,13 +67,14 @@ interface PlatformPluginLike {
   markMediaPending?(key: string, pending: boolean): void;
   stageFinalReply?(key: string, scope: string, content: string): void;
   expireQuestion?(key: string, part: string): void;
-  deliveryCommand?(scope: string, text: string): string | null;
+  deliveryCommand?(scope: string, text: string, locale?: string): string | null;
   sendText(params: { externalScopeId: string; content: string; replyKey?: string; part?: string }): Promise<DeliveryResult | null | undefined>;
   sendTyping?(params: { externalScopeId: string; status: 'start' | 'stop' }): Promise<void> | void;
   sendMedia?(params: { externalScopeId: string; filePath: string; caption?: string | null }): Promise<PlatformMediaDeliveryResult | null | undefined>;
 }
 
 interface BridgeCoordinatorLike {
+  resolveScopeLocale?(scope: PlatformScopeRef, event: InboundTextEvent): string;
   attachGoalJournal?(journal: WeixinDeliveryJournal): { start(): void; close(): Promise<void> };
   isTurnAnswer?(event: InboundTextEvent): boolean;
   invalidateVoice?(event: InboundTextEvent): void;
@@ -576,8 +578,14 @@ export class WeixinBridgeRuntime {
       ? async () => {}
       : this.startTypingKeepalive(event.externalScopeId);
     try {
-      const deliveryNotice = this.platformPlugin.deliveryCommand?.(event.externalScopeId, String(event.text ?? ''));
       const command = parseBridgeCommand(event.text);
+      let deliveryNotice: string | null = null;
+      if (command?.name === 'delivery' && !command.helpRequested) {
+        const { platform, externalScopeId } = event;
+        const locale = this.bridgeCoordinator.resolveScopeLocale?.({ platform, externalScopeId }, event)
+          ?? event.locale ?? this.i18n.locale;
+        deliveryNotice = this.platformPlugin.deliveryCommand?.(externalScopeId, event.text, locale) ?? null;
+      }
       if (this.cloudSessions?.targets(event) || command?.name === 'login' || (command?.name === 'cloud' && command.action === 'login')) {
         this.bridgeCoordinator.invalidateVoice?.(event);
       }

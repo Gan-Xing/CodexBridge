@@ -33,6 +33,37 @@ test('iLink preserves adjacent 64-bit message IDs including outbound receipts', 
   assert.equal(data.ret, 0);
 });
 
+test('delivery uses the chat language without changing replies to other chats', async t => {
+  const { createCodexBridgeRuntime } = await import('../../../src/runtime/bootstrap.js');
+  const { WeixinBridgeRuntime } = await import('../../../src/runtime/weixin_bridge_runtime.js');
+  const { plugin } = setup(t, { openJournal: true });
+  const { bridgeCoordinator } = createCodexBridgeRuntime({ locale: 'en' }).services;
+  const sent = new Map<string, string>();
+  const runtime = new WeixinBridgeRuntime({
+    bridgeCoordinator,
+    platformPlugin: {
+      async start() {}, async stop() {}, async pollOnce() { return { events: [] }; },
+      deliveryCommand: plugin.deliveryCommand.bind(plugin),
+      async sendText({ externalScopeId, content }) {
+        sent.set(externalScopeId, content);
+        return { success: true, deliveredCount: 1, deliveredText: content, failedIndex: null, failedText: '', error: '' };
+      },
+    },
+  });
+  const send = async (externalScopeId: string, text: string) => {
+    sent.delete(externalScopeId);
+    await runtime.handleInboundEvent({ platform: 'weixin', externalScopeId, text });
+    return sent.get(externalScopeId);
+  };
+  assert.match(await send('a', '/delivery'), /No outstanding/);
+  await send('b', '/lang zh');
+  assert.match(await send('b', '/dl'), /没有待处理/);
+  assert.match(await send('a', '/dl -r 99'), /no matching/);
+  assert.match(await send('b', '/delivery confirm 99'), /没有对应/);
+  await send('b', '/lang en');
+  assert.match(await send('b', '/dl'), /No outstanding/);
+});
+
 test('batch is durable before cursor commit and an interrupted command is not executed again', async t => {
   const { rootDir } = setup(t);
   const input = ['81','82'].map(messageId => ({ platform: 'weixin', externalScopeId: 'u', text: '/new', metadata: { weixin: { messageId } } }));

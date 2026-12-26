@@ -241,7 +241,7 @@ If billing is unavailable, the bridge can show the latest cumulative token count
 
 ### `/delivery`
 
-Show pending text replies and interrupted requests for this WeChat conversation. The bridge records incoming message IDs before advancing the poll cursor. After a restart it resumes unsent text chunks and skips chunks already acknowledged by WeChat.
+Show pending text replies and interrupted requests for this WeChat conversation. Status and confirmation replies follow the chat's `/lang` setting. The bridge records incoming message IDs before advancing the poll cursor. After a restart it resumes unsent text chunks and skips chunks already acknowledged by WeChat.
 
 | Command | When to use it |
 | --- | --- |
