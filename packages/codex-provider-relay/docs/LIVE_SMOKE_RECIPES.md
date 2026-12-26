@@ -27,6 +27,14 @@ export REQUESTY_BASE_URL=https://router.requesty.ai/v1
 export REQUESTY_DEFAULT_MODEL=openai/gpt-4o-mini
 ```
 
+MartLLM is a prepaid OpenAI-compatible API and is smoke-tested the same way (`vendor/model` naming, listed at `https://api.martllm.com/v1/models`):
+
+```bash
+export MARTLLM_API_KEY=...
+export MARTLLM_BASE_URL=https://api.martllm.com/v1
+export MARTLLM_DEFAULT_MODEL=deepseek/deepseek-v4-flash
+```
+
 The embedding endpoint/model are defaults only. Any OpenAI-compatible embeddings API can be used.
 
 ## Smoke 1: Mixed Runtime

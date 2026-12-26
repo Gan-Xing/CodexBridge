@@ -34,6 +34,21 @@ const runtime = new CodexProviderRuntime({
 });
 ```
 
+## Mixed MartLLM Runtime
+
+MartLLM is a prepaid OpenAI-compatible API. Wire it like OpenRouter, swapping the base URL, provider label, and API key env var. Models use `vendor/model` naming (for example `deepseek/deepseek-v4-flash`); `GET https://api.martllm.com/v1/models` lists them without a key.
+
+```ts
+const runtime = new CodexProviderRuntime({
+  apiKey: process.env.MARTLLM_API_KEY!,
+  upstreamBaseUrl: "https://api.martllm.com/v1",
+  defaultModel: "deepseek/deepseek-v4-flash",
+  providerLabel: "martllm",
+  profileMode: "mixed",
+  toolStrategy: "codex-local-first",
+});
+```
+
 ## Relay-Emulated Hosted Tools
 
 Relay-emulated tools must be declared and registered.
@@ -92,6 +107,16 @@ The same shape works for the `requesty` preset (base `https://router.requesty.ai
 CODEX_PROVIDER_RELAY_CAPABILITY_PRESET=requesty
 CODEX_PROVIDER_RELAY_API_KEY=...
 CODEX_PROVIDER_RELAY_MODEL=openai/gpt-4o-mini
+CODEX_PROVIDER_RELAY_TRACE=stderr-json
+codex-provider-server
+```
+
+And for the `martllm` preset (base `https://api.martllm.com/v1`):
+
+```bash
+CODEX_PROVIDER_RELAY_CAPABILITY_PRESET=martllm
+CODEX_PROVIDER_RELAY_API_KEY=...
+CODEX_PROVIDER_RELAY_MODEL=deepseek/deepseek-v4-flash
 CODEX_PROVIDER_RELAY_TRACE=stderr-json
 codex-provider-server
 ```
