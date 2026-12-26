@@ -20,6 +20,7 @@ export type OpenAICompatibleCapabilityPresetId =
   | 'qwen'
   | 'openrouter'
   | 'requesty'
+  | 'martllm'
   | 'iflow'
   | 'kimi'
   | 'antigravity'
@@ -160,6 +161,18 @@ const PRESETS: Record<OpenAICompatibleCapabilityPresetId, OpenAICompatibleProvid
     defaultModel: 'openai/gpt-4o-mini',
     ownedBy: 'requesty',
     categories: ['requesty'],
+  }),
+  martllm: buildPreset({
+    id: 'martllm',
+    displayName: 'MartLLM',
+    apiKeyEnv: 'MARTLLM_API_KEY',
+    baseUrl: 'https://api.martllm.com/v1',
+    defaultModel: 'deepseek/deepseek-v4-flash',
+    ownedBy: 'martllm',
+    categories: ['martllm'],
+    extraCapabilities: {
+      multimodal: TEXT_ONLY_MULTIMODAL,
+    },
   }),
   iflow: buildPreset({
     id: 'iflow',
@@ -311,6 +324,10 @@ export const OPENAI_COMPATIBLE_PROFILE_PRESET_REGISTRATIONS: readonly OpenAIComp
   {
     presetId: 'requesty',
     envPrefix: 'REQUESTY',
+  },
+  {
+    presetId: 'martllm',
+    envPrefix: 'MARTLLM',
   },
   {
     presetId: 'kimi',
@@ -813,6 +830,7 @@ function normalizePresetId(id: string | null | undefined): OpenAICompatibleCapab
     case 'qwen':
     case 'openrouter':
     case 'requesty':
+    case 'martllm':
     case 'iflow':
     case 'kimi':
     case 'antigravity':

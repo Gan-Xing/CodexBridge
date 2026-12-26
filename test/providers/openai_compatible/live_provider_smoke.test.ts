@@ -32,6 +32,10 @@ const PROVIDERS: LiveProviderSpec[] = [{
   profileId: 'requesty',
   name: 'Requesty',
   apiKeyEnvHint: ['REQUESTY_API_KEY'],
+}, {
+  profileId: 'martllm',
+  name: 'MartLLM',
+  apiKeyEnvHint: ['MARTLLM_API_KEY'],
 }];
 
 for (const provider of PROVIDERS) {
