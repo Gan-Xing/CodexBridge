@@ -114,6 +114,7 @@ interface StreamState {
   lastObservedFinal: string;
   pendingPreview: string;
   previewPumpPromise: Promise<void> | null;
+  cancelPreviewWait: (() => void) | null;
   previewStopped: boolean;
   firstPreviewSent: boolean;
   nextPreviewAt: number;
@@ -738,6 +739,7 @@ export class WeixinBridgeRuntime {
             }
             streamState.streamingDisabled = true;
             streamState.pendingPreview = '';
+            streamState.cancelPreviewWait?.();
             streamState.lastObservedFinal = nextText;
             return;
           }
@@ -845,6 +847,9 @@ export class WeixinBridgeRuntime {
     streamState.previewStopped = true;
     streamState.pendingPreview = '';
     streamState.smallPreviewDelayUntil = 0;
+    // Cancel a scheduled preview immediately, but still wait for an in-flight send
+    // so that its receipt is taken into account before delivering the final text.
+    streamState.cancelPreviewWait?.();
     const pump = streamState.previewPumpPromise;
     if (pump) {
       await pump;
@@ -2025,6 +2030,7 @@ function createStreamState(): StreamState {
     lastObservedFinal: '',
     pendingPreview: '',
     previewPumpPromise: null,
+    cancelPreviewWait: null,
     previewStopped: false,
     firstPreviewSent: false,
     nextPreviewAt: 0,
@@ -2327,13 +2333,19 @@ function sleep(ms) {
 }
 
 async function waitForPreviewWindow(streamState: StreamState, waitUntil: number): Promise<void> {
-  while (!streamState.previewStopped && !streamState.streamingDisabled) {
-    const waitMs = Math.max(0, waitUntil - Date.now());
-    if (waitMs <= 0) {
-      return;
-    }
-    await sleep(Math.min(waitMs, 50));
-  }
+  const waitMs = waitUntil - Date.now();
+  if (waitMs <= 0 || streamState.previewStopped || streamState.streamingDisabled) return;
+  await new Promise<void>(resolve => {
+    const finish = () => {
+      streamState.cancelPreviewWait = null;
+      resolve();
+    };
+    const timer = setTimeout(finish, waitMs);
+    streamState.cancelPreviewWait = () => {
+      clearTimeout(timer);
+      finish();
+    };
+  });
 }
 
 function createPendingInboundMerge(event: InboundTextEvent): PendingInboundMerge {

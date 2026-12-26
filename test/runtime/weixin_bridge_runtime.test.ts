@@ -1949,11 +1949,15 @@ test('WeixinBridgeRuntime delays a sub-500 preview block by one extra interval f
   ]);
 });
 
-test('WeixinBridgeRuntime does not wait for the extra small-preview delay once final delivery starts', async () => {
+test('WeixinBridgeRuntime does not wait for the extra small-preview delay once final delivery starts', async t => {
+  // Keep the preview timer frozen. Final delivery must finish without a timer tick,
+  // even when CI cannot reliably distinguish a 50 ms poll from a 60 ms deadline.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const sent: Array<{ externalScopeId: string; content: string }> = [];
   const runtime = makeRuntime({
     previewIntervalMs: 120,
     previewSoftTargetBytes: 1024,
+    typingKeepaliveMs: 0,
     sendText: async ({ externalScopeId, content }) => {
       sent.push({ externalScopeId, content });
     },
@@ -1968,10 +1972,13 @@ test('WeixinBridgeRuntime does not wait for the extra small-preview delay once f
     },
   });
 
+  const completion = runtime.runOnce();
   const outcome = await Promise.race([
-    runtime.runOnce().then(() => 'done'),
-    new Promise<string>((resolve) => setTimeout(() => resolve('timeout'), 60)),
+    completion.then(() => 'done'),
+    new Promise<string>((resolve) => setImmediate(() => resolve('waiting for preview timer'))),
   ]);
+  t.mock.timers.tick(120);
+  await completion;
 
   assert.equal(outcome, 'done');
   assert.deepEqual(sent, [
