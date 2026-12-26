@@ -42,7 +42,7 @@ import type {
   ProviderUsageReport,
   ProviderThreadUsage,
   VoiceInput,
-  VoiceTarget,
+  VoiceTargetResolution,
 } from '../../types/provider.js';
 
 type CodexClientLike = any;
@@ -353,9 +353,11 @@ export class CodexProviderPlugin {
     return true;
   }
 
-  async resolveVoiceTarget(providerProfile: ProviderProfile, requestedModel: string | null): Promise<VoiceTarget | null> {
+  async resolveVoiceTarget(providerProfile: ProviderProfile, requestedModel: string | null,
+    threadId: string): Promise<VoiceTargetResolution> {
     if (!['openai-native', 'codex'].includes(this.kind)) return null;
     const client = await this.ensureClient(providerProfile);
+    const connectionSignal = client.connectionSignal;
     const account = this.accountBinding();
     const defaultModel = (providerProfile.config as CodexProviderProfileConfig).defaultModel?.trim() || null;
     const model = resolvePreferredModelFromCatalog({ models: await client.listModels(), requestedModel, defaultModel });
@@ -363,7 +365,12 @@ export class CodexProviderPlugin {
     if (!model?.model || !model.inputModalities?.includes('audio') || !model.inputModalities.includes('text')
       || (token && ![model.id, model.model, model.displayName].some(v => v?.trim().toLowerCase() === token))
       || !this.sameAccount(providerProfile, client, account)) return null;
-    return { client, model: model.model, account };
+    // A new thread may have no persisted history after an app-server restart.
+    // Check metadata only: never resume or rebind a thread to obtain consent.
+    const thread = await client.readThread(threadId, false).catch(() => null);
+    if (connectionSignal?.aborted || !this.sameAccount(providerProfile, client, account)) return null;
+    if (thread?.threadId !== threadId) return 'threadUnavailable';
+    return { client, model: model.model, account, connectionSignal };
   }
 
   accountBinding() {
@@ -422,8 +429,9 @@ export class CodexProviderPlugin {
     const turnInput = buildCodexTurnInput(event, inputText);
     if (voice) {
       const verify = async () => {
-        const current = await this.resolveVoiceTarget(providerProfile, sessionSettings?.model ?? null);
-        if (!voice.isCurrent() || !current || current.client !== client || current.client !== voice.client
+        const current = await this.resolveVoiceTarget(providerProfile, sessionSettings?.model ?? null, voice.threadId);
+        if (!voice.isCurrent() || !current || current === 'threadUnavailable'
+          || current.client !== client || current.client !== voice.client
           || current.account !== voice.account || current.model !== voice.model || modelInfo?.model !== voice.model
           || bridgeSession.id !== voice.sessionId || bridgeSession.codexThreadId !== voice.threadId) {
           throw new VoiceTargetChanged('Voice target changed');

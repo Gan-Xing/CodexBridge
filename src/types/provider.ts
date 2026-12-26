@@ -197,7 +197,10 @@ export interface VoiceTarget {
   model: string;
   account: string;
   client: object;
+  connectionSignal?: AbortSignal;
 }
+
+export type VoiceTargetResolution = VoiceTarget | 'threadUnavailable' | null;
 
 export interface VoiceInput extends VoiceTarget {
   sessionId: string;
@@ -549,7 +552,7 @@ export interface ProviderPluginContract {
     providerProfile: ProviderProfile;
     threadId: string;
   }): Promise<void>;
-  resolveVoiceTarget?(profile: ProviderProfile, requestedModel: string | null): Promise<VoiceTarget | null>;
+  resolveVoiceTarget?(profile: ProviderProfile, requestedModel: string | null, threadId: string): Promise<VoiceTargetResolution>;
   startTurn(params: {
     voice?: VoiceInput;
     providerProfile: ProviderProfile;

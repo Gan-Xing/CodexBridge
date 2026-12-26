@@ -382,8 +382,16 @@ export class CodexAppClient extends EventEmitter {
   private readonly freshPermissions = new Map<string, { approvalPolicy: unknown; sandbox: unknown }>();
   private readonly turnControls = new Set<CodexTurnControl>();
   private readonly threadUsage = new ThreadUsageMeter();
+  private connectionLifetime = new AbortController();
+
+  get connectionSignal(): AbortSignal {
+    return this.connectionLifetime.signal;
+  }
 
   private invalidateConnection() {
+    // The same client object can reconnect to a different app-server process.
+    this.connectionLifetime.abort();
+    this.connectionLifetime = new AbortController();
     this.threadUsage.clear();
     this.threadReviewers.clear();
     this.freshPermissions.clear();

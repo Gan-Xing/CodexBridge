@@ -348,7 +348,11 @@ In other DMs, `/lg` opens personal Cloud sign-in. Any DM user, including the QR 
 
 WeChat voice notes with a transcript send the text once, without downloading a recording. Speech that resembles a slash command or numeric answer is treated as conversation. Type commands and answers explicitly. Cloud accepts transcripts only.
 
-If WeChat did not provide text, open a local session with `/n` and send one voice note of up to 60 seconds in the same DM. The bridge checks that the selected Codex model advertises text and audio input. Check the thread and model, then send `/vc -ok <code>` within two minutes. Cancel with `/vc -x` or simply send text. A new note, a change of target, or a restart invalidates the old confirmation.
+If WeChat did not provide text, use a local Codex model that accepts both text and audio. If your current provider is an OpenAI-compatible adapter, switch to native Codex with `/pd openai-default` first. Open a local session with `/n` and send one voice note of up to 60 seconds in the same DM.
+
+The bridge verifies the thread and the model's input capabilities before offering a code. Check the thread and model, then send `/vc -ok <code>` within two minutes. Cancel with `/vc -x` or simply send text.
+
+A new note, a change of target, a bridge restart or a Codex disconnect invalidates the old confirmation. A thread created with `/n` but never used may not survive a restart. If the bridge cannot verify it, it will not offer a code or fetch the recording. Check `/st` and, for an empty thread, use `/n` again before resending the note.
 
 Confirmation downloads and decodes the SILK recording in memory. The model service receives WAV audio and may retain it in thread history. The bridge does not save an audio file or include the recording in `/retry`. If processing fails, check the thread and send text as needed.
 

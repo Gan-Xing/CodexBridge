@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { weixinDirectMessageIdentity } from '../platforms/weixin/direct_message.js';
 import type { InboundTextEvent } from '../types/platform.js';
-import type { VoiceInput, VoiceTarget } from '../types/provider.js';
+import type { VoiceInput, VoiceTargetResolution } from '../types/provider.js';
 
 type Reader = (signal: AbortSignal) => Promise<Buffer>;
 export class VoiceTargetChanged extends Error {}
@@ -62,7 +62,7 @@ export class WeixinVoiceRequests {
     draft.controller.abort();
   }
 
-  async offer(event: InboundTextEvent, binding: Binding, lookup: () => Promise<VoiceTarget | null>) {
+  async offer(event: InboundTextEvent, binding: Binding, lookup: () => Promise<VoiceTargetResolution>) {
     const scope = chat(event);
     const read = recordings.get(event.metadata?.weixin as object);
     if (!scope || !read) return null;
@@ -76,14 +76,18 @@ export class WeixinVoiceRequests {
     this.pending.set(scope, draft);
     const current = () => this.pending.get(scope) === draft && draft.until > Date.now() && binding.current();
     const target = await lookup().catch(() => null);
-    if (!target || !current()) {
+    const valid = current();
+    if (!target || !valid || target === 'threadUnavailable' || target.connectionSignal?.aborted) {
       if (this.pending.get(scope) === draft) this.cancel(event);
-      return null;
+      return valid && target === 'threadUnavailable' ? target : null;
     }
+    const signal = target.connectionSignal
+      ? AbortSignal.any([draft.controller.signal, target.connectionSignal])
+      : draft.controller.signal;
     draft.code = randomBytes(4).toString('hex');
     draft.input = {
       ...target, sessionId: binding.sessionId, threadId: binding.threadId,
-      isCurrent: current, read: () => read(draft.controller.signal),
+      isCurrent: () => !signal.aborted && current(), read: () => read(signal),
     };
     return { model: target.model, code: draft.code };
   }

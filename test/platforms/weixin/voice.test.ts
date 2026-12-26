@@ -4,6 +4,7 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { encode } from 'silk-wasm';
 import { createCodexBridgeRuntime } from '../../../src/runtime/bootstrap.js';
+import { attachVoiceReader } from '../../../src/core/weixin_voice.js';
 import { OpenAINativeProviderPlugin } from '../../../src/providers/openai_native/plugin.js';
 import { WeixinDeliveryJournal, inboundJournalKey } from '../../../src/platforms/weixin/delivery_journal.js';
 import { WeixinCloudSessions } from '../../../src/core/weixin_cloud_sessions.js';
@@ -17,6 +18,10 @@ function setup(t: TestContext) {
   const client = {
     start: async () => {}, stop: async () => {},
     startThread: async () => ({ threadId: 'thread-' + ++thread, cwd: dir, title: null }),
+    readThread: async (threadId: string, includeTurns: boolean) => {
+      assert.equal(includeTurns, false);
+      return { threadId };
+    },
     listModels: async () => [{ model: 'test-model', id: 'test-model', isDefault: true,
       inputModalities: state.audio ? ['text', 'audio'] : ['text'] }],
     startTurn: async (params: any) => {
@@ -129,6 +134,45 @@ test('a last-moment account switch during reviewer confirmation prevents the aud
   assert.equal(state.downloads, 1);
   assert.equal(sent, 0);
   assert.match(await send(confirmation), /expired/i);
+});
+
+test('a missing or changed voice thread never gets a confirmation or downloads the recording', async t => {
+  const { send, state, client, turns } = setup(t);
+  await send('/n');
+  const readThread = client.readThread;
+  client.readThread = async () => { throw new Error('thread not loaded: private-id'); };
+  const unavailable = await send(undefined, '');
+  assert.match(unavailable, /not verify.*\/st.*\/n\b/i);
+  assert.doesNotMatch(unavailable, /-ok|private-id/);
+  client.readThread = readThread;
+  const token = code(await send(undefined, ''));
+  client.readThread = async () => ({ threadId: 'another-thread' });
+  assert.match(await send(token), /expired|changed|\/n\b/);
+  client.readThread = readThread;
+  assert.match(await send(token), /expired/i);
+  assert.equal(state.downloads, 0);
+  assert.equal(turns.length, 0);
+});
+
+test('disconnecting the app-server cancels an in-flight voice download and consumes its code', async t => {
+  const { client, coordinator, event, send, turns } = setup(t);
+  const connection = new AbortController();
+  Object.assign(client, { connectionSignal: connection.signal });
+  await send('/n');
+  const note = await event(undefined, '');
+  let aborted = false;
+  attachVoiceReader(note.metadata.weixin as object, async signal => {
+    connection.abort();
+    aborted = signal.aborted;
+    signal.throwIfAborted();
+    return Buffer.alloc(0);
+  });
+  const preview = await coordinator.handleInboundEvent(note);
+  const confirm = code(preview.messages[0].text);
+  assert.match(await send(confirm), /failed|expired|changed/i);
+  assert.equal(aborted, true);
+  assert.equal(turns.length, 0);
+  assert.match(await send(confirm), /expired/i);
 });
 
 test('damaged or long WeChat recordings and provider failures never replay as a text prompt', async t => {

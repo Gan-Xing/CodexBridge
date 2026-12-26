@@ -1192,7 +1192,8 @@ export class BridgeCoordinator {
           && (this.bridgeSessions.getSessionSettings(sessionId)?.model ?? null) === model
           && !this.getUploadsStateForSession(sessionId)?.active;
       },
-    }, () => provider.resolveVoiceTarget(profile, model));
+    }, () => provider.resolveVoiceTarget(profile, model, threadId));
+    if (offer === 'threadUnavailable') return reply(this.t('weixin.voice.threadUnavailable'));
     return reply(offer
       ? this.t('weixin.voice.preview', { threadId, model: offer.model, code: offer.code })
       : this.t('weixin.voice.unsupported'));
