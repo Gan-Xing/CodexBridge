@@ -32,6 +32,10 @@ const PROVIDERS: LiveProviderSpec[] = [{
   profileId: 'requesty',
   name: 'Requesty',
   apiKeyEnvHint: ['REQUESTY_API_KEY'],
+}, {
+  profileId: 'aiapi-network',
+  name: 'AI API (aiapi.network)',
+  apiKeyEnvHint: ['AIAPI_NETWORK_API_KEY'],
 }];
 
 for (const provider of PROVIDERS) {

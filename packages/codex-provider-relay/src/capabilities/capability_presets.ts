@@ -20,6 +20,7 @@ export type OpenAICompatibleCapabilityPresetId =
   | 'qwen'
   | 'openrouter'
   | 'requesty'
+  | 'aiapi-network'
   | 'iflow'
   | 'kimi'
   | 'antigravity'
@@ -160,6 +161,15 @@ const PRESETS: Record<OpenAICompatibleCapabilityPresetId, OpenAICompatibleProvid
     defaultModel: 'openai/gpt-4o-mini',
     ownedBy: 'requesty',
     categories: ['requesty'],
+  }),
+  'aiapi-network': buildPreset({
+    id: 'aiapi-network',
+    displayName: 'AI API (aiapi.network)',
+    apiKeyEnv: 'AIAPI_NETWORK_API_KEY',
+    baseUrl: 'https://api.aiapi.network/v1',
+    defaultModel: 'glm-5.3-flash',
+    ownedBy: 'aiapi-network',
+    categories: [],
   }),
   iflow: buildPreset({
     id: 'iflow',
@@ -311,6 +321,10 @@ export const OPENAI_COMPATIBLE_PROFILE_PRESET_REGISTRATIONS: readonly OpenAIComp
   {
     presetId: 'requesty',
     envPrefix: 'REQUESTY',
+  },
+  {
+    presetId: 'aiapi-network',
+    envPrefix: 'AIAPI_NETWORK',
   },
   {
     presetId: 'kimi',
@@ -813,6 +827,7 @@ function normalizePresetId(id: string | null | undefined): OpenAICompatibleCapab
     case 'qwen':
     case 'openrouter':
     case 'requesty':
+    case 'aiapi-network':
     case 'iflow':
     case 'kimi':
     case 'antigravity':

@@ -34,6 +34,35 @@ test('standalone server config resolves preset aliases and capability overrides 
   assert.equal(config.providerCapabilities?.supportsBuiltinWebSearchTool, true);
 });
 
+test('standalone server config resolves the AI API preset and its env names', () => {
+  const env = {
+    CODEX_PROVIDER_RELAY_CAPABILITY_PRESET: 'aiapi-network',
+    AIAPI_NETWORK_API_KEY: 'aiapi-network-key',
+    OPENAI_API_KEY: 'openai-key',
+  };
+  const config = createCodexProviderRelayStandaloneServerConfigFromEnv(env);
+  const overridden = createCodexProviderRelayStandaloneServerConfigFromEnv({
+    ...env,
+    AIAPI_NETWORK_BASE_URL: 'http://127.0.0.1:9/v1',
+    AIAPI_NETWORK_MODEL: 'gpt-6.1-terra',
+  });
+
+  assert.equal(config.presetId, 'aiapi-network');
+  assert.equal(config.apiKey, 'aiapi-network-key');
+  assert.equal(config.upstreamBaseUrl, 'https://api.aiapi.network/v1');
+  assert.equal(config.defaultModel, 'glm-5.3-flash');
+  assert.deepEqual(config.models?.map((entry: any) => entry.id), ['glm-5.3-flash']);
+  assert.equal(overridden.upstreamBaseUrl, 'http://127.0.0.1:9/v1');
+  assert.equal(overridden.defaultModel, 'gpt-6.1-terra');
+  assert.throws(
+    () => createCodexProviderRelayStandaloneServerConfigFromEnv({
+      CODEX_PROVIDER_RELAY_CAPABILITY_PRESET: 'aiapi-network',
+      OPENAI_API_KEY: 'openai-key',
+    }),
+    /AIAPI_NETWORK_API_KEY/,
+  );
+});
+
 test('standalone server config loads inline external model catalogs from env JSON', async () => {
   const { config, server } = createCodexProviderRelayStandaloneServerFromEnv({
     CODEX_PROVIDER_RELAY_CAPABILITY_PRESET: 'openrouter',

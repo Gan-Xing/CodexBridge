@@ -34,6 +34,21 @@ const runtime = new CodexProviderRuntime({
 });
 ```
 
+## Mixed AI API Runtime
+
+AI API (aiapi.network) is an OpenAI-compatible API. Wire it like OpenRouter, swapping the base URL, provider label, and API key env var. Model ids have no provider prefix (for example `glm-5.3-flash`).
+
+```ts
+const runtime = new CodexProviderRuntime({
+  apiKey: process.env.AIAPI_NETWORK_API_KEY!,
+  upstreamBaseUrl: "https://api.aiapi.network/v1",
+  defaultModel: "glm-5.3-flash",
+  providerLabel: "aiapi-network",
+  profileMode: "mixed",
+  toolStrategy: "codex-local-first",
+});
+```
+
 ## Relay-Emulated Hosted Tools
 
 Relay-emulated tools must be declared and registered.
@@ -92,6 +107,16 @@ The same shape works for the `requesty` preset (base `https://router.requesty.ai
 CODEX_PROVIDER_RELAY_CAPABILITY_PRESET=requesty
 CODEX_PROVIDER_RELAY_API_KEY=...
 CODEX_PROVIDER_RELAY_MODEL=openai/gpt-4o-mini
+CODEX_PROVIDER_RELAY_TRACE=stderr-json
+codex-provider-server
+```
+
+And for the `aiapi-network` preset (base `https://api.aiapi.network/v1`):
+
+```bash
+CODEX_PROVIDER_RELAY_CAPABILITY_PRESET=aiapi-network
+CODEX_PROVIDER_RELAY_API_KEY=...
+CODEX_PROVIDER_RELAY_MODEL=glm-5.3-flash
 CODEX_PROVIDER_RELAY_TRACE=stderr-json
 codex-provider-server
 ```

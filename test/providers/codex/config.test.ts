@@ -25,6 +25,38 @@ test('loadCodexProfilesFromEnv keeps Codex OpenAI as the default profile', () =>
   assert.equal(result.profiles[1]?.config.defaultModel, 'example-model');
 });
 
+test('loadCodexProfilesFromEnv loads the AI API preset only from its own variables', () => {
+  const withoutKey = loadCodexProfilesFromEnv({
+    CODEX_REAL_BIN: '/usr/bin/codex',
+    OPENAI_API_KEY: 'sk-openai',
+    AI_API_KEY: 'sk-other',
+  });
+  assert.equal(withoutKey.profiles.some((profile) => profile.id === 'aiapi-network'), false);
+
+  const result = loadCodexProfilesFromEnv({
+    CODEX_REAL_BIN: '/usr/bin/codex',
+    AIAPI_NETWORK_API_KEY: 'sk-test',
+  });
+  const profile = result.profiles.find((entry) => entry.id === 'aiapi-network');
+
+  assert.equal(result.defaultProviderProfileId, 'openai-default');
+  assert.equal(profile?.providerKind, 'openai-compatible');
+  assert.equal(profile?.displayName, 'AI API (aiapi.network)');
+  assert.equal(profile?.config.apiKeyEnv, 'AIAPI_NETWORK_API_KEY');
+  assert.equal(profile?.config.baseUrl, 'https://api.aiapi.network/v1');
+  assert.equal(profile?.config.defaultModel, 'glm-5.3-flash');
+
+  const customModel = loadCodexProfilesFromEnv({
+    CODEX_REAL_BIN: '/usr/bin/codex',
+    AIAPI_NETWORK_API_KEY: 'sk-test',
+    AIAPI_NETWORK_MODEL: 'gpt-6.1-terra',
+  });
+  assert.equal(
+    customModel.profiles.find((entry) => entry.id === 'aiapi-network')?.config.defaultModel,
+    'gpt-6.1-terra',
+  );
+});
+
 test('loadCodexProfilesFromEnv exposes multiple JSON-defined compatible providers', () => {
   const result = loadCodexProfilesFromEnv({
     CODEX_REAL_BIN: '/usr/bin/codex',
