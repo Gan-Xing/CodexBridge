@@ -27,6 +27,14 @@ export REQUESTY_BASE_URL=https://router.requesty.ai/v1
 export REQUESTY_DEFAULT_MODEL=openai/gpt-4o-mini
 ```
 
+AI API (aiapi.network) is smoke-tested the same way. Its model ids have no provider prefix, and keys come from https://aiapi.network/keys:
+
+```bash
+export AIAPI_NETWORK_API_KEY=...
+export AIAPI_NETWORK_BASE_URL=https://api.aiapi.network/v1
+export AIAPI_NETWORK_MODEL=glm-5.3-flash
+```
+
 The embedding endpoint/model are defaults only. Any OpenAI-compatible embeddings API can be used.
 
 ## Smoke 1: Mixed Runtime
